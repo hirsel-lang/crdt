@@ -1,0 +1,76 @@
+name: Laws
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  HIRSEL_VERSION: v0.4.2-pre
+  HIRSEL_TARGET_ARCHIVE: hirsel-v0.4.2-pre-x86_64-unknown-linux-gnu.tar.gz
+  HIRSEL_TARGET_ARCHIVE_SHA256: 13c8f8901449d49c1cb628b9911444247d2eb418ab15bc5c08c4446557246272
+
+jobs:
+  native:
+    name: converge (native)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - &install
+        name: Install the pinned Hirsel toolchain
+        run: |
+          set -eu
+          archive="$RUNNER_TEMP/$HIRSEL_TARGET_ARCHIVE"
+          prefix="$RUNNER_TEMP/hirsel"
+          curl --proto '=https' --tlsv1.2 -fsSL \
+            "https://github.com/hirsel-lang/hirsel/releases/download/$HIRSEL_VERSION/$HIRSEL_TARGET_ARCHIVE" \
+            -o "$archive"
+          printf '%s  %s\n' "$HIRSEL_TARGET_ARCHIVE_SHA256" "$archive" | sha256sum --check --strict -
+          mkdir "$prefix"
+          tar -xzf "$archive" -C "$prefix"
+          test -x "$prefix/hirsel"
+          echo "$prefix" >> "$GITHUB_PATH"
+      - name: Format and check
+        run: |
+          hirsel fmt --check packages/crdt
+          hirsel fmt --check packages/crdt/tests
+          hirsel check --frozen packages/crdt
+          hirsel check --frozen packages/crdt/tests
+      - name: Audit the kernel's authority
+        run: |
+          hirsel audit packages/crdt/tests --json > "$RUNNER_TEMP/audit.json"
+          python3 tools/check-audit.py "$RUNNER_TEMP/audit.json"
+      - name: Run the laws
+        run: |
+          hirsel laws check packages/crdt/tests --locked
+          hirsel test packages/crdt/tests --locked --rerun --test-timeout 600
+
+  wasm32:
+    name: parity (native and wasm32-unknown-unknown)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - *install
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Replay the converge seeds natively
+        run: hirsel run packages/crdt/tests --locked --grant Stdout > "$RUNNER_TEMP/vectors.jsonl"
+      - name: Build the replay export for wasm32
+        run: |
+          hirsel sdk ts packages/crdt/tests --locked \
+            --target wasm32-unknown-unknown \
+            --entry local/crdt_laws@1/replay/replay \
+            --output "$RUNNER_TEMP/sdk"
+      - name: Compare
+        run: node tools/parity.mjs "$RUNNER_TEMP/sdk" "$RUNNER_TEMP/vectors.jsonl"

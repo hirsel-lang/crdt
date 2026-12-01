@@ -1,0 +1,197 @@
+// Traces: a list of steps over numbered replicas, run through the kernel. The `converge`
+// law and the `parity` export run the same traces.
+//
+// Replica i authors as site i + 1 with counters from 0. Every op a local edit produces is
+// appended to the trace's op log; delivery steps name an op by its log index.
+pub type Refusal: codec = Stale(u64) | Missing(crdt.Id) | Ahead(u32) | Malformed | Range | Counter
+    | Stamp | Surrogate
+
+pub type Outcome: codec = Authored | Applied(List[crdt.Edit]) | Refused(Refusal)
+
+pub type Step: codec = Typing(replica: u32, at: u64, text: String) | Erasing(replica: u32, at: u64,
+    count: u64) | Delivery(replica: u32, op: u32) | Restamped(replica: u32, op: u32) | Stretched(
+    replica: u32, op: u32)
+
+pub type Trace: codec {
+    epoch: u64,
+    replicas: u32,
+    steps: List[Step]
+}
+
+pub type Replay: codec {
+    outcomes: List[Outcome],
+    log: List[crdt.Op],
+    texts: List[crdt.Text]
+}
+
+// One element of a `Text`, read from its encoded `runs` column.
+pub type Elem: codec {
+    site: u32,
+    counter: u32,
+    dead: bool
+}
+
+// The field layout of `crdt.Text` (README "Layout"); decoding an encoded `Text` with it reads
+// the columns as the format documents them.
+type Columns: codec {
+    epoch: u64,
+    clock: u32,
+    runs: Bytes,
+    text: Bytes,
+    index: Bytes,
+    sums: Bytes,
+    marks: Bytes
+}
+
+pub fn run(tr: Trace) -> Replay {
+    let mut texts: List[crdt.Text] = list.new()
+    let mut authors: List[crdt.Author] = list.new()
+    let mut i: u32 = 0
+    while i < tr.replicas {
+        list.push(mut texts, crdt.new(tr.epoch))
+        list.push(mut authors, crdt.Author(site: i + 1, counter: 0))
+        i += 1
+    }
+    let mut log: List[crdt.Op] = list.new()
+    let mut outcomes: List[Outcome] = list.new()
+    for s in tr.steps {
+        match s {
+            Typing(replica: r, at: at, text: x) => {
+                let ri: u64 = int.widen(r)
+                let mut ops: List[crdt.Op] = list.new()
+                match crdt.insert(mut texts[ri], mut authors[ri], mut ops, at, x) {
+                    Ok(()) => {
+                        for op in ops {
+                            list.push(mut log, dup(op))
+                        }
+                        list.push(mut outcomes, Authored)
+                    },
+                    Error(e) => list.push(mut outcomes, Refused(edit_refusal(e))),
+                }
+            },
+            Erasing(replica: r, at: at, count: n) => {
+                let ri: u64 = int.widen(r)
+                let mut ops: List[crdt.Op] = list.new()
+                match crdt.delete(mut texts[ri], mut ops, at, n) {
+                    Ok(()) => {
+                        for op in ops {
+                            list.push(mut log, dup(op))
+                        }
+                        list.push(mut outcomes, Authored)
+                    },
+                    Error(e) => list.push(mut outcomes, Refused(edit_refusal(e))),
+                }
+            },
+            Delivery(replica: r, op: k) => {
+                let o = deliver(mut texts[widen(r)], log[widen(k)])
+                list.push(mut outcomes, take o)
+            },
+            Restamped(replica: r, op: k) => {
+                let o = deliver(mut texts[widen(r)], restamp(log[widen(k)]))
+                list.push(mut outcomes, take o)
+            },
+            Stretched(replica: r, op: k) => {
+                let o = deliver(mut texts[widen(r)], stretch(log[widen(k)]))
+                list.push(mut outcomes, take o)
+            },
+        }
+    }
+    Replay(outcomes, log, texts)
+}
+
+fn deliver(mut t: crdt.Text, op: crdt.Op) -> Outcome {
+    let mut edits: List[crdt.Edit] = list.new()
+    match crdt.apply(mut t, mut edits, op) {
+        Ok(()) => Applied(edits),
+        Error(Stale(e)) => Refused(Stale(e)),
+        Error(Missing(x)) => Refused(Missing(x)),
+        Error(Ahead(c)) => Refused(Ahead(c)),
+        Error(Malformed) => Refused(Malformed),
+    }
+}
+
+fn edit_refusal(e: crdt.EditError) -> Refusal {
+    match e {
+        Range => Range,
+        Counter => Counter,
+        Stamp => Stamp,
+        Surrogate => Surrogate,
+    }
+}
+
+fn widen(x: u32) -> u64 {
+    int.widen(x)
+}
+
+pub fn dup(op: crdt.Op) -> crdt.Op {
+    match op {
+        Insert(x) => Insert(crdt.Insert(epoch: x.epoch, id: x.id, left: x.left, right: x.right,
+            text: string.from(x.text))),
+        Delete(x) => {
+            let mut spans: List[crdt.IdSpan] = list.new()
+            list.extend(mut spans, x.spans)
+            Delete(crdt.Delete(epoch: x.epoch, spans))
+        },
+    }
+}
+
+// The op as if authored in the next epoch.
+pub fn restamp(op: crdt.Op) -> crdt.Op {
+    match op {
+        Insert(x) => Insert(crdt.Insert(epoch: x.epoch + 1, id: x.id, left: x.left, right: x.right,
+            text: string.from(x.text))),
+        Delete(x) => {
+            let mut spans: List[crdt.IdSpan] = list.new()
+            list.extend(mut spans, x.spans)
+            Delete(crdt.Delete(epoch: x.epoch + 1, spans))
+        },
+    }
+}
+
+// An insert claiming one more ID than it was authored with.
+pub fn stretch(op: crdt.Op) -> crdt.Op {
+    match op {
+        Insert(x) => {
+            let mut s = string.from(x.text)
+            string.push(mut s, "x")
+            Insert(crdt.Insert(epoch: x.epoch, id: x.id, left: x.left, right: x.right, text: s))
+        },
+        Delete(_) => dup(op),
+    }
+}
+
+// The full element sequence with dead flags, decoded from the encoded `runs` column.
+pub fn elements(t: crdt.Text) -> List[Elem] {
+    let mut out: List[Elem] = list.new()
+    let mut b: Bytes = list.new()
+    let tc: std.codec.Codec[crdt.Text] = std.codec.of()
+    let _ = std.codec.encode(tc, t, mut b)
+    let cc: std.codec.Codec[Columns] = std.codec.of()
+    match std.codec.decode(cc, b) {
+        Ok(c) => {
+            let n = list.len(c.runs) / 40
+            let mut r: u64 = 0
+            while r < n {
+                let site: u32 = list.word_le(c.runs, r * 40)
+                let counter: u32 = list.word_le(c.runs, r * 40 + 4)
+                let ids: u32 = list.word_le(c.runs, r * 40 + 8)
+                let flags: u32 = list.word_le(c.runs, r * 40 + 20)
+                let mut k: u32 = 0
+                while k < ids {
+                    list.push(mut out, Elem(site, counter: counter + k, dead: flags % 2 == 1))
+                    k += 1
+                }
+                r += 1
+            }
+        },
+        Error(_) => {},
+    }
+    out
+}
+
+pub fn encoded[T: codec](x: T) -> Bytes {
+    let mut b: Bytes = list.new()
+    let c: std.codec.Codec[T] = std.codec.of()
+    let _ = std.codec.encode(c, x, mut b)
+    b
+}

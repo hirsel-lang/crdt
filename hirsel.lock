@@ -1,0 +1,19 @@
+# hirsel.lock: written by hirsel; do not edit.
+version = 2
+
+[[package]]
+id = "hirsel.ai/crdt@1"
+version = "1.0.0"
+source = "member:packages/crdt"
+edges = ["std@1"]
+
+[[package]]
+id = "local/crdt_laws@1"
+version = "1.0.0"
+source = "member:packages/crdt/tests"
+edges = ["hirsel.ai/crdt@1", "std@1"]
+
+[[package]]
+id = "std@1"
+source = "toolchain"
+edges = []

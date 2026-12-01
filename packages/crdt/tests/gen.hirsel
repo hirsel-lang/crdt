@@ -1,0 +1,441 @@
+// The `converge` generator, and the model's run of a trace.
+//
+// A case has 2 to 4 authoring replicas that type (strings with non-BMP scalars), erase and
+// exchange ops at random, so concurrent inserts into one gap occur. It probes `apply` with
+// redeliveries, ops from another epoch, ops ahead of their dependencies and inserts that
+// claim one ID more than they were authored with. Then every authoring replica receives
+// the whole log, and fresh replicas receive it in random causal orders and in every
+// site-priority order.
+pub type Expect {
+    outcomes: List[trace.Outcome],
+    log: List[crdt.Op],
+    models: List[model.Model]
+}
+
+pub type Case {
+    trace: trace.Trace,
+    expect: Expect
+}
+
+type World {
+    epoch: u64,
+    models: List[model.Model],
+    counters: List[u32],
+    have: List[List[bool]],
+    author: List[u64],
+    log: List[crdt.Op],
+    steps: List[trace.Step],
+    outcomes: List[trace.Outcome],
+}
+
+const PIECES: u64 = 10
+
+fn piece(i: u64) -> String {
+    if i == 0 {
+        "a"
+    } else if i == 1 {
+        "b"
+    } else if i == 2 {
+        "c"
+    } else if i == 3 {
+        "é"
+    } else if i == 4 {
+        "ß"
+    } else if i == 5 {
+        "中"
+    } else if i == 6 {
+        "😀"
+    } else if i == 7 {
+        "𝄞"
+    } else if i == 8 {
+        "\n"
+    } else {
+        " "
+    }
+}
+
+// ---- The model's run ---------------------------------------------------------------------
+fn world(at_epoch: u64, replicas: u64) -> World {
+    let mut w = World(
+        epoch: at_epoch,
+        models: list.new(),
+        counters: list.new(),
+        have: list.new(),
+        author: list.new(),
+        log: list.new(),
+        steps: list.new(),
+        outcomes: list.new(),
+    )
+    let mut i: u64 = 0
+    while i < replicas {
+        let _ = add_replica(mut w)
+        i += 1
+    }
+    w
+}
+
+fn add_replica(mut w: World) -> u64 {
+    list.push(mut w.models, model.new(w.epoch))
+    list.push(mut w.counters, 0)
+    let mut row: List[bool] = list.new()
+    let mut k: u64 = 0
+    while k < list.len(w.log) {
+        list.push(mut row, false)
+        k += 1
+    }
+    list.push(mut w.have, take row)
+    list.len(w.models) - 1
+}
+
+fn record(mut w: World, r: u64, take op: crdt.Op) {
+    list.push(mut w.log, take op)
+    list.push(mut w.author, r)
+    let mut i: u64 = 0
+    while i < list.len(w.have) {
+        list.push(mut w.have[i], i == r)
+        i += 1
+    }
+}
+
+// Runs one step on the model and records it with its expected outcome.
+fn perform(mut w: World, take s: trace.Step) {
+    match s {
+        Typing(replica: r32, at: at, text: x) => {
+            let r: u64 = int.widen(r32)
+            let n = list.len(model.scalars(x))
+            if at > list.len(model.live(w.models[r])) {
+                list.push(mut w.outcomes, Refused(Range))
+            } else {
+                if n > 0 {
+                    let op = model.type_text(mut w.models[r], r32 + 1, w.counters[r], at, x)
+                    let c: u64 = int.widen(w.counters[r])
+                    let _ = list.set(mut w.counters, r, int.narrow(c + n))
+                    record(mut w, r, take op)
+                }
+                list.push(mut w.outcomes, Authored)
+            }
+        },
+        Erasing(replica: r32, at: at, count: n) => {
+            let r: u64 = int.widen(r32)
+            let total = list.len(model.live(w.models[r]))
+            if at > total || n > total - at {
+                list.push(mut w.outcomes, Refused(Range))
+            } else {
+                if n > 0 {
+                    let op = model.erase(mut w.models[r], at, n)
+                    record(mut w, r, take op)
+                }
+                list.push(mut w.outcomes, Authored)
+            }
+        },
+        Delivery(replica: r32, op: k32) => {
+            let r: u64 = int.widen(r32)
+            let k: u64 = int.widen(k32)
+            match model.apply(mut w.models[r], w.log[k]) {
+                Ok(edits) => {
+                    let _ = list.set(mut w.have[r], k, true)
+                    list.push(mut w.outcomes, Applied(edits))
+                },
+                Error(e) => list.push(mut w.outcomes, Refused(e)),
+            }
+        },
+        Restamped(replica: r32, op: k32) => {
+            let r: u64 = int.widen(r32)
+            let k: u64 = int.widen(k32)
+            match model.apply(mut w.models[r], trace.restamp(w.log[k])) {
+                Ok(edits) => list.push(mut w.outcomes, Applied(edits)),
+                Error(e) => list.push(mut w.outcomes, Refused(e)),
+            }
+        },
+        Stretched(replica: r32, op: k32) => {
+            let r: u64 = int.widen(r32)
+            let k: u64 = int.widen(k32)
+            match model.apply(mut w.models[r], trace.stretch(w.log[k])) {
+                Ok(edits) => list.push(mut w.outcomes, Applied(edits)),
+                Error(e) => list.push(mut w.outcomes, Refused(e)),
+            }
+        },
+    }
+    list.push(mut w.steps, take s)
+}
+
+// The model's outcomes and final replicas for a given trace.
+pub fn expect(tr: trace.Trace) -> Expect {
+    let mut w = world(tr.epoch, int.widen(tr.replicas))
+    for s in tr.steps {
+        perform(mut w, copy_step(s))
+    }
+    let World(outcomes, log, models, ..) = w
+    Expect(outcomes, log, models)
+}
+
+fn copy_step(s: trace.Step) -> trace.Step {
+    match s {
+        Typing(replica: r, at: at, text: x) => Typing(replica: r, at, text: string.from(x)),
+        Erasing(replica: r, at: at, count: n) => Erasing(replica: r, at, count: n),
+        Delivery(replica: r, op: k) => Delivery(replica: r, op: k),
+        Restamped(replica: r, op: k) => Restamped(replica: r, op: k),
+        Stretched(replica: r, op: k) => Stretched(replica: r, op: k),
+    }
+}
+
+// ---- Generation --------------------------------------------------------------------------
+pub fn generate(seed: u64) -> Case {
+    let mut g = std.rand.new(seed, 0x6372_6474)
+    let sites = 2 + std.rand.below(mut g, 3)
+    let at_epoch = 1 + std.rand.below(mut g, 1000)
+    let mut w = world(at_epoch, sites)
+    let rounds = 10 + std.rand.below(mut g, 50)
+    let mut i: u64 = 0
+    while i < rounds {
+        let r = std.rand.below(mut g, sites)
+        let roll = std.rand.below(mut g, 100)
+        if roll < 40 {
+            typing(mut w, mut g, r)
+        } else if roll < 55 {
+            erasing(mut w, mut g, r)
+        } else if roll < 85 {
+            let _ = deliver_random(mut w, mut g, r)
+        } else if roll < 90 {
+            probe_missing(mut w, mut g, r)
+        } else if roll < 94 {
+            probe_redelivery(mut w, mut g, r)
+        } else if roll < 97 {
+            probe_restamp(mut w, mut g, r)
+        } else {
+            probe_stretch(mut w, mut g, r)
+        }
+        i += 1
+    }
+    let mut r: u64 = 0
+    while r < sites {
+        drain_random(mut w, mut g, r)
+        r += 1
+    }
+    let mut n: u64 = 0
+    while n < 2 {
+        let fresh = add_replica(mut w)
+        drain_random(mut w, mut g, fresh)
+        n += 1
+    }
+    let mut perm: List[u64] = list.new()
+    let mut p: u64 = 0
+    while p < sites {
+        list.push(mut perm, p)
+        p += 1
+    }
+    loop {
+        let fresh = add_replica(mut w)
+        drain_priority(mut w, fresh, perm)
+        if !next_permutation(mut perm) {
+            break
+        }
+    }
+    let replicas: u32 = int.narrow(list.len(w.models))
+    let World(outcomes, log, models, steps, ..) = w
+    Case(trace: trace.Trace(epoch: at_epoch, replicas, steps), expect: Expect(outcomes, log,
+        models))
+}
+
+fn typing(mut w: World, mut g: std.rand.Pcg, r: u64) {
+    let total = list.len(model.live(w.models[r]))
+    let at = std.rand.below(mut g, total + 1)
+    let mut n = 1 + std.rand.below(mut g, 4)
+    if std.rand.below(mut g, 10) == 0 {
+        n = 1 + std.rand.below(mut g, 12)
+    }
+    let mut x = string.new()
+    let mut i: u64 = 0
+    while i < n {
+        string.push(mut x, piece(std.rand.below(mut g, PIECES)))
+        i += 1
+    }
+    perform(mut w, Typing(replica: int.narrow(r), at, text: x))
+}
+
+fn erasing(mut w: World, mut g: std.rand.Pcg, r: u64) {
+    let total = list.len(model.live(w.models[r]))
+    if total == 0 {
+        return
+    }
+    let at = std.rand.below(mut g, total)
+    let most = if total - at < 4 {
+        total - at
+    } else {
+        4
+    }
+    let n = 1 + std.rand.below(mut g, most)
+    perform(mut w, Erasing(replica: int.narrow(r), at, count: n))
+}
+
+fn deliver(mut w: World, r: u64, k: u64) {
+    perform(mut w, Delivery(replica: int.narrow(r), op: int.narrow(k)))
+}
+
+// Not yet held, with its origins and deleted IDs present. One site's ops need no order of
+// their own (DESIGN §2.2).
+fn deliverable(w: World, r: u64, k: u64) -> bool {
+    !w.have[r][k] && deps_present(w.models[r], w.log[k])
+}
+
+fn deps_present(m: model.Model, op: crdt.Op) -> bool {
+    match op {
+        Insert(x) => present(m, x.left) && present(m, x.right),
+        Delete(x) => {
+            for s in x.spans {
+                let c: u64 = int.widen(s.id.counter)
+                let n: u64 = int.widen(s.count)
+                let mut j: u64 = 0
+                while j < n {
+                    if model.find(m, crdt.Id(site: s.id.site, counter: int.narrow(c + j))) == None {
+                        return false
+                    }
+                    j += 1
+                }
+            }
+            true
+        },
+    }
+}
+
+fn present(m: model.Model, x: Option[crdt.Id]) -> bool {
+    match x {
+        Some(i) => model.find(m, i) != None,
+        None => true,
+    }
+}
+
+fn deliver_random(mut w: World, mut g: std.rand.Pcg, r: u64) -> bool {
+    let mut ready: List[u64] = list.new()
+    let mut k: u64 = 0
+    while k < list.len(w.log) {
+        if deliverable(w, r, k) {
+            list.push(mut ready, k)
+        }
+        k += 1
+    }
+    if list.len(ready) == 0 {
+        return false
+    }
+    deliver(mut w, r, ready[std.rand.below(mut g, list.len(ready))])
+    true
+}
+
+fn drain_random(mut w: World, mut g: std.rand.Pcg, r: u64) {
+    loop {
+        if std.rand.below(mut g, 10) == 0 {
+            probe_redelivery(mut w, mut g, r)
+        }
+        if !deliver_random(mut w, mut g, r) {
+            break
+        }
+    }
+}
+
+// Delivers the first deliverable op of the highest-priority author that has one, until none
+// is left.
+fn drain_priority(mut w: World, r: u64, perm: List[u64]) {
+    loop {
+        let mut done = true
+        for p in perm {
+            let mut k: u64 = 0
+            while k < list.len(w.log) && (w.author[k] != p || !deliverable(w, r, k)) {
+                k += 1
+            }
+            if k < list.len(w.log) {
+                deliver(mut w, r, k)
+                done = false
+                break
+            }
+        }
+        if done {
+            break
+        }
+    }
+}
+
+fn probe_missing(mut w: World, mut g: std.rand.Pcg, r: u64) {
+    let mut early: List[u64] = list.new()
+    let mut k: u64 = 0
+    while k < list.len(w.log) {
+        if !w.have[r][k] && !deps_present(w.models[r], w.log[k]) {
+            list.push(mut early, k)
+        }
+        k += 1
+    }
+    if list.len(early) > 0 {
+        deliver(mut w, r, early[std.rand.below(mut g, list.len(early))])
+    }
+}
+
+fn probe_redelivery(mut w: World, mut g: std.rand.Pcg, r: u64) {
+    let mut done: List[u64] = list.new()
+    let mut k: u64 = 0
+    while k < list.len(w.log) {
+        if w.have[r][k] {
+            list.push(mut done, k)
+        }
+        k += 1
+    }
+    if list.len(done) > 0 {
+        deliver(mut w, r, done[std.rand.below(mut g, list.len(done))])
+    }
+}
+
+fn probe_restamp(mut w: World, mut g: std.rand.Pcg, r: u64) {
+    let n = list.len(w.log)
+    if n > 0 {
+        perform(mut w, Restamped(replica: int.narrow(r), op: int.narrow(std.rand.below(mut g, n))))
+    }
+}
+
+fn probe_stretch(mut w: World, mut g: std.rand.Pcg, r: u64) {
+    let mut done: List[u64] = list.new()
+    let mut k: u64 = 0
+    while k < list.len(w.log) {
+        let inserted = match w.log[k] {
+            Insert(_) => true,
+            Delete(_) => false,
+        }
+        if w.have[r][k] && inserted {
+            list.push(mut done, k)
+        }
+        k += 1
+    }
+    if list.len(done) > 0 {
+        perform(mut w, Stretched(replica: int.narrow(r), op: int.narrow(done[std.rand.below(mut g,
+            list.len(done))])))
+    }
+}
+
+// Lexicographic successor; false after the last permutation.
+fn next_permutation(mut xs: List[u64]) -> bool {
+    let n = list.len(xs)
+    if n < 2 {
+        return false
+    }
+    let mut i = n - 1
+    while i > 0 && xs[i - 1] >= xs[i] {
+        i -= 1
+    }
+    if i == 0 {
+        return false
+    }
+    let mut j = n - 1
+    while xs[j] <= xs[i - 1] {
+        j -= 1
+    }
+    let a = xs[i - 1]
+    let _ = list.set(mut xs, i - 1, xs[j])
+    let _ = list.set(mut xs, j, a)
+    let mut lo = i
+    let mut hi = n - 1
+    while lo < hi {
+        let b = xs[lo]
+        let _ = list.set(mut xs, lo, xs[hi])
+        let _ = list.set(mut xs, hi, b)
+        lo += 1
+        hi -= 1
+    }
+    true
+}

@@ -1,0 +1,10 @@
+// The `parity` export (DESIGN §7.2): decodes an encoded `trace.Trace`, runs it through the
+// kernel and returns the encoded `trace.Replay` (every outcome, the op log and every replica's
+// `Text`). Native and wasm32 must return the same bytes. Undecodable input returns no bytes.
+pub fn replay(input: Bytes) -> Bytes {
+    let c: std.codec.Codec[trace.Trace] = std.codec.of()
+    match std.codec.decode(c, input) {
+        Ok(tr) => trace.encoded(trace.run(tr)),
+        Error(_) => list.new(),
+    }
+}

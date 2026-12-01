@@ -1,0 +1,23 @@
+// Prints the parity vectors: one JSON line per `converge` seed with the encoded trace and the
+// native `replay` result, both in hex. `tools/parity.mjs` replays each trace in wasm32 and
+// compares.
+const FIRST: u64 = 0
+
+const SEEDS: u64 = 64
+
+pub fn main(out: Stdout) -> Result[(), WriteError] waits {
+    let mut seed = FIRST
+    while seed < FIRST + SEEDS {
+        let tr = trace.encoded(gen.generate(seed).trace)
+        let mut line = string.from("{\"seed\":")
+        string.push_u64(mut line, seed)
+        string.push(mut line, ",\"trace\":\"")
+        string.push(mut line, std.hex.encode(tr))
+        string.push(mut line, "\",\"replay\":\"")
+        string.push(mut line, std.hex.encode(replay.replay(tr)))
+        string.push(mut line, "\"}\n")
+        stdout.write(out, line)?
+        seed += 1
+    }
+    Ok(())
+}

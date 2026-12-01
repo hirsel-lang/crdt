@@ -1,0 +1,7 @@
+hirsel.laws 1
+local/crdt_laws@1/converge/figure_4_left_child_of_a_descendant_right_origin src=dfd6c4c3228b1809 sig=5aa3f7cf96e50ddd run=a3d01b96a26b426e bug=- oracle=- rows=pending
+local/crdt_laws@1/converge/figure_5_shopping_lists_do_not_interleave src=273e53fa18e9751a sig=5aa3f7cf96e50ddd run=a3d01b96a26b426e bug=- oracle=- rows=pending
+local/crdt_laws@1/converge/figure_6_backward_insert_stays_after_its_left_origin src=938693222c60bb93 sig=5aa3f7cf96e50ddd run=a3d01b96a26b426e bug=- oracle=- rows=pending
+local/crdt_laws@1/converge/figure_7_concurrent_right_children_order_by_id src=0a92c1e9f49c9fe2 sig=5aa3f7cf96e50ddd run=a3d01b96a26b426e bug=- oracle=- rows=pending
+local/crdt_laws@1/converge/figure_7_site_3_separates_fugue_from_fuguemax src=ce2d15ecbe7beb27 sig=5aa3f7cf96e50ddd run=a3d01b96a26b426e bug=- oracle=- rows=pending
+local/crdt_laws@1/converge/generated_traces_converge_to_the_fugue_model src=e48398121ab4db9a sig=7e32f2b154473688 run=a3d01b96a26b426e bug=- oracle=- rows=pending

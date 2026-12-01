@@ -1,0 +1,306 @@
+// `converge` (DESIGN §7.1): every replica that received the whole op set holds the same
+// encoded `Text`, and that `Text` reads exactly as the Fugue tree model does: the full ID
+// sequence with dead flags, the text, the live ID spans, `locate` of every element and both
+// index conversions. Every step's outcome (authored, applied with its edits, or refused with
+// its reason) and every authored op equal the model's.
+//
+// The model is `model.hirsel` (Algorithm 1 of the Fugue paper); the kernel orders by the scan
+// of DESIGN §2.1. The fixed cases are the paper's worked executions with literal expected
+// texts derived by hand from Algorithm 1.
+const SEEDS: u64 = 256
+
+@test
+fn generated_traces_converge_to_the_fugue_model() -> Result[(), String] {
+    let mut seed: u64 = 0
+    while seed < SEEDS {
+        let c = gen.generate(seed)
+        check(c.trace, c.expect, label("seed ", seed))?
+        seed += 1
+    }
+    Ok(())
+}
+
+// Figure 4: c, then a and b typed before c concurrently (left children of c); g typed between
+// a and b is a right child of a, and h typed between a and g is a left child of g.
+@test
+fn figure_4_left_child_of_a_descendant_right_origin() -> Result[(), String] {
+    let mut s: List[trace.Step] = list.new()
+    typing(mut s, 2, 0, "c")
+    deliver(mut s, 0, 0)
+    deliver(mut s, 1, 0)
+    typing(mut s, 0, 0, "a")
+    typing(mut s, 1, 0, "b")
+    deliver(mut s, 0, 2)
+    typing(mut s, 0, 1, "g")
+    typing(mut s, 0, 1, "h")
+    deliver(mut s, 1, 1)
+    deliver(mut s, 1, 3)
+    deliver(mut s, 1, 4)
+    deliver(mut s, 2, 1)
+    deliver(mut s, 2, 2)
+    deliver(mut s, 2, 3)
+    deliver(mut s, 2, 4)
+    fixed(take s, 3, "ahgbc", "figure 4")
+}
+
+// Figures 2 and 5: two users each add three lines after a shared heading, each line typed
+// above the previous one. Each user's lines stay together in their order, site 1's first.
+@test
+fn figure_5_shopping_lists_do_not_interleave() -> Result[(), String] {
+    let mut s: List[trace.Step] = list.new()
+    typing(mut s, 2, 0, "Shopping\n")
+    deliver(mut s, 0, 0)
+    deliver(mut s, 1, 0)
+    typing(mut s, 0, 9, "· bananas\n")
+    typing(mut s, 0, 9, "· apples\n")
+    typing(mut s, 0, 9, "Fruit:\n")
+    typing(mut s, 1, 9, "· cake\n")
+    typing(mut s, 1, 9, "· bread\n")
+    typing(mut s, 1, 9, "Bakery:\n")
+    let mut k: u32 = 1
+    while k <= 6 {
+        deliver(mut s, if k <= 3 {
+            1
+        } else {
+            0
+        }, k)
+        deliver(mut s, 2, k)
+        k += 1
+    }
+    fixed(take s, 3, "Shopping\nFruit:\n· apples\n· bananas\nBakery:\n· bread\n· cake\n",
+        "figure 5")
+}
+
+// Figure 6: A, B, C typed concurrently into an empty text; site 1, holding A and C, types X
+// between them, a right child of A that precedes B.
+@test
+fn figure_6_backward_insert_stays_after_its_left_origin() -> Result[(), String] {
+    let mut s = abc()
+    deliver(mut s, 0, 2)
+    typing(mut s, 0, 1, "X")
+    everywhere(mut s, 4)
+    fixed(take s, 3, "AXBC", "figure 6")
+}
+
+// Figure 7: as figure 6, and site 2, holding A and B, types Y between them. X and Y are both
+// right children of A; X has the lower ID.
+@test
+fn figure_7_concurrent_right_children_order_by_id() -> Result[(), String] {
+    let mut s = abc()
+    deliver(mut s, 0, 2)
+    typing(mut s, 0, 1, "X")
+    deliver(mut s, 1, 0)
+    typing(mut s, 1, 1, "Y")
+    everywhere(mut s, 5)
+    fixed(take s, 3, "AXYBC", "figure 7")
+}
+
+// Figure 7 with X typed by site 3, holding A and C. Algorithm 1 still makes X and Y right
+// children of A, and now Y has the lower ID. FugueMax gives AXYBC here.
+@test
+fn figure_7_site_3_separates_fugue_from_fuguemax() -> Result[(), String] {
+    let mut s = abc()
+    deliver(mut s, 2, 0)
+    typing(mut s, 2, 1, "X")
+    deliver(mut s, 1, 0)
+    typing(mut s, 1, 1, "Y")
+    everywhere(mut s, 5)
+    fixed(take s, 3, "AYXBC", "figure 7, X by site 3")
+}
+
+// ---- Fixed-case steps --------------------------------------------------------------------
+fn abc() -> List[trace.Step] {
+    let mut s: List[trace.Step] = list.new()
+    typing(mut s, 0, 0, "A")
+    typing(mut s, 1, 0, "B")
+    typing(mut s, 2, 0, "C")
+    s
+}
+
+fn typing(mut s: List[trace.Step], r: u32, at: u64, x: String) {
+    list.push(mut s, Typing(replica: r, at, text: string.from(x)))
+}
+
+fn deliver(mut s: List[trace.Step], r: u32, k: u32) {
+    list.push(mut s, Delivery(replica: r, op: k))
+}
+
+// Delivers ops 0 .. n to the 3 replicas in log order; ones a replica holds are redeliveries.
+fn everywhere(mut s: List[trace.Step], n: u32) {
+    let mut r: u32 = 0
+    while r < 3 {
+        let mut k: u32 = 0
+        while k < n {
+            deliver(mut s, r, k)
+            k += 1
+        }
+        r += 1
+    }
+}
+
+fn fixed(take steps: List[trace.Step], replicas: u32, want: String, name: String) -> Result[(),
+    String] {
+    let tr = trace.Trace(epoch: 7, replicas, steps)
+    let e = gen.expect(tr)
+    for m in e.models {
+        if model.content(m) != want {
+            return Error(fail(name, "the model's text is not the paper's"))
+        }
+    }
+    check(tr, e, string.from(name))?
+    for o in e.outcomes {
+        match o {
+            Refused(_) => return Error(fail(name, "a fixed-case step was refused")),
+            _ => {},
+        }
+    }
+    Ok(())
+}
+
+// ---- The law -----------------------------------------------------------------------------
+fn check(tr: trace.Trace, e: gen.Expect, name: String) -> Result[(), String] {
+    let got = trace.run(tr)
+    let n = list.len(e.outcomes)
+    let mut i: u64 = 0
+    while i < n {
+        if !same_bytes(trace.encoded(got.outcomes[i]), trace.encoded(e.outcomes[i])) {
+            return Error(fail(name, label("outcome differs at step ", i)))
+        }
+        i += 1
+    }
+    if !same_bytes(trace.encoded(got.log), trace.encoded(e.log)) {
+        return Error(fail(name, "authored ops differ"))
+    }
+    let first = trace.encoded(got.texts[0])
+    let mut r: u64 = 0
+    while r < list.len(e.models) {
+        let t = got.texts[r]
+        let m = e.models[r]
+        let at = label(" at replica ", r)
+        if !crdt.verify(t) {
+            return Error(fail(name, concat("verify refused the Text", at)))
+        }
+        if !same_bytes(trace.encoded(t), first) {
+            return Error(fail(name, concat("encoded Text differs", at)))
+        }
+        if !same_bytes(trace.encoded(trace.elements(t)), trace.encoded(model.elements(m))) {
+            return Error(fail(name, concat("element sequence differs", at)))
+        }
+        let mut s = string.new()
+        if !crdt.read(t, mut s, 0, crdt.len(t)) || s != model.content(m) {
+            return Error(fail(name, concat("text differs", at)))
+        }
+        let mut spans: List[crdt.IdSpan] = list.new()
+        if !crdt.ids(t, mut spans, 0, crdt.len(t)) || !same_bytes(trace.encoded(spans),
+            trace.encoded(live_spans(m))) {
+            return Error(fail(name, concat("live ID spans differ", at)))
+        }
+        check_locate(t, m)?
+        check_units(t, m)?
+        r += 1
+    }
+    Ok(())
+}
+
+// `locate` of every element: its live index, or for a dead one the live elements before it.
+fn check_locate(t: crdt.Text, m: model.Model) -> Result[(), String] {
+    let mut before: u64 = 0
+    for k in model.order(m) {
+        let x = m.nodes[k]
+        let ok = match crdt.locate(t, crdt.Id(site: x.site, counter: x.counter)) {
+            Live(i) => !x.dead && i == before,
+            Dead(i) => x.dead && i == before,
+            Absent => false,
+        }
+        if !ok {
+            return Error(fail("locate", label("wrong for the element after live index ", before)))
+        }
+        if !x.dead {
+            before += 1
+        }
+    }
+    Ok(())
+}
+
+// `to16` at every index and `from16` at every UTF-16 offset, inside surrogate pairs included.
+fn check_units(t: crdt.Text, m: model.Model) -> Result[(), String] {
+    let vis = model.live(m)
+    let mut i: u64 = 0
+    let mut u: u64 = 0
+    while i <= list.len(vis) {
+        if crdt.to16(t, i) != Some(u) {
+            return Error(fail("to16", label("wrong at ", i)))
+        }
+        match crdt.from16(t, u) {
+            Ok(j) => if j != i {
+                return Error(fail("from16", label("wrong at ", u)))
+            },
+            Error(_) => return Error(fail("from16", label("refused ", u))),
+        }
+        if i < list.len(vis) {
+            let w = model.units(m.nodes[vis[i]].ch)
+            if w == 2 {
+                match crdt.from16(t, u + 1) {
+                    Error(Surrogate) => {},
+                    _ => return Error(fail("from16", label("accepted the inside of a pair at ", u +
+                        1))),
+                }
+            }
+            u += w
+        }
+        i += 1
+    }
+    match crdt.to16(t, list.len(vis) + 1) {
+        None => {},
+        Some(_) => return Error(fail("to16", "accepted an index past the end")),
+    }
+    match crdt.from16(t, u + 1) {
+        Error(Range) => Ok(()),
+        _ => Error(fail("from16", "accepted an offset past the end")),
+    }
+}
+
+fn live_spans(m: model.Model) -> List[crdt.IdSpan] {
+    let mut out: List[crdt.IdSpan] = list.new()
+    for k in model.live(m) {
+        let x = m.nodes[k]
+        let n = list.len(out)
+        let mut joined = false
+        if n > 0 {
+            let p = out[n - 1]
+            let end: u64 = int.widen(p.id.counter)
+            let count: u64 = int.widen(p.count)
+            if p.id.site == x.site && end + count == int.widen(x.counter) {
+                let _ = list.set(mut out, n - 1, crdt.IdSpan(id: p.id, count: p.count + 1))
+                joined = true
+            }
+        }
+        if !joined {
+            list.push(mut out, crdt.IdSpan(id: crdt.Id(site: x.site, counter: x.counter), count: 1))
+        }
+    }
+    out
+}
+
+fn same_bytes(a: Bytes, b: Bytes) -> bool {
+    list.compare_bytes(a, b) == Equal
+}
+
+fn label(s: String, n: u64) -> String {
+    let mut out = string.from(s)
+    string.push_u64(mut out, n)
+    out
+}
+
+fn concat(a: String, b: String) -> String {
+    let mut out = string.from(a)
+    string.push(mut out, b)
+    out
+}
+
+fn fail(name: String, what: String) -> String {
+    let mut out = string.from(name)
+    string.push(mut out, ": ")
+    string.push(mut out, what)
+    out
+}

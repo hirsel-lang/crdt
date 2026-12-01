@@ -1,0 +1,24 @@
+pkg_v1.Package(
+    name: "local/crdt_laws",
+    version: "1.0.0",
+    description: Some("The converge and parity laws of hirsel.ai/crdt: the Fugue tree model, the trace generator and the replay export."),
+    charge: ChargeV1,
+    sources: [
+        ("model.hirsel", "model"),
+        ("trace.hirsel", "trace"),
+        ("gen.hirsel", "gen"),
+        ("parity/replay.hirsel", "replay"),
+        ("main.hirsel", "main"),
+    ],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("crdt", Path(package: "hirsel.ai/crdt", major: 1, path: "..", authority: [])),
+    ],
+    program: Some(Program(module: Some("main"))),
+    tests: Some(Tests(
+        sources: [("converge.hirsel", "converge")],
+        root_limit: Some(1073741824),
+        grants: [],
+        runs: [],
+    )),
+)

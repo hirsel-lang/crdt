@@ -1,0 +1,1170 @@
+// hirsel.ai/crdt: a Fugue text CRDT kernel over flat little-endian columns.
+//
+// A `Text` is a sequence of elements, one Unicode scalar each, stored as maximal runs.
+// Columns (README "Layout"):
+//   runs   40-byte records: site, counter, ids, units16, bytes, flags, left.site,
+//          left.counter, right.site, right.counter (u32 LE each)
+//   text   UTF-8 of the live scalars in document order
+//   index  16-byte records sorted by (site, counter): site, counter, ids, run ordinal
+//   sums   12-byte records, one per 64 runs: scalars, units16, bytes before run 64*b
+//   marks  mark pieces sorted by (key, stamp, site, counter, start); always empty before
+//          marks land
+pub type Id: codec + send {
+    site: u32,
+    counter: u32
+}
+
+pub type IdSpan: codec + send {
+    id: Id,
+    count: u32
+}
+
+pub type Insert: codec + send {
+    epoch: u64,
+    id: Id,
+    left: Option[Id],
+    right: Option[Id],
+    text: String
+}
+
+pub type Delete: codec + send {
+    epoch: u64,
+    spans: List[IdSpan]
+}
+
+pub type Op: codec + send = Insert(Insert) | Delete(Delete)
+
+pub opaque type Text: codec + send {
+    epoch: u64,
+    clock: u32,
+    runs: Bytes,
+    text: Bytes,
+    index: Bytes,
+    sums: Bytes,
+    marks: Bytes,
+}
+
+pub type Author {
+    site: u32,
+    counter: u32
+}
+
+pub type Edit: codec + send = Inserted(at: u64, at16: u64, text: String) | Deleted(at: u64,
+    at16: u64, count: u64, count16: u64)
+
+pub type Presence = Live(u64) | Dead(u64) | Absent
+
+pub type EditError = Range | Counter | Stamp | Surrogate
+
+pub type ApplyError = Stale(u64) | Missing(Id) | Ahead(u32) | Malformed
+
+const RUN: u64 = 40
+
+const IDX: u64 = 16
+
+const SUM: u64 = 12
+
+const BLOCK: u64 = 64
+
+const NO_SITE: u32 = 0xFFFF_FFFF
+
+const LAST_COUNTER: u64 = 0xFFFF_FFFF
+
+const DEAD: u32 = 1
+
+const SETTLED: u32 = 2
+
+const ROW: u64 = 4294967296
+
+// One run, widened for arithmetic.
+type Run {
+    site: u32,
+    counter: u64,
+    ids: u64,
+    units: u64,
+    octets: u64,
+    flags: u32,
+    left: Option[Id],
+    right: Option[Id],
+}
+
+// Scalars, UTF-16 units and UTF-8 bytes before a point.
+type Cum {
+    scalars: u64,
+    units: u64,
+    octets: u64
+}
+
+// ---- State -------------------------------------------------------------------------------
+pub fn new(at_epoch: u64) -> Text {
+    Text(
+        epoch: at_epoch,
+        clock: 0,
+        runs: list.new(),
+        text: list.new(),
+        index: list.new(),
+        sums: list.new(),
+        marks: list.new(),
+    )
+}
+
+pub fn epoch(t: Text) -> u64 {
+    t.epoch
+}
+
+pub fn len(t: Text) -> u64 {
+    before(t, run_count(t)).scalars
+}
+
+pub fn len16(t: Text) -> u64 {
+    before(t, run_count(t)).units
+}
+
+// ---- Local edits -------------------------------------------------------------------------
+pub fn insert(mut t: Text, mut a: Author, mut out: List[Op], at: u64, text: String) -> Result[(),
+    EditError] {
+    if at > len(t) {
+        return Error(Range)
+    }
+    let b = string.as_bytes(text)
+    let size = measure(b)
+    if size.scalars == 0 {
+        return Ok(())
+    }
+    let first = widen(a.counter)
+    if a.site == NO_SITE || first + size.scalars > LAST_COUNTER {
+        return Error(Counter)
+    }
+    if present_any(t, a.site, first, size.scalars) {
+        return Error(Counter)
+    }
+    let nr = run_count(t)
+    let mut r: u64 = 0
+    let mut k: u64 = 0
+    let mut left: Option[Id] = None
+    let mut right: Option[Id] = None
+    if at == 0 {
+        if nr > 0 {
+            right = Some(first_id(t, 0))
+        }
+    } else {
+        let (r0, k0, _c) = seek(t, at - 1)
+        let y = run_at(t.runs, r0)
+        left = Some(make_id(y.site, y.counter + k0))
+        if k0 + 1 < y.ids {
+            right = Some(make_id(y.site, y.counter + k0 + 1))
+            r = r0
+            k = k0 + 1
+        } else {
+            r = r0 + 1
+            if r < nr {
+                right = Some(first_id(t, r))
+            }
+        }
+    }
+    let x = Run(
+        site: a.site,
+        counter: first,
+        ids: size.scalars,
+        units: size.units,
+        octets: list.len(b),
+        flags: 0,
+        left,
+        right,
+    )
+    let _ = put_insert(mut t, r, k, x, b)
+    list.push(mut out, Insert(Insert(epoch: t.epoch, id: Id(site: a.site, counter: a.counter), left,
+        right, text: string.from(text))))
+    a.counter = int.narrow(first + size.scalars)
+    Ok(())
+}
+
+pub fn delete(mut t: Text, mut out: List[Op], at: u64, count: u64) -> Result[(), EditError] {
+    let total = len(t)
+    if at > total || count > total - at {
+        return Error(Range)
+    }
+    if count == 0 {
+        return Ok(())
+    }
+    let mut spans: List[IdSpan] = list.new()
+    let mut remaining = count
+    while remaining > 0 {
+        let (r, k, _c) = seek(t, at)
+        let y = run_at(t.runs, r)
+        let m = least(y.ids - k, remaining)
+        push_span(mut spans, y.site, y.counter + k, m)
+        let _ = kill(mut t, r, k, k + m)
+        remaining -= m
+    }
+    list.push(mut out, Delete(Delete(epoch: t.epoch, spans)))
+    Ok(())
+}
+
+// ---- Remote operations -------------------------------------------------------------------
+pub fn apply(mut t: Text, mut out: List[Edit], op: Op) -> Result[(), ApplyError] {
+    match op {
+        Insert(x) => apply_insert(mut t, mut out, x),
+        Delete(x) => apply_delete(mut t, mut out, x),
+    }
+}
+
+fn apply_insert(mut t: Text, mut out: List[Edit], op: Insert) -> Result[(), ApplyError] {
+    if op.epoch != t.epoch {
+        return Error(Stale(t.epoch))
+    }
+    let b = string.as_bytes(op.text)
+    let size = measure(b)
+    if size.scalars == 0 || op.id.site == NO_SITE {
+        return Error(Malformed)
+    }
+    if reserved(op.left) || reserved(op.right) {
+        return Error(Malformed)
+    }
+    let first = widen(op.id.counter)
+    if first + size.scalars > LAST_COUNTER {
+        return Error(Malformed)
+    }
+    if present_any(t, op.id.site, first, size.scalars) {
+        if same_insert(t, op, size.scalars) {
+            return Ok(())
+        }
+        return Error(Malformed)
+    }
+    let mut lk: u64 = 0
+    match op.left {
+        Some(l) => match find(t, l) {
+            Some((r, k)) => {
+                lk = key(r, k)
+            },
+            None => return Error(Missing(l)),
+        },
+        None => {},
+    }
+    match op.right {
+        Some(rid) => match find(t, rid) {
+            Some((r, k)) => if key(r, k) <= lk {
+                return Error(Malformed)
+            },
+            None => return Error(Missing(rid)),
+        },
+        None => {},
+    }
+    let (r, k) = place(t, op.id.site, op.left, op.right)
+    let x = Run(
+        site: op.id.site,
+        counter: first,
+        ids: size.scalars,
+        units: size.units,
+        octets: list.len(b),
+        flags: 0,
+        left: op.left,
+        right: op.right,
+    )
+    let (at, at16) = put_insert(mut t, r, k, x, b)
+    list.push(mut out, Inserted(at, at16, text: string.from(op.text)))
+    Ok(())
+}
+
+// All of the insert's IDs are present with its origins: an earlier delivery of it.
+fn same_insert(t: Text, op: Insert, n: u64) -> bool {
+    let first = widen(op.id.counter)
+    let end = first + n
+    let mut c = first
+    let mut expect = op.left
+    while c < end {
+        match find(t, make_id(op.id.site, c)) {
+            None => return false,
+            Some((r, k)) => {
+                let y = run_at(t.runs, r)
+                if !same(elem_left(y, k), expect) || !same(y.right, op.right) {
+                    return false
+                }
+                let m = least(y.ids - k, end - c)
+                c += m
+                expect = Some(make_id(op.id.site, c - 1))
+            },
+        }
+    }
+    true
+}
+
+fn apply_delete(mut t: Text, mut out: List[Edit], op: Delete) -> Result[(), ApplyError] {
+    if op.epoch != t.epoch {
+        return Error(Stale(t.epoch))
+    }
+    if list.len(op.spans) == 0 {
+        return Error(Malformed)
+    }
+    for s in op.spans {
+        let n = widen(s.count)
+        if n == 0 || s.id.site == NO_SITE || widen(s.id.counter) + n > LAST_COUNTER {
+            return Error(Malformed)
+        }
+    }
+    for s in op.spans {
+        let end = widen(s.id.counter) + widen(s.count)
+        let mut c = widen(s.id.counter)
+        while c < end {
+            match find(t, make_id(s.id.site, c)) {
+                None => return Error(Missing(make_id(s.id.site, c))),
+                Some((r, k)) => {
+                    c += least(run_at(t.runs, r).ids - k, end - c)
+                },
+            }
+        }
+    }
+    let mark = list.len(out)
+    for s in op.spans {
+        let end = widen(s.id.counter) + widen(s.count)
+        let mut c = widen(s.id.counter)
+        while c < end {
+            let (r, k) = option.unwrap(find(t, make_id(s.id.site, c)))
+            let y = run_at(t.runs, r)
+            let m = least(y.ids - k, end - c)
+            if y.flags & DEAD == 0 {
+                let (at, at16, n16) = kill(mut t, r, k, k + m)
+                push_deleted(mut out, mark, at, at16, m, n16)
+            }
+            c += m
+        }
+    }
+    Ok(())
+}
+
+// Consecutive kills that start where the previous one ended report as one `Deleted`.
+fn push_deleted(mut out: List[Edit], mark: u64, at: u64, at16: u64, count: u64, count16: u64) {
+    let n = list.len(out)
+    let mut grown: Option[(u64, u64)] = None
+    if n > mark {
+        match out[n - 1] {
+            Deleted(at: a0, at16: _, count: c0, count16: d0) => if a0 == at {
+                grown = Some((c0, d0))
+            },
+            _ => {},
+        }
+    }
+    match grown {
+        Some((c0, d0)) => {
+            let _ = list.set(mut out, n - 1, Deleted(at, at16, count: c0 + count, count16: d0 +
+                count16))
+        },
+        None => list.push(mut out, Deleted(at, at16, count, count16)),
+    }
+}
+
+// ---- Reading -----------------------------------------------------------------------------
+pub fn read(t: Text, mut out: String, from: u64, to: u64) -> bool {
+    if from > to || to > len(t) {
+        return false
+    }
+    let lo = byte_of(t, from)
+    let hi = byte_of(t, to)
+    match string.view_utf8(list.slice(t.text, lo, hi)) {
+        Some(s) => {
+            string.push(mut out, s)
+            true
+        },
+        None => false,
+    }
+}
+
+pub fn ids(t: Text, mut out: List[IdSpan], from: u64, to: u64) -> bool {
+    if from > to || to > len(t) {
+        return false
+    }
+    if from == to {
+        return true
+    }
+    let (r0, k0, _c) = seek(t, from)
+    let mut r = r0
+    let mut k = k0
+    let mut remaining = to - from
+    while remaining > 0 {
+        let y = run_at(t.runs, r)
+        if y.flags & DEAD == 0 {
+            let m = least(y.ids - k, remaining)
+            push_span(mut out, y.site, y.counter + k, m)
+            remaining -= m
+        }
+        r += 1
+        k = 0
+    }
+    true
+}
+
+pub fn to16(t: Text, at: u64) -> Option[u64] {
+    let total = len(t)
+    if at > total {
+        return None
+    }
+    if at == total {
+        return Some(len16(t))
+    }
+    let (_r, k, c) = seek(t, at)
+    let (_b, u) = walk(t.text, c.octets, k)
+    Some(c.units + u)
+}
+
+pub fn from16(t: Text, at16: u64) -> Result[u64, EditError] {
+    let total16 = len16(t)
+    if at16 > total16 {
+        return Error(Range)
+    }
+    if at16 == total16 {
+        return Ok(len(t))
+    }
+    let nb = list.len(t.sums) / SUM
+    let mut lo: u64 = 0
+    let mut hi = nb
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if sum_at(t, mid).units <= at16 {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let mut c = sum_at(t, lo)
+    let mut r = lo * BLOCK
+    loop {
+        let y = run_at(t.runs, r)
+        if y.flags & DEAD == 0 && c.units + y.units > at16 {
+            let mut at = c.octets
+            let mut u = c.units
+            let mut s = c.scalars
+            while u < at16 {
+                let w = width(t.text[at])
+                at += w
+                u += if w == 4 {
+                    2
+                } else {
+                    1
+                }
+                s += 1
+            }
+            if u == at16 {
+                return Ok(s)
+            }
+            return Error(Surrogate)
+        }
+        c = plus(c, y)
+        r += 1
+    }
+}
+
+pub fn locate(t: Text, x: Id) -> Presence {
+    match find(t, x) {
+        None => Absent,
+        Some((r, k)) => {
+            let c = before(t, r)
+            if run_at(t.runs, r).flags & DEAD == 0 {
+                Live(c.scalars + k)
+            } else {
+                Dead(c.scalars)
+            }
+        },
+    }
+}
+
+// ---- Verification ------------------------------------------------------------------------
+pub fn verify(t: Text) -> bool {
+    if list.len(t.marks) != 0 || t.clock != 0 {
+        return false
+    }
+    if list.len(t.runs) % RUN != 0 || list.len(t.index) % IDX != 0 || list.len(t.sums) % SUM != 0 {
+        return false
+    }
+    let nr = run_count(t)
+    if list.len(t.index) / IDX != nr || list.len(t.sums) / SUM != (nr + BLOCK - 1) / BLOCK {
+        return false
+    }
+    if !string.is_utf8(t.text) {
+        return false
+    }
+    let limit = list.len(t.text)
+    let mut c = Cum(scalars: 0, units: 0, octets: 0)
+    let mut r: u64 = 0
+    while r < nr {
+        if r % BLOCK == 0 {
+            let s = sum_at(t, r / BLOCK)
+            if s.scalars != c.scalars || s.units != c.units || s.octets != c.octets {
+                return false
+            }
+        }
+        let y = run_at(t.runs, r)
+        if y.ids == 0 || y.site == NO_SITE || y.counter + y.ids > LAST_COUNTER || y.flags > 3 {
+            return false
+        }
+        if !origin_ok(t.runs, r * RUN + 24) || !origin_ok(t.runs, r * RUN + 32) {
+            return false
+        }
+        if y.flags & SETTLED != 0 && (!same(y.left, None) || !same(y.right, None)) {
+            return false
+        }
+        if y.flags & DEAD != 0 {
+            if y.octets != 0 || y.units != 0 {
+                return false
+            }
+        } else {
+            if c.octets + y.octets > limit {
+                return false
+            }
+            let mut at = c.octets
+            let mut u: u64 = 0
+            let mut s: u64 = 0
+            while at < c.octets + y.octets {
+                let w = width(t.text[at])
+                at += w
+                u += if w == 4 {
+                    2
+                } else {
+                    1
+                }
+                s += 1
+            }
+            if at != c.octets + y.octets || s != y.ids || u != y.units {
+                return false
+            }
+        }
+        if r > 0 && mergeable(run_at(t.runs, r - 1), y) {
+            return false
+        }
+        c = plus(c, y)
+        r += 1
+    }
+    if c.octets != limit {
+        return false
+    }
+    let mut i: u64 = 0
+    while i < nr {
+        let at = i * IDX
+        let site: u32 = list.word_le(t.index, at)
+        let counter = word(t.index, at + 4)
+        let n = word(t.index, at + 8)
+        let ord = word(t.index, at + 12)
+        if ord >= nr {
+            return false
+        }
+        let y = run_at(t.runs, ord)
+        if y.site != site || y.counter != counter || y.ids != n {
+            return false
+        }
+        if i > 0 {
+            let ps: u32 = list.word_le(t.index, at - IDX)
+            let pc = word(t.index, at - IDX + 4)
+            let pn = word(t.index, at - IDX + 8)
+            if ps > site || (ps == site && pc + pn > counter) {
+                return false
+            }
+        }
+        i += 1
+    }
+    r = 0
+    while r < nr {
+        let y = run_at(t.runs, r)
+        if y.flags & SETTLED == 0 {
+            match y.left {
+                Some(l) => match find(t, l) {
+                    Some((lr, lk)) => if key(lr, lk) >= key(r, 0) {
+                        return false
+                    },
+                    None => return false,
+                },
+                None => {},
+            }
+            match y.right {
+                Some(rid) => match find(t, rid) {
+                    Some((rr, rk)) => if key(rr, rk) <= key(r, y.ids - 1) {
+                        return false
+                    },
+                    None => return false,
+                },
+                None => {},
+            }
+        }
+        r += 1
+    }
+    true
+}
+
+// An origin word pair is an ID, or the absent marker (reserved site, counter zero).
+fn origin_ok(runs: Bytes, at: u64) -> bool {
+    let site: u32 = list.word_le(runs, at)
+    site != NO_SITE || word(runs, at + 4) == 0
+}
+
+// ---- Placement ---------------------------------------------------------------------------
+// The Fugue order rule over the elements strictly between the origins (README "Order").
+fn place(t: Text, site: u32, left: Option[Id], right: Option[Id]) -> (u64, u64) {
+    let nr = run_count(t)
+    let stop = key(nr, 0)
+    let mut r: u64 = 0
+    let mut k: u64 = 0
+    let mut lk: u64 = 0
+    match left {
+        Some(l) => {
+            let (lr, lo) = option.unwrap(find(t, l))
+            lk = key(lr, lo)
+            if lo + 1 < run_at(t.runs, lr).ids {
+                r = lr
+                k = lo + 1
+            } else {
+                r = lr + 1
+            }
+        },
+        None => {},
+    }
+    let mut end = stop
+    match right {
+        Some(rid) => {
+            let (rr, ro) = option.unwrap(find(t, rid))
+            end = key(rr, ro)
+        },
+        None => {},
+    }
+    let mine = right_parent(t, left, right, stop)
+    let mut dest = (r, k)
+    let mut scanning = false
+    while key(r, k) < end {
+        let y = run_at(t.runs, r)
+        let ol = key_of(t, elem_left(y, k))
+        if ol < lk {
+            break
+        }
+        if ol == lk {
+            let theirs = right_parent(t, elem_left(y, k), y.right, stop)
+            if theirs == mine && site < y.site {
+                break
+            }
+            scanning = theirs < mine
+        }
+        // Later elements of this run have the previous element as left origin, which lies
+        // after the left origin: they neither stop the scan nor change `scanning`.
+        if end < key(r + 1, 0) {
+            k = end % ROW
+        } else {
+            r += 1
+            k = 0
+        }
+        if !scanning {
+            dest = (r, k)
+        }
+    }
+    dest
+}
+
+// The right origin when it is unsettled and shares the left origin, else the end.
+fn right_parent(t: Text, left: Option[Id], right: Option[Id], stop: u64) -> u64 {
+    match right {
+        None => stop,
+        Some(rid) => match find(t, rid) {
+            None => stop,
+            Some((r, k)) => {
+                let y = run_at(t.runs, r)
+                if y.flags & SETTLED == 0 && same(elem_left(y, k), left) {
+                    key(r, k)
+                } else {
+                    stop
+                }
+            },
+        },
+    }
+}
+
+fn key(r: u64, k: u64) -> u64 {
+    (r + 1) * ROW + k
+}
+
+fn key_of(t: Text, x: Option[Id]) -> u64 {
+    match x {
+        None => 0,
+        Some(i) => match find(t, i) {
+            Some((r, k)) => key(r, k),
+            None => 0,
+        },
+    }
+}
+
+// ---- Run surgery -------------------------------------------------------------------------
+// Inserts run `x` before element `k` of run `r`; returns its visible index and UTF-16 index.
+fn put_insert(mut t: Text, r: u64, k: u64, x: Run, b: Bytes) -> (u64, u64) {
+    let nr = run_count(t)
+    let c = before(t, r)
+    let mut fresh: Bytes = list.new()
+    let mut lo = r
+    if r > 0 {
+        lo = r - 1
+        put_run(mut fresh, run_at(t.runs, r - 1))
+    }
+    let mut hi = r
+    let mut kb: u64 = 0
+    let mut ku: u64 = 0
+    let mut seen: u64 = 0
+    if k > 0 {
+        let y = run_at(t.runs, r)
+        if y.flags & DEAD == 0 {
+            let (wb, wu) = walk(t.text, c.octets, k)
+            kb = wb
+            ku = wu
+            seen = k
+        }
+        put_run(mut fresh, piece(y, 0, k, kb, ku))
+        put_run(mut fresh, x)
+        put_run(mut fresh, piece(y, k, y.ids, y.octets - kb, y.units - ku))
+        hi = r + 1
+    } else {
+        put_run(mut fresh, x)
+        if r < nr {
+            put_run(mut fresh, run_at(t.runs, r))
+            hi = r + 1
+        }
+    }
+    splice(mut t.text, c.octets + kb, 0, b)
+    replace(mut t, lo, hi, normalize(fresh))
+    (c.scalars + seen, c.units + ku)
+}
+
+// Kills elements k0..k1 of live run r; returns their visible index, UTF-16 index and units.
+fn kill(mut t: Text, r: u64, k0: u64, k1: u64) -> (u64, u64, u64) {
+    let nr = run_count(t)
+    let c = before(t, r)
+    let y = run_at(t.runs, r)
+    let (b0, u0) = walk(t.text, c.octets, k0)
+    let (b1, u1) = walk(t.text, c.octets + b0, k1 - k0)
+    let mut fresh: Bytes = list.new()
+    let mut lo = r
+    if r > 0 {
+        lo = r - 1
+        put_run(mut fresh, run_at(t.runs, r - 1))
+    }
+    if k0 > 0 {
+        put_run(mut fresh, piece(y, 0, k0, b0, u0))
+    }
+    let mut gone = piece(y, k0, k1, 0, 0)
+    gone.flags = y.flags | DEAD
+    put_run(mut fresh, gone)
+    if k1 < y.ids {
+        put_run(mut fresh, piece(y, k1, y.ids, y.octets - b0 - b1, y.units - u0 - u1))
+    }
+    let mut hi = r + 1
+    if r + 1 < nr {
+        put_run(mut fresh, run_at(t.runs, r + 1))
+        hi = r + 2
+    }
+    splice(mut t.text, c.octets + b0, b1, list.new())
+    replace(mut t, lo, hi, normalize(fresh))
+    (c.scalars + k0, c.units + u0, u1)
+}
+
+// Elements k0..k1 of run y as a run of their own.
+fn piece(y: Run, k0: u64, k1: u64, octets: u64, units: u64) -> Run {
+    Run(
+        site: y.site,
+        counter: y.counter + k0,
+        ids: k1 - k0,
+        units,
+        octets,
+        flags: y.flags,
+        left: elem_left(y, k0),
+        right: y.right,
+    )
+}
+
+fn mergeable(a: Run, b: Run) -> bool {
+    if a.site != b.site || a.counter + a.ids != b.counter || a.flags != b.flags {
+        return false
+    }
+    if a.flags & SETTLED != 0 {
+        return true
+    }
+    same(b.left, Some(make_id(a.site, b.counter - 1))) && same(b.right, a.right)
+}
+
+fn normalize(fresh: Bytes) -> Bytes {
+    let mut out: Bytes = list.new()
+    let n = list.len(fresh) / RUN
+    if n == 0 {
+        return out
+    }
+    let mut acc = run_at(fresh, 0)
+    let mut i: u64 = 1
+    while i < n {
+        let y = run_at(fresh, i)
+        if mergeable(acc, y) {
+            acc.ids += y.ids
+            acc.units += y.units
+            acc.octets += y.octets
+        } else {
+            put_run(mut out, acc)
+            acc = y
+        }
+        i += 1
+    }
+    put_run(mut out, acc)
+    out
+}
+
+// Replaces runs lo..hi with `fresh` and brings `index` and `sums` up to date.
+fn replace(mut t: Text, lo: u64, hi: u64, fresh: Bytes) {
+    let mut r = lo
+    while r < hi {
+        let y = run_at(t.runs, r)
+        let i = idx_upper(t, y.site, y.counter) - 1
+        splice(mut t.index, i * IDX, IDX, list.new())
+        r += 1
+    }
+    splice(mut t.runs, lo * RUN, (hi - lo) * RUN, fresh)
+    let m = list.len(fresh) / RUN
+    let old = hi - lo
+    if m != old {
+        let n = list.len(t.index) / IDX
+        let mut i: u64 = 0
+        while i < n {
+            let ord = word(t.index, i * IDX + 12)
+            if ord >= hi {
+                put_word(mut t.index, i * IDX + 12, ord + m - old)
+            }
+            i += 1
+        }
+    }
+    let mut j: u64 = 0
+    while j < m {
+        let y = run_at(fresh, j)
+        let i = idx_upper(t, y.site, y.counter)
+        let mut rec: Bytes = list.new()
+        list.put_word_le(mut rec, y.site)
+        push_word(mut rec, y.counter)
+        push_word(mut rec, y.ids)
+        push_word(mut rec, lo + j)
+        splice(mut t.index, i * IDX, 0, rec)
+        j += 1
+    }
+    rebuild_sums(mut t, lo / BLOCK)
+}
+
+fn rebuild_sums(mut t: Text, from_block: u64) {
+    let nr = run_count(t)
+    let mut b = from_block
+    if b > 0 && b * SUM >= list.len(t.sums) {
+        b -= 1
+    }
+    let mut c = Cum(scalars: 0, units: 0, octets: 0)
+    if b * SUM < list.len(t.sums) {
+        c = sum_at(t, b)
+    }
+    list.truncate(mut t.sums, b * SUM)
+    let mut r = b * BLOCK
+    while r < nr {
+        if r % BLOCK == 0 {
+            push_word(mut t.sums, c.scalars)
+            push_word(mut t.sums, c.units)
+            push_word(mut t.sums, c.octets)
+        }
+        c = plus(c, run_at(t.runs, r))
+        r += 1
+    }
+}
+
+// Replaces `remove` octets at `at` with `add`.
+fn splice(mut b: Bytes, at: u64, remove: u64, add: Bytes) {
+    let old = list.len(b)
+    let n = list.len(add)
+    let tail = old - at - remove
+    if n > remove {
+        list.append(mut b, list.slice(add, 0, n - remove))
+        list.copy_within(mut b, at + remove, at + n, tail)
+        list.copy_from_slice(mut b, at, add)
+    } else {
+        list.copy_from_slice(mut b, at, add)
+        list.copy_within(mut b, at + remove, at + n, tail)
+        list.truncate(mut b, old - remove + n)
+    }
+}
+
+// ---- Lookup ------------------------------------------------------------------------------
+fn run_count(t: Text) -> u64 {
+    list.len(t.runs) / RUN
+}
+
+fn first_id(t: Text, r: u64) -> Id {
+    let y = run_at(t.runs, r)
+    make_id(y.site, y.counter)
+}
+
+// Records of `index` whose start is at or before (site, counter).
+fn idx_upper(t: Text, site: u32, counter: u64) -> u64 {
+    let mut lo: u64 = 0
+    let mut hi = list.len(t.index) / IDX
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let s: u32 = list.word_le(t.index, mid * IDX)
+        if (s, word(t.index, mid * IDX + 4)) <= (site, counter) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+// The run ordinal and offset of an ID.
+fn find(t: Text, x: Id) -> Option[(u64, u64)] {
+    let c = widen(x.counter)
+    let i = idx_upper(t, x.site, c)
+    if i == 0 {
+        return None
+    }
+    let at = (i - 1) * IDX
+    let s: u32 = list.word_le(t.index, at)
+    let start = word(t.index, at + 4)
+    if s != x.site || c >= start + word(t.index, at + 8) {
+        return None
+    }
+    Some((word(t.index, at + 12), c - start))
+}
+
+// Whether any of site's counters first..first+n is present.
+fn present_any(t: Text, site: u32, first: u64, n: u64) -> bool {
+    let i = idx_upper(t, site, first + n - 1)
+    if i == 0 {
+        return false
+    }
+    let at = (i - 1) * IDX
+    let s: u32 = list.word_le(t.index, at)
+    s == site && word(t.index, at + 4) + word(t.index, at + 8) > first
+}
+
+fn sum_at(t: Text, b: u64) -> Cum {
+    Cum(scalars: word(t.sums, b * SUM), units: word(t.sums, b * SUM + 4), octets: word(t.sums, b *
+        SUM + 8))
+}
+
+// Totals before run r.
+fn before(t: Text, r: u64) -> Cum {
+    let nb = list.len(t.sums) / SUM
+    if nb == 0 {
+        return Cum(scalars: 0, units: 0, octets: 0)
+    }
+    let mut b = r / BLOCK
+    if b >= nb {
+        b = nb - 1
+    }
+    let mut c = sum_at(t, b)
+    let mut i = b * BLOCK
+    while i < r {
+        c = plus(c, run_at(t.runs, i))
+        i += 1
+    }
+    c
+}
+
+// The run and offset holding live scalar `at` (< len), and the totals before that run.
+fn seek(t: Text, at: u64) -> (u64, u64, Cum) {
+    let nb = list.len(t.sums) / SUM
+    let mut lo: u64 = 0
+    let mut hi = nb
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if sum_at(t, mid).scalars <= at {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let mut c = sum_at(t, lo)
+    let mut r = lo * BLOCK
+    loop {
+        let y = run_at(t.runs, r)
+        if y.flags & DEAD == 0 && c.scalars + y.ids > at {
+            return (r, at - c.scalars, c)
+        }
+        c = plus(c, y)
+        r += 1
+    }
+}
+
+// UTF-8 byte offset of visible index `at` (<= len).
+fn byte_of(t: Text, at: u64) -> u64 {
+    if at == len(t) {
+        return list.len(t.text)
+    }
+    let (_r, k, c) = seek(t, at)
+    let (b, _u) = walk(t.text, c.octets, k)
+    c.octets + b
+}
+
+fn plus(c: Cum, y: Run) -> Cum {
+    Cum(scalars: if y.flags & DEAD == 0 {
+        c.scalars + y.ids
+    } else {
+        c.scalars
+    }, units: c.units + y.units, octets: c.octets + y.octets)
+}
+
+// ---- Records -----------------------------------------------------------------------------
+fn run_at(runs: Bytes, r: u64) -> Run {
+    let at = r * RUN
+    let site: u32 = list.word_le(runs, at)
+    let flags: u32 = list.word_le(runs, at + 20)
+    Run(
+        site,
+        counter: word(runs, at + 4),
+        ids: word(runs, at + 8),
+        units: word(runs, at + 12),
+        octets: word(runs, at + 16),
+        flags,
+        left: origin_at(runs, at + 24),
+        right: origin_at(runs, at + 32),
+    )
+}
+
+fn origin_at(runs: Bytes, at: u64) -> Option[Id] {
+    let site: u32 = list.word_le(runs, at)
+    let counter: u32 = list.word_le(runs, at + 4)
+    if site == NO_SITE {
+        None
+    } else {
+        Some(Id(site, counter))
+    }
+}
+
+fn put_run(mut out: Bytes, y: Run) {
+    list.put_word_le(mut out, y.site)
+    push_word(mut out, y.counter)
+    push_word(mut out, y.ids)
+    push_word(mut out, y.units)
+    push_word(mut out, y.octets)
+    list.put_word_le(mut out, y.flags)
+    put_origin(mut out, y.left)
+    put_origin(mut out, y.right)
+}
+
+fn put_origin(mut out: Bytes, x: Option[Id]) {
+    match x {
+        Some(i) => {
+            list.put_word_le(mut out, i.site)
+            list.put_word_le(mut out, i.counter)
+        },
+        None => {
+            list.put_word_le(mut out, NO_SITE)
+            push_word(mut out, 0)
+        },
+    }
+}
+
+fn word(b: Bytes, at: u64) -> u64 {
+    let x: u32 = list.word_le(b, at)
+    int.widen(x)
+}
+
+fn push_word(mut b: Bytes, x: u64) {
+    let v: u32 = int.narrow(x)
+    list.put_word_le(mut b, v)
+}
+
+fn put_word(mut b: Bytes, at: u64, x: u64) {
+    let v: u32 = int.narrow(x)
+    list.set_word_le(mut b, at, v)
+}
+
+// ---- Small helpers -----------------------------------------------------------------------
+fn elem_left(y: Run, k: u64) -> Option[Id] {
+    if k == 0 {
+        y.left
+    } else {
+        Some(make_id(y.site, y.counter + k - 1))
+    }
+}
+
+fn make_id(site: u32, counter: u64) -> Id {
+    Id(site, counter: int.narrow(counter))
+}
+
+fn widen(x: u32) -> u64 {
+    int.widen(x)
+}
+
+fn same(a: Option[Id], b: Option[Id]) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => x.site == y.site && x.counter == y.counter,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn least(a: u64, b: u64) -> u64 {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+fn reserved(x: Option[Id]) -> bool {
+    match x {
+        Some(i) => i.site == NO_SITE,
+        None => false,
+    }
+}
+
+fn push_span(mut out: List[IdSpan], site: u32, counter: u64, n: u64) {
+    let last = list.len(out)
+    if last > 0 {
+        let p = out[last - 1]
+        if p.id.site == site && widen(p.id.counter) + widen(p.count) == counter {
+            let _ = list.set(mut out, last - 1, IdSpan(id: p.id, count: int.narrow(widen(p.count) +
+                n)))
+            return
+        }
+    }
+    list.push(mut out, IdSpan(id: make_id(site, counter), count: int.narrow(n)))
+}
+
+// Byte length of the UTF-8 scalar with this lead byte.
+fn width(b: u8) -> u64 {
+    if b < 0x80 {
+        1
+    } else if b < 0xE0 {
+        2
+    } else if b < 0xF0 {
+        3
+    } else {
+        4
+    }
+}
+
+// Bytes and UTF-16 units of the n scalars at byte `from`.
+fn walk(text: Bytes, from: u64, n: u64) -> (u64, u64) {
+    let mut at = from
+    let mut u: u64 = 0
+    let mut i: u64 = 0
+    while i < n {
+        let w = width(text[at])
+        at += w
+        u += if w == 4 {
+            2
+        } else {
+            1
+        }
+        i += 1
+    }
+    (at - from, u)
+}
+
+// Scalars and UTF-16 units of valid UTF-8.
+fn measure(b: Bytes) -> Cum {
+    let mut s: u64 = 0
+    let mut u: u64 = 0
+    for x in b {
+        if x < 0x80 || x >= 0xC0 {
+            s += 1
+            u += if x >= 0xF0 {
+                2
+            } else {
+                1
+            }
+        }
+    }
+    Cum(scalars: s, units: u, octets: list.len(b))
+}
