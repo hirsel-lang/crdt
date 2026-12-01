@@ -19,11 +19,15 @@ pub type Trace: codec {
     steps: List[Step]
 }
 
+// `clear_edge` and `dead_mark_anchor` are the test hooks `loro-oracle` reads (DESIGN §7.3,
+// differences 4 and 5), each set when some local insert met its case; see `probe`.
 pub type Replay: codec {
     outcomes: List[Outcome],
     log: List[crdt.Op],
     texts: List[crdt.Text],
-    spans: List[List[crdt.Span]]
+    spans: List[List[crdt.Span]],
+    clear_edge: bool,
+    dead_mark_anchor: bool
 }
 
 // One element of a `Text`, read from its encoded `runs` column.
@@ -56,10 +60,22 @@ pub fn run(tr: Trace) -> Replay {
     }
     let mut log: List[crdt.Op] = list.new()
     let mut outcomes: List[Outcome] = list.new()
+    // held[r]: the log indexes of the marks replica r authored or accepted.
+    let mut held: List[List[u64]] = list.new()
+    i = 0
+    while i < tr.replicas {
+        list.push(mut held, list.new())
+        i += 1
+    }
+    let mut clear_edge = false
+    let mut dead_mark_anchor = false
     for s in tr.steps {
         match s {
             Typing(replica: r, at: at, text: x) => {
                 let ri: u64 = int.widen(r)
+                let (edge, dead) = probe(texts[ri], log, held[ri], at)
+                clear_edge = clear_edge || edge
+                dead_mark_anchor = dead_mark_anchor || dead
                 let mut ops: List[crdt.Op] = list.new()
                 match crdt.insert(mut texts[ri], mut authors[ri], mut ops, at, x) {
                     Ok(()) => {
@@ -91,6 +107,7 @@ pub fn run(tr: Trace) -> Replay {
                     expansion(e)) {
                     Ok(()) => {
                         for op in ops {
+                            list.push(mut held[ri], list.len(log))
                             list.push(mut log, dup(op))
                         }
                         list.push(mut outcomes, Authored)
@@ -100,6 +117,17 @@ pub fn run(tr: Trace) -> Replay {
             },
             Delivery(replica: r, op: k) => {
                 let o = deliver(mut texts[widen(r)], log[widen(k)])
+                let accepted = match o {
+                    Applied(_) => true,
+                    _ => false,
+                }
+                let marks = match log[widen(k)] {
+                    Mark(_) => true,
+                    _ => false,
+                }
+                if accepted && marks && !list.contains(held[widen(r)], widen(k)) {
+                    list.push(mut held[widen(r)], widen(k))
+                }
                 list.push(mut outcomes, take o)
             },
             Restamped(replica: r, op: k) => {
@@ -118,7 +146,82 @@ pub fn run(tr: Trace) -> Replay {
         crdt.spans(t, mut found)
         list.push(mut spans, take found)
     }
-    Replay(outcomes, log, texts, spans)
+    Replay(outcomes, log, texts, spans, clear_edge, dead_mark_anchor)
+}
+
+// Before a local insert at visible index `at` into `t`, whose held marks are the log entries
+// `held`: whether the insert lands at a resolved edge of a clear with an expanding edge (the
+// clear of a key whose expand is not `Both`, DESIGN §7.3 difference 4), and whether the gap
+// holds, on one of its tombstones, an anchor of an unshadowed mark that covers no live element
+// (difference 5).
+fn probe(t: crdt.Text, log: List[crdt.Op], held: List[u64], at: u64) -> (bool, bool) {
+    let mut edge = false
+    let mut dead = false
+    for k in held {
+        match log[k] {
+            Mark(x) => {
+                let from = crdt.resolve(t, x.start)
+                let to = crdt.resolve(t, x.end)
+                let clear = match x.value {
+                    Some(_) => false,
+                    None => true,
+                }
+                if clear && expands(x) && (from == Some(at) || to == Some(at)) {
+                    edge = true
+                }
+                if from == to && (on_gap(t, x.start, at) || on_gap(t, x.end, at)) && !shadowed(t,
+                    log, held, x) {
+                    dead = true
+                }
+            },
+            _ => {},
+        }
+    }
+    (edge, dead)
+}
+
+// Whether some edge of the mark expands: a start after the first marked element or an end
+// before the element after the last.
+fn expands(x: crdt.Mark) -> bool {
+    let s = match x.start {
+        Before(_) => false,
+        _ => true,
+    }
+    let e = match x.end {
+        After(_) => false,
+        _ => true,
+    }
+    s || e
+}
+
+// Whether the anchor names a tombstone of the visible gap at `at`.
+fn on_gap(t: crdt.Text, a: crdt.Anchor, at: u64) -> bool {
+    let x = match a {
+        Before(id) => id,
+        After(id) => id,
+        _ => return false,
+    }
+    match crdt.locate(t, x) {
+        Dead(i) => i == at,
+        _ => false,
+    }
+}
+
+// Whether a held mark of the same key with a greater (stamp, site, counter) encloses `x`.
+fn shadowed(t: crdt.Text, log: List[crdt.Op], held: List[u64], x: crdt.Mark) -> bool {
+    for k in held {
+        match log[k] {
+            Mark(y) => {
+                if y.key == x.key && (y.stamp, y.id.site, y.id.counter) > (x.stamp, x.id.site,
+                    x.id.counter) && crdt.compare(t, y.start, x.start) != Some(Greater) &&
+                    crdt.compare(t, x.end, y.end) != Some(Greater) {
+                    return true
+                }
+            },
+            _ => {},
+        }
+    }
+    false
 }
 
 // `Expand` by number: 0 `None`, 1 `Before`, 2 `After`, anything else `Both`.

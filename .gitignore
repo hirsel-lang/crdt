@@ -1,3 +1,4 @@
 .hirsel-core/
 __pycache__/
 node_modules/
+/oracle/target/

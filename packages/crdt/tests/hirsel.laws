@@ -1,4 +1,7 @@
 hirsel.laws 1
+local/crdt_laws@1/converge/a_clear_of_a_link_takes_text_typed_at_its_start src=60bc2090650dbdd8 sig=5deb69a2a75f9367 run=a3d01b96a26b426e bug=- oracle=- rows=pending
+local/crdt_laws@1/converge/a_deleted_mark_still_places_text_and_is_reported src=97f6c8e5b2ee8d41 sig=5deb69a2a75f9367 run=a3d01b96a26b426e bug=- oracle=- rows=pending
+local/crdt_laws@1/converge/a_growing_start_rests_on_the_live_neighbour src=b1bc7519989c047e sig=5deb69a2a75f9367 run=a3d01b96a26b426e bug=- oracle=- rows=pending
 local/crdt_laws@1/converge/an_earlier_mark_that_reaches_further_still_wins_there src=0b899acac2900143 sig=5deb69a2a75f9367 run=a3d01b96a26b426e bug=- oracle=- rows=pending
 local/crdt_laws@1/converge/figure_4_left_child_of_a_descendant_right_origin src=d5db3e5f1cbd9b0e sig=6f90239f277c6686 run=a3d01b96a26b426e bug=- oracle=- rows=pending
 local/crdt_laws@1/converge/figure_5_shopping_lists_do_not_interleave src=6782ecdb14a9d91a sig=6f90239f277c6686 run=a3d01b96a26b426e bug=- oracle=- rows=pending

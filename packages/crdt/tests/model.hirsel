@@ -155,34 +155,47 @@ fn wrong_side(m: Model, rank: List[u64], a: crdt.Anchor, lo: u64, hi: u64, p: u6
     }
 }
 
-// Marks `[from, to)` of the visible text. An edge that expands rests on the neighbouring
-// element of the full sequence, tombstones included, or on the start or end of the text.
+// Marks `[from, to)` of the visible text. `expand` is the key's; a clear expands at its start
+// exactly when the key does not at its end, and at its end exactly when the key does not at its
+// start. An edge that expands rests on the neighbouring live element, or on the start or end of
+// the text; an edge that does not rests on the marked element.
 pub fn mark_text(mut m: Model, site: u32, counter: u32, from: u64, to: u64, key: String,
     value: Option[Bytes], expand: crdt.Expand) -> crdt.Op {
-    let seq = order(m)
     let vis = live(m)
-    let p0 = position(seq, vis[from])
-    let p1 = position(seq, vis[to - 1])
-    let (grows_start, grows_end) = match expand {
+    let (key_start, key_end) = match expand {
         None => (false, false),
         Before => (true, false),
         After => (false, true),
         Both => (true, true),
     }
-    let mut start: crdt.Anchor = Before(id_at(m, seq[p0]))
+    let clear = match value {
+        Some(_) => false,
+        None => true,
+    }
+    let grows_start = if clear {
+        !key_end
+    } else {
+        key_start
+    }
+    let grows_end = if clear {
+        !key_start
+    } else {
+        key_end
+    }
+    let mut start: crdt.Anchor = Before(id_at(m, vis[from]))
     if grows_start {
-        start = if p0 == 0 {
+        start = if from == 0 {
             Start
         } else {
-            After(id_at(m, seq[p0 - 1]))
+            After(id_at(m, vis[from - 1]))
         }
     }
-    let mut end: crdt.Anchor = After(id_at(m, seq[p1]))
+    let mut end: crdt.Anchor = After(id_at(m, vis[to - 1]))
     if grows_end {
-        end = if p1 + 1 == list.len(seq) {
+        end = if to == list.len(vis) {
             End
         } else {
-            Before(id_at(m, seq[p1 + 1]))
+            Before(id_at(m, vis[to]))
         }
     }
     let stamp = m.clock + 1

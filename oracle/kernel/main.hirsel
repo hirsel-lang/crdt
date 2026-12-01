@@ -1,0 +1,363 @@
+// The kernel side of `loro-oracle` (DESIGN §7.3). Each argument names a job file the Rust tool
+// in `oracle/` wrote: one kernel trace as JSON. The job runs through the `replay` export as an
+// encoded `trace.Trace`; one JSON line per job reports the text of the replicas that hold the
+// whole history, whether their encoded `Text` values are byte-equal and pass `verify`, and the
+// first refused step, the `spans` of the first of those replicas, whether some insert took a
+// dead left origin (difference 3 of DESIGN §7.3), and the replay's `clear_edge` and
+// `dead_mark_anchor` hooks (differences 4 and 5). The Rust tool compares the text with Loro's and
+// with `endContent`, and the spans with Loro's rich-text delta.
+//
+// Job: {"name": s, "replicas": n, "full": [replica..], "steps": [step..]} where a step is
+// {"r": replica, "at": i, "ins": s} (typing), {"r": replica, "at": i, "del": n} (erasing),
+// {"r": replica, "from": i, "to": j, "key": s, "expand": e, "value": s} (marking, `expand` as
+// `laws.trace.expansion` numbers it and always the key's, no `value` for a clear) or {"r": replica, "op": k}
+// (delivery of log entry k).
+type Job {
+    name: String,
+    replicas: u32,
+    full: List[u32],
+    steps: List[laws.trace.Step]
+}
+
+type Raw {
+    r: u32,
+    at: u64,
+    ins: Option[String],
+    del: Option[u64],
+    op: Option[u32],
+    from: u64,
+    to: u64,
+    key: Option[String],
+    expand: u32,
+    value: Option[String]
+}
+
+pub fn main(out: Stdout, d: Dir, argv: Args) -> Result[(), Exit] waits {
+    let mut i: u64 = 0
+    while i < args.len(argv) {
+        let Some(path) = args.get(argv, i) else {
+            return Error(Exit(status: 2))
+        }
+        let line = match std.file.read_string(d, string.from(path)) {
+            Ok(take s) => run(take s),
+            Error(_) => refusal(string.from(path), "the job file cannot be read"),
+        }
+        match stdout.write(out, line) {
+            Ok(()) => {},
+            Error(_) => return Error(Exit(status: 1)),
+        }
+        i += 1
+    }
+    Ok(())
+}
+
+fn run(take src: String) -> String {
+    let job = match std.json.decode(src, read_job) {
+        Ok(take j) => take j,
+        Error(_) => return refusal("?", "the job is not valid JSON"),
+    }
+    let Job(name, replicas, full, steps) = take job
+    let tr = laws.trace.Trace(epoch: 1, replicas, steps: take steps)
+    let c: std.codec.Codec[laws.trace.Replay] = std.codec.of()
+    let got = match std.codec.decode(c, laws.replay.replay(laws.trace.encoded(tr))) {
+        Ok(take g) => take g,
+        Error(_) => return refusal(name, "the replay export returned no Replay"),
+    }
+    let dead = match dead_left(tr, got) {
+        Some(d) => d,
+        None => return refusal(name, "the log does not hold one op per authored step"),
+    }
+    let mut refused: Option[u64] = None
+    let mut k: u64 = 0
+    while k < list.len(got.outcomes) && refused == None {
+        match got.outcomes[k] {
+            Refused(_) => {
+                refused = Some(k)
+            },
+            _ => {},
+        }
+        k += 1
+    }
+    let mut text = string.new()
+    let mut equal = true
+    let mut verified = true
+    let mut first: Bytes = list.new()
+    let mut n: u64 = 0
+    for r in full {
+        let t = got.texts[int.widen(r)]
+        let b = laws.trace.encoded(t)
+        if n == 0 {
+            let _ = crdt.read(t, mut text, 0, crdt.len(t))
+            first = b
+        } else if list.compare_bytes(b, first) != Equal {
+            equal = false
+        }
+        if !crdt.verify(t) {
+            verified = false
+        }
+        n += 1
+    }
+    let mut line = string.from("{\"name\":\"")
+    string.push(mut line, name)
+    string.push(mut line, "\",\"refused\":")
+    match refused {
+        Some(at) => string.push_u64(mut line, at),
+        None => string.push(mut line, "null"),
+    }
+    string.push(mut line, ",\"equal\":")
+    string.push(mut line, if equal {
+        "true"
+    } else {
+        "false"
+    })
+    string.push(mut line, ",\"verified\":")
+    string.push(mut line, if verified {
+        "true"
+    } else {
+        "false"
+    })
+    string.push(mut line, ",\"dead_left\":")
+    string.push(mut line, if dead {
+        "true"
+    } else {
+        "false"
+    })
+    string.push(mut line, ",\"clear_edge\":")
+    string.push(mut line, if got.clear_edge {
+        "true"
+    } else {
+        "false"
+    })
+    string.push(mut line, ",\"dead_mark_anchor\":")
+    string.push(mut line, if got.dead_mark_anchor {
+        "true"
+    } else {
+        "false"
+    })
+    string.push(mut line, ",\"spans\":[")
+    match list.first(full) {
+        Some(r) => {
+            let mut sep = ""
+            for x in got.spans[int.widen(r)] {
+                string.push(mut line, sep)
+                string.push(mut line, "{\"from\":")
+                string.push_u64(mut line, x.from)
+                string.push(mut line, ",\"to\":")
+                string.push_u64(mut line, x.to)
+                string.push(mut line, ",\"key\":\"")
+                string.push(mut line, x.key)
+                string.push(mut line, "\",\"value\":\"")
+                string.push(mut line, std.hex.encode(x.value))
+                string.push(mut line, "\"}")
+                sep = ","
+            }
+        },
+        None => {},
+    }
+    string.push(mut line, "],\"text\":\"")
+    string.push(mut line, std.hex.encode(string.as_bytes(text)))
+    string.push(mut line, "\"}\n")
+    line
+}
+
+// Whether some authored insert took a left origin that was dead at its replica when it was
+// authored: a `Delete` naming that ID had been authored there or delivered there. None when the
+// log does not hold exactly one op per authored step, the order `trace.run` appends in.
+fn dead_left(tr: laws.trace.Trace, got: laws.trace.Replay) -> Option[bool] {
+    let n = list.len(got.log)
+    // Each deleted ID with the delete that names it, packed as `id * 2^24 + op` and sorted.
+    let mut deleted: List[u64] = list.new()
+    let mut k: u64 = 0
+    while k < n {
+        match got.log[k] {
+            Delete(x) => {
+                for s in x.spans {
+                    let mut j: u32 = 0
+                    while j < s.count {
+                        list.push(mut deleted, packed(s.id.site, s.id.counter + j) * OPS + k)
+                        j += 1
+                    }
+                }
+            },
+            _ => {},
+        }
+        k += 1
+    }
+    list.sort(mut deleted, fn(a: u64, b: u64) -> Order {
+        order.compare(a, b)
+    })
+    // held[r * n + k]: replica r holds op k.
+    let mut held: Bytes = list.new()
+    let replicas = wide(tr.replicas)
+    list.fill(mut held, replicas * n, 0)
+    let mut op: u64 = 0
+    let mut dead = false
+    let mut i: u64 = 0
+    while i < list.len(tr.steps) && i < list.len(got.outcomes) {
+        let authored = match got.outcomes[i] {
+            Authored => true,
+            _ => false,
+        }
+        let author: Option[u32] = match tr.steps[i] {
+            Delivery(replica: r, op: d) => {
+                if !authored {
+                    held[wide(r) * n + wide(d)] = 1
+                }
+                None
+            },
+            Typing(replica: r, at: _, text: _) => Some(r),
+            Erasing(replica: r, at: _, count: _) => Some(r),
+            Marking(replica: r, from: _, to: _, key: _, value: _, expand: _) => Some(r),
+            _ => None,
+        }
+        match author {
+            Some(r) => {
+                if authored {
+                    if op >= n {
+                        return None
+                    }
+                    let row = wide(r) * n
+                    match got.log[op] {
+                        Insert(x) => match x.left {
+                            Some(l) => {
+                                if killed(deleted, held, row, packed(l.site, l.counter)) {
+                                    dead = true
+                                }
+                            },
+                            None => {},
+                        },
+                        _ => {},
+                    }
+                    held[row + op] = 1
+                    op += 1
+                }
+            },
+            None => {},
+        }
+        i += 1
+    }
+    if op == n {
+        Some(dead)
+    } else {
+        None
+    }
+}
+
+const OPS: u64 = 16777216
+
+fn packed(site: u32, counter: u32) -> u64 {
+    let s: u64 = int.widen(site)
+    let c: u64 = int.widen(counter)
+    s * 4294967296 + c
+}
+
+// Whether replica row `row` holds a delete of the ID `id`.
+fn killed(deleted: List[u64], held: Bytes, row: u64, id: u64) -> bool {
+    let mut lo: u64 = 0
+    let mut hi = list.len(deleted)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if deleted[mid] < id * OPS {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    while lo < list.len(deleted) && deleted[lo] / OPS == id {
+        if held[row + deleted[lo] % OPS] == 1 {
+            return true
+        }
+        lo += 1
+    }
+    false
+}
+
+fn refusal(name: String, why: String) -> String {
+    let mut line = string.from("{\"name\":\"")
+    string.push(mut line, name)
+    string.push(mut line, "\",\"error\":\"")
+    string.push(mut line, why)
+    string.push(mut line, "\"}\n")
+    line
+}
+
+fn read_job(s: String, mut c: std.json.Cursor) -> Result[Job, std.json.Error] {
+    std.json.record_of(s, mut c, Job(name: string.new(), replicas: 0, full: list.new(),
+        steps: list.new()), fn(key: String, input: String, mut v: std.json.Cursor, mut j: Job) ->
+        Result[(), std.json.Error] {
+        if key == "name" {
+            j.name = std.json.read_string(input, mut v)?
+        } else if key == "replicas" {
+            j.replicas = int.narrow(std.json.read_u64(input, mut v)?)
+        } else if key == "full" {
+            j.full = std.json.list_of(input, mut v, read_u32)?
+        } else if key == "steps" {
+            j.steps = std.json.list_of(input, mut v, read_step)?
+        } else {
+            std.json.skip_value(input, mut v)?
+        }
+        Ok(())
+    })
+}
+
+fn read_u32(s: String, mut c: std.json.Cursor) -> Result[u32, std.json.Error] {
+    Ok(int.narrow(std.json.read_u64(s, mut c)?))
+}
+
+fn read_step(s: String, mut c: std.json.Cursor) -> Result[laws.trace.Step, std.json.Error] {
+    let raw = std.json.record_of(s, mut c, Raw(r: 0, at: 0, ins: None, del: None, op: None, from: 0,
+        to: 0, key: None, expand: 0, value: None), fn(key: String, input: String,
+        mut v: std.json.Cursor, mut x: Raw) -> Result[(), std.json.Error] {
+        if key == "r" {
+            x.r = int.narrow(std.json.read_u64(input, mut v)?)
+        } else if key == "at" {
+            x.at = std.json.read_u64(input, mut v)?
+        } else if key == "ins" {
+            x.ins = Some(std.json.read_string(input, mut v)?)
+        } else if key == "del" {
+            x.del = Some(std.json.read_u64(input, mut v)?)
+        } else if key == "op" {
+            x.op = Some(int.narrow(std.json.read_u64(input, mut v)?))
+        } else if key == "from" {
+            x.from = std.json.read_u64(input, mut v)?
+        } else if key == "to" {
+            x.to = std.json.read_u64(input, mut v)?
+        } else if key == "key" {
+            x.key = Some(std.json.read_string(input, mut v)?)
+        } else if key == "expand" {
+            x.expand = int.narrow(std.json.read_u64(input, mut v)?)
+        } else if key == "value" {
+            x.value = Some(std.json.read_string(input, mut v)?)
+        } else {
+            std.json.skip_value(input, mut v)?
+        }
+        Ok(())
+    })?
+    match raw.op {
+        Some(k) => return Ok(Delivery(replica: raw.r, op: k)),
+        None => {},
+    }
+    match raw.del {
+        Some(n) => return Ok(Erasing(replica: raw.r, at: raw.at, count: n)),
+        None => {},
+    }
+    let Raw(r, at, ins, del: _, op: _, from, to, key, expand, value) = take raw
+    match key {
+        Some(take k) => {
+            let v = match value {
+                Some(take x) => Some(string.into_bytes(take x)),
+                None => None,
+            }
+            return Ok(Marking(replica: r, from, to, key: take k, value: v, expand))
+        },
+        None => {},
+    }
+    match ins {
+        Some(take t) => Ok(Typing(replica: r, at, text: take t)),
+        None => Error(WrongKind(0)),
+    }
+}
+
+fn wide(x: u32) -> u64 {
+    int.widen(x)
+}

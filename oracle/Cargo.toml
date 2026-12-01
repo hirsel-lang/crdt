@@ -1,0 +1,16 @@
+[package]
+name = "crdt-oracle"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "The loro-oracle law of hirsel.ai/crdt: real and generated traces through Loro and the kernel."
+license = "MIT"
+
+[dependencies]
+# Upstream Loro at a fixed release (DESIGN §7.3, §10 Q8). Bump it deliberately.
+loro = "=1.19.1"
+serde_json = "1"
+flate2 = "1"
+
+[profile.release]
+debug = false

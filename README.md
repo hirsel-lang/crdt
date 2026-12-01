@@ -13,7 +13,10 @@ through concurrent edits, with anchors a host can also use for cursors.
 packages/crdt/            the package hirsel.ai/crdt@1, module `crdt`
 packages/crdt/tests/      local/crdt_laws: the model, the trace generator, `converge`, the
                           `replay` export (parity/) and the parity vector printer (main)
+oracle/                   the loro-oracle law: a Rust tool on upstream Loro, built only in CI
+oracle/kernel/            local/crdt_oracle: runs the oracle's kernel jobs through `replay`
 tools/parity.mjs          runs the parity law against the wasm32 build
+tools/fetch-traces.sh     fetches the pinned editing traces and checks their digests
 ```
 
 ## Order: Fugue, and its direction
@@ -162,7 +165,8 @@ Each local edit applies itself to `t` and appends the op to send to `out`.
   - A `count` of 0 is `Ok` and appends nothing.
   - `Range` when `at + count > len(t)`.
 - **`mark`** gives `key` the value `value` on the live scalars in `[from, to)`, or clears the
-  key there when `value` is `None`. `expand` says which edges take in text typed at them.
+  key there when `value` is `None`. `expand` is the key's on every call, a clear's included,
+  and says which edges take in text typed at them.
   - It appends one `Mark` with the ID `(a.site, a.counter)`, and `a.counter` advances by 1.
     Its stamp is `clock + 1`, which becomes the text's clock.
   - `from == to` is `Ok` and appends nothing.
@@ -269,15 +273,21 @@ A mark covers the scalars `x` with `start <= Before(x)` and `After(x) <= end`. D
 scalar moves no anchor: the tombstone keeps its points.
 
 **Edges.** `mark` picks each anchor from `expand`. An edge that does not grow holds on to the
-marked scalar; an edge that grows holds on to the neighbour outside, in the full sequence with
-tombstones, so text typed between them falls inside.
+marked scalar; an edge that grows holds on to the live neighbour outside, so it covers the
+tombstones of that gap and text typed anywhere in the gap falls inside.
 
 | `expand` | start | end |
 |---|---|---|
 | `None` | `Before(first)` | `After(last)` |
-| `Before` | `After(previous)`, or `Start` | `After(last)` |
-| `After` | `Before(first)` | `Before(next)`, or `End` |
-| `Both` | `After(previous)`, or `Start` | `Before(next)`, or `End` |
+| `Before` | `After(previous live)`, or `Start` | `After(last)` |
+| `After` | `Before(first)` | `Before(next live)`, or `End` |
+| `Both` | `After(previous live)`, or `Start` | `Before(next live)`, or `End` |
+
+**Clears.** A clear's start is the end of the marked text before it, and its end is the start
+of the marked text after it. So `mark` turns the key's expand over for a clear: it grows at its
+start exactly when the key does not grow at its end, and at its end exactly when the key does
+not grow at its start. `None` clears as `Both`, `After` as `After`, `Before` as `Before` and
+`Both` as `None`.
 
 **Which mark wins.** On each scalar and for each key, the covering mark with the greatest
 `(stamp, site, counter)` gives the value. A stamp is one more than the largest stamp its author
@@ -360,7 +370,8 @@ scalar. The numbers, the machine, the profiles and the decision rule's outcome a
 
 ## Laws
 
-Both laws live in `packages/crdt/tests`, the package `local/crdt_laws`.
+`converge` and `parity` live in `packages/crdt/tests`, the package `local/crdt_laws`.
+`loro-oracle` lives in `oracle/`.
 
 ### `converge`
 
@@ -399,7 +410,7 @@ from it. For a local insert it tries every place of the gap against every anchor
 leaves out the marks a greater mark of their key encloses, found by comparing every pair,
 because the kernel no longer holds those and DESIGN §2.1 counts held marks.
 
-The five fixed cases above run through the same checks, and so do four mark cases with spans
+The five fixed cases above run through the same checks, and so do seven mark cases with spans
 derived by hand:
 
 | Case | Text | Spans |
@@ -408,6 +419,9 @@ derived by hand:
 | Bold on `ab` of `abcd` that grows at its end; `c` deleted; `x` typed after `b` | `abxd` | `b` on `[0, 3)` |
 | Mark on `bc` of `abc` that grows at its start; `a` deleted; `x` typed at 0 | `xbc` | `b` on `[0, 3)` |
 | Value 1 on `wd` of `wdn` growing at its end, then value 2 on `wd` not growing; `x` typed after `d` | `wdxn` | `b` = 2 on `[0, 2)`, `b` = 1 on `[2, 3)` |
+| Link on `[1, 6)` of `abcdefgh` that does not grow; link cleared on `[2, 4)`; `X` typed at 2 | `abXcdefgh` | `link` on `[1, 2)` and `[5, 7)` |
+| Bold on `bc` of `abcd` growing at its end; `bc` deleted; comment on `d` growing at both edges; `X` typed at 1 | `aXd` | `comment` on `[1, 3)` |
+| Bold on `bc` of `abcd` growing at its end; comment on `d` growing at both edges; `bc` deleted; `X` typed at 1 | `aXd` | `comment` on `[2, 3)`, and `dead_mark_anchor` set |
 
 A fifth case sets the clock to `0xFFFF_FFFF` and requires `mark` to refuse with `Stamp`,
 leaving the text, the author and `out` unchanged.
@@ -432,6 +446,83 @@ In CI, the native program prints the trace and native result for `converge` seed
 `replay` export, built for `wasm32-unknown-unknown`, replays each trace, and
 `tools/parity.mjs` requires byte-equal results.
 
+### `loro-oracle`
+
+Real editing traces run through upstream Loro and through the kernel, and the results must agree
+(DESIGN §7.3). The law has two parts, and neither is part of the package:
+
+- `oracle/` holds a Rust tool that depends on `loro` pinned at **1.19.1**. CI builds it in the
+  `loro-oracle` job.
+- `oracle/kernel` is the package `local/crdt_oracle`. It runs each kernel job through the
+  `replay` export of `local/crdt_laws`.
+
+**Traces.** `oracle/traces.txt` pins each trace by commit and SHA-256, and
+`tools/fetch-traces.sh` fetches them. There are three recorded families and one generated one:
+
+- every file of `josephg/editing-traces` 762fa6c in `sequential_traces/`, including
+  `ascii_only/`. Four `ascii_only` files are byte-identical to their siblings, so they run once;
+- the two files in `concurrent_traces/`, `clownschool` and `friendsforever`;
+- `automerge/automerge-perf` da212e9 `edit-by-index/editing-trace.js`;
+- 64 seeds of generated concurrent traces in the same format.
+
+The recorded traces never insert concurrently at one index. The generated ones do so on purpose.
+A generated trace has 2 to 4 agents and ten rounds:
+
+- each round starts with one agent merging every head;
+- two or more agents then branch from that point and insert at the same index;
+- each branch then inserts at that index again, edits elsewhere, or merges another branch.
+
+**Concurrent replay.** This follows the recipe in `concurrent_traces/README.md`:
+
+- A transaction applies to its parents' state, and a merge applies the operations the target
+  lacks.
+- One agent's transactions are totally ordered, so each agent keeps one replica. Before its next
+  transaction, that replica receives the transactions it lacks, in trace order. This brings it
+  exactly to the parents' version.
+- Agent `i` is Loro peer `i + 1` and site `i + 1`.
+- At the end, an observer replica receives every transaction in trace order. It and the last
+  transaction's replica hold the whole history.
+
+**Text.** The checks below hold on every trace. Every expected value comes from Loro, or from
+`endContent` where the trace records one:
+
+- no kernel step is refused;
+- the kernel's two full replicas are byte-equal and pass `verify`;
+- their text equals Loro's;
+- their text equals `endContent`.
+
+The text comparison catches a wrong order. With the tie-break in `place` reversed (`site > y.site`),
+the kernel's text differs from Loro's on all 64 generated traces.
+
+**Marks.** The tool also writes an augmented copy of every trace, with about 32 mark and clear
+steps:
+
+- each step uses one of the keys `bold` (`After`), `link` (`None`) and `comment` (`Both`);
+- a clear is Loro's `unmark`, and the kernel gets the key's expand and derives the clear's edges;
+- a step is added only at the end of a transaction that is a critical version.
+
+On the augmented traces, the kernel's text must equal Loro's, and its `spans` must equal Loro's
+rich-text delta, range for range and value for value.
+
+Difference 3 of DESIGN §7.3 is an insert whose left origin is a tombstone. This happens when
+`insert` places text after a tombstone that a held mark is anchored to. The kernel runner
+reports, for each job, whether some insert took a left origin that its replica already held as
+deleted. The comparison leaves out each concurrent augmented trace where one did, and it prints
+how many it left out and their names. Sequential traces are not left out for it, because there
+the visible text is the same.
+
+Two more differences leave augmented traces out of the span comparison. `trace.run` sets a hook
+for each before every local insert, and the kernel runner reports both:
+
+- **Difference 4, `clear_edge`.** An insert lands at a resolved edge of a clear of a key that is
+  not `Both`. Loro never grows a clear at its start; here a clear's edges follow the key.
+- **Difference 5, `dead_mark_anchor`.** The insert's gap holds, on one of its tombstones, an
+  anchor of a held mark that covers no live scalar. Loro forgets such a mark; here its anchors
+  still place the text. This is left out in sequential traces too.
+
+The comparison prints the count and names left out for each of differences 3, 4 and 5. A trace
+is counted under every difference it shows.
+
 ### Running them
 
 ```sh
@@ -440,6 +531,13 @@ hirsel run packages/crdt/tests --locked --grant Stdout > vectors.jsonl
 hirsel sdk ts packages/crdt/tests --locked --target wasm32-unknown-unknown \
   --entry local/crdt_laws@1/replay/replay --output sdk
 node tools/parity.mjs sdk vectors.jsonl
+
+tools/fetch-traces.sh traces
+cargo build --release --locked --manifest-path oracle/Cargo.toml
+oracle/target/release/crdt-oracle prepare traces work
+hirsel run oracle/kernel --locked --set build.root_limit=1073741824 --grant Stdout \
+  --dir work/jobs -- $(cd work/jobs && ls) > work/kernel.jsonl
+oracle/target/release/crdt-oracle compare work work/kernel.jsonl
 ```
 
 ## License

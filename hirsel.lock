@@ -20,6 +20,12 @@ source = "member:packages/crdt/tests"
 edges = ["hirsel.ai/crdt@1", "std@1"]
 
 [[package]]
+id = "local/crdt_oracle@1"
+version = "1.0.0"
+source = "member:oracle/kernel"
+edges = ["hirsel.ai/crdt@1", "local/crdt_laws@1", "std@1"]
+
+[[package]]
 id = "std@1"
 source = "toolchain"
 edges = []
