@@ -7,12 +7,15 @@ with no replay and no parse.
 
 It has the sequence (inserts, deletes, reads, ID lookups and UTF-16 conversion) and marks:
 ranges of text that carry a key and a value, anchored to scalar IDs so they follow the text
-through concurrent edits, with anchors a host can also use for cursors.
+through concurrent edits, with anchors a host can also use for cursors. It also has the epoch
+operations `compact`, `split` and `join`, which a single writer runs, and `rebase`, with which a
+client carries its uncommitted operations across them.
 
 ```
 packages/crdt/            the package hirsel.ai/crdt@1, module `crdt`
-packages/crdt/tests/      local/crdt_laws: the model, the trace generator, `converge`, the
-                          `replay` export (parity/) and the parity vector printer (main)
+packages/crdt/tests/      local/crdt_laws: the model, the trace generators, `converge`,
+                          `epochs`, the `replay` export (parity/) and the parity vector
+                          printer (main)
 oracle/                   the loro-oracle law: a Rust tool on upstream Loro, built only in CI
 oracle/kernel/            local/crdt_oracle: runs the oracle's kernel jobs through `replay`
 tools/parity.mjs          runs the parity law against the wasm32 build
@@ -90,6 +93,7 @@ pub type Span: codec + send { from: u64, to: u64, key: String, value: Bytes }
 pub type Presence = Live(u64) | Dead(u64) | Absent
 pub type EditError = Range | Counter | Stamp | Surrogate
 pub type ApplyError = Stale(u64) | Missing(Id) | Ahead(u32) | Malformed
+pub type StructureError = Missing(Id) | Overlap(Id) | Epoch
 ```
 
 - **IDs.** An insert of `n` scalars uses the IDs `id.counter … id.counter + n - 1`. The scalars
@@ -128,8 +132,8 @@ pub fn verify(t: Text) -> bool
     present and after it.
   - `marks` has the layout below: whole records, a byte area that the records cover exactly
     and in order, and UTF-8 keys.
-  - Every piece's anchors name present elements, its start is before its end, and its stamp
-    is between 1 and `clock`.
+  - Every piece's anchors name present elements, its start is before its end unless it is a
+    [closed edge](#epoch-operations), and its stamp is between 1 and `clock`.
   - The pieces are in strictly ascending `(key, stamp, site, counter, start)`.
   - No piece is enclosed by a piece of its key with a greater `(stamp, site, counter)`.
   - Pieces with one ID have the same key and value and do not overlap.
@@ -198,7 +202,9 @@ pub fn apply(mut t: Text, mut out: List[Edit], op: Op) -> Result[(), ApplyError]
 5. **Dependencies.** `Missing(id)` names the first absent dependency: the left origin, then the
    right origin, then the deleted IDs in span order; for a mark, the ID of its start anchor,
    then of its end anchor. An insert whose right origin is not after its left origin is
-   `Malformed`, and so is a mark whose start is not before its end.
+   `Malformed`, and so is a mark whose start is not before its end, unless it is a
+   [closed edge](#epoch-operations): `[Start, Start]` or `[End, End]`. A closed edge applies as
+   a piece that covers nothing.
 6. **Stamp.** A mark whose stamp is above `clock + 1` is `Ahead(c)`, where `c` is the text's
    clock: its author had applied marks this text has not. Deliver those first.
 
@@ -229,6 +235,9 @@ pub fn spans(t: Text, mut out: List[Span])
 pub fn anchor(t: Text, at: u64, expand_toward: Expand) -> Option[Anchor]
 pub fn resolve(t: Text, a: Anchor) -> Option[u64]
 pub fn compare(t: Text, a: Anchor, b: Anchor) -> Option[Order]
+pub fn reanchor(t: Text, a: Anchor) -> Anchor
+pub fn head(t: Text) -> Anchor
+pub fn tail(t: Text) -> Anchor
 ```
 
 - **`read`** appends the live text in `[from, to)`. It returns `false`, appending nothing, when
@@ -259,6 +268,119 @@ pub fn compare(t: Text, a: Anchor, b: Anchor) -> Option[Order]
 - **`compare`** orders two anchors by their points, and returns none when either ID is absent.
   Two anchors can resolve to one index and still compare unequal. `Order` is std's
   `Less | Equal | Greater`; DESIGN calls it `Ordering`.
+- **`reanchor`** returns the anchor `compact` would turn `a` into:
+  - `After(x)` with `x` dead becomes `After(l)`, with `l` the nearest live element to the left of
+    `x`, or `Start` when there is none;
+  - `Before(x)` with `x` dead becomes `Before(r)`, with `r` the nearest live element to the right
+    of `x`, or `End` when there is none;
+  - every other anchor is returned unchanged, including one whose ID the text lacks.
+
+  The result resolves to the index `a` had.
+- **`head`** is `Before` the first element, tombstones included, or `End` for an empty text.
+  **`tail`** is `After` the last element, or `Start`. They name the junction of a `join`.
+
+### Epoch operations
+
+```hirsel
+pub fn compact(mut t: Text, at_epoch: u64) -> Result[(), StructureError]
+pub fn split(mut t: Text, at: Anchor, left_epoch: u64, right_epoch: u64) -> Result[Text, StructureError]
+pub fn join(mut t: Text, take right: Text, at_epoch: u64) -> Result[(), StructureError]
+```
+
+The single writer of a text calls these, and each client replays them from the ordered log with
+the same arguments. All three settle every element, so no later insert reads an origin from
+before the call. They set the new epoch and keep the clock. An op of an earlier epoch is `Stale`
+afterwards. DESIGN names the epoch parameters `epoch`; see `new`.
+
+`Epoch` refuses a new epoch that is not greater than the epoch of every text the call takes, and
+a `split` whose two epochs are equal.
+
+- **`compact`** removes the dead elements.
+  - Every piece anchor on a dead element moves to its `reanchor` result first.
+  - A piece from `Start` whose end moves to `Start` stays as `[Start, Start]`, and a piece to
+    `End` whose start moves to `End` stays as `[End, End]`. Such a piece is a **closed edge**.
+    It covers nothing, takes no part in shadowing, and overlaps and meets no piece. It records
+    that a mark cut by `split` ends at this block's boundary without growing there.
+  - Every other piece whose start is no longer before its end is dropped. Pieces of one ID
+    that overlap or meet become one piece. Shadowing is applied to the rest.
+  - A host rewrites each durable anchor `a` to `reanchor(t, a)` before the call.
+- **`split`** leaves in `t` the elements `x` with `After(x) <= at`, with `left_epoch`, and
+  returns the rest with `right_epoch`. Tombstones stay on their side.
+  - Each mark is cut at the same point into pieces that keep its ID, stamp, key and value. An
+    end that falls in the right text becomes `End` on the left, and a start that falls in the
+    left text becomes `Start` on the right. No piece is dropped.
+  - `Missing(id)` when `at` names an element the text lacks.
+- **`join`** appends `right` to `t` with `at_epoch`. The clock is the larger of the two.
+  - Every `End` in `t`'s pieces becomes `head(right)`, and every `Start` in `right`'s pieces
+    becomes `tail(t)`: an edge that grew to the block's boundary now grows to the junction and
+    no further. With an empty side the anchor is unchanged. A host rewrites its durable anchors
+    the same way before the call.
+  - A left piece that reaches the junction and a right piece with the same ID, stamp, key and
+    value that starts at it become one piece. A closed edge takes part: `[s, End]` joined with
+    `[Start, Start]` is `[s, tail(t)]`, and the mark does not reach the junction gap.
+  - A piece whose start is then not before its end is dropped, and shadowing is applied to the
+    joined set.
+  - Two halves of a split mark joined in the opposite order stay two pieces of one ID.
+  - `Overlap(id)` when both texts hold the element `id`.
+
+### Rebase
+
+```hirsel
+pub fn rebase(mut t: Text, mut out: List[Op], from: Text, pending: List[Op])
+```
+
+`rebase` carries a client's uncommitted operations onto a newer confirmed text. `t` is a copy
+of that text and becomes the client's new optimistic text. `out` receives the operations to
+submit, which are ordinary operations of `t`'s epoch. `from` is a text that holds the pending
+work where its author saw it, and `pending` is the pending list in the order it was authored.
+`rebase` reads the order of `from`'s elements and `from`'s pieces, and never its dead flags.
+It has no error: an operation with no place in `t` has no result.
+
+- **Insert.** The result holds the scalars of the insert that `from` holds and `t` lacks. Its
+  left origin is the nearest element to the left of them in `from` that `t` holds, and its
+  right origin is that element's successor in `t`, so the scalars land exactly where they
+  stand in `from`. Scalars that an element of `t` separates in `from` come out as one insert
+  for each stretch.
+- **Delete.** Restricted to the IDs `t` holds. Nothing is appended when none is left.
+- **Mark.** One result for each piece `from` holds with the mark's ID.
+  - An anchor on an element `t` lacks moves by the `reanchor` rule, read in `from` with "live"
+    as "held by `t`".
+  - A piece of that ID that `t` already holds cuts the result back to its edge.
+  - The stamp is the smaller of the piece's stamp and one more than `t`'s clock when the call
+    started, so no result is `Ahead`.
+  - A result whose start is not before its end is dropped, unless it is a closed edge.
+
+A client calls it in two situations (DESIGN §5.4).
+
+**At an epoch operation.** For each block the operation takes, the client builds the **carried
+text**: a copy of the confirmed text as its epoch ended, with the pending inserts and marks
+applied in order and the pending deletes left out. It applies the epoch operation to the
+carried texts with the arguments from the log. For each block that results it calls `rebase`
+with `t` a copy of the new confirmed text, `from` the carried text of that block and `pending`
+the pending list of the blocks the operation took. For a `join` the two lists are merged by
+counter, and a delete stays directly after the operation it followed in its own list.
+
+**After a loss.** When a call is refused for a reason other than `Stale`, `Missing` or `Ahead`,
+its operations are lost. The client removes them from the pending list and calls `rebase` with
+`t` a copy of the confirmed text, `from` the optimistic text and `pending` the list that is
+left.
+
+**Costs.** These are the price of rebasing by replay instead of operation by operation:
+
+- An epoch operation costs the client work linear in the block for each block it holds pending
+  operations on: a copy of the confirmed text, the pending list applied to it, the epoch
+  operation itself, and one `rebase` for each block that results.
+- The client needs every epoch operation and its arguments from the ordered log, in order. It
+  cannot follow a block it has pending operations on from a row.
+- After a loss every pending operation of the block is derived again, also those the lost one
+  did not touch. The client must wait until every call it has sent is answered before it
+  rebases, because an operation in flight could commit in the form sent.
+- A pending scalar keeps its place among the elements its author's optimistic text held. Its
+  order against another site's pending scalars in the same gap may differ from the order
+  without the epoch operation. Every replica agrees on it.
+- A pending mark's stamp may be lowered, so its rank against a mark committed later may differ.
+- A pending mark that a later pending mark of its author encloses is not in the optimistic
+  text and has no result. If the later mark is then lost, the earlier one does not come back.
 
 ## Marks
 
@@ -370,12 +492,12 @@ scalar. The numbers, the machine, the profiles and the decision rule's outcome a
 
 ## Laws
 
-`converge` and `parity` live in `packages/crdt/tests`, the package `local/crdt_laws`.
+`converge`, `epochs` and `parity` live in `packages/crdt/tests`, the package `local/crdt_laws`.
 `loro-oracle` lives in `oracle/`.
 
 ### `converge`
 
-**Setup.** Seeds 0–255 each generate a trace: 2 to 4 sites type text (including non-BMP
+**Setup.** Seeds 0–511 each generate a trace: 2 to 4 sites type text (including non-BMP
 scalars), erase it, mark it and exchange ops at random, so concurrent inserts into the same gap,
 deletes of text marked concurrently and overlapping concurrent marks occur. Marks use all four
 `Expand` values, two keys, three values and the clearing `None`; a third of them re-mark the
@@ -437,14 +559,75 @@ It is also red against each of these, checked by hand:
   leftmost place. The first and third mark cases fail with "authored ops differ", and seed 4
   with a differing outcome.
 
+### `epochs`
+
+An epoch change is invisible, with the stated exceptions (DESIGN §7.4). The oracle is the model
+of `converge`, which has no epochs.
+
+**Setup.** Seeds 0–511 each generate a history as in `converge`. One to three of the sites
+also hold pending operations, authored on a prefix of the history, so they are concurrent with
+the rest of it. The Place then runs one of: `compact`; `split` then `join`; `split`, `compact`
+of one half, `join`; `split` then `join` in the opposite order; or two of these in a row. Each
+client follows by carried text and `rebase` as [above](#rebase), and the clients submit in a
+random order.
+
+**Checks.** Against the model applying every operation with no epoch change:
+
+- (a) The live committed elements are the same sequence. Each pending scalar stands among the
+  elements its author's optimistic text held as it stood there, and one site's pending scalars
+  keep their order. The one exception is a pending scalar's order against another site's
+  pending scalars in the same gap.
+- (b) `spans` equal the model's. The model reads a scalar in a gap that `compact` collapsed as
+  right of every `After` anchor and left of every `Before` anchor that rested on a tombstone
+  there, and reads each pending mark's stamp as lowered by `rebase`.
+- (c) Every anchor passed through `reanchor` before `compact`, and through the `join` rewrite,
+  resolves to the index it had.
+- (d) Each pending scalar comes out for exactly one block and is accepted there.
+- (e) The replicas of all clients and the Place are byte-equal at the end and pass `verify`.
+- (f) After a `split` and `join`, text typed at the junction has the marks it would have had
+  without them. This has its own generator.
+
+A second generator loses one pending operation with no epoch change. The client rebases the
+rest onto its confirmed text. `apply` must accept each result in order on a fresh copy of the
+confirmed text, and the sequence must be the optimistic text's without the lost scalars.
+
+The fixed cases read the Place's text and spans, each derived by hand from DESIGN §5.3 and
+§5.4. A span is written `[from,to)key`:
+
+| Case | Reads |
+|---|---|
+| A rebased insert stays right of an element its author received after it | `aYXb` |
+| A mark rebased across a split keeps text typed at the cut | `abZcd[1,4)b` |
+| A mark rebased onto an opposite-order join is one piece for each half | `cdab[0,1)b[3,4)b` |
+| A right piece refused `Stale` is rebased after the join | `abcd[1,3)b` |
+| Text typed where two pieces meet is in one of them | `abxcd[1,4)b` |
+| A cut mark whose right part collapsed stops at the junction | `abzc[0,2)b` |
+| The same with the mark pending: the client sends the closed edge | `abzc[0,2)b` |
+| A cut mark whose left part collapsed starts at the junction | `azcd[2,4)b` |
+| The pieces of a rebased mark share one stamp | `abcd[0,1)x` |
+| A pending insert right of the cut leads the half joined in front | `Xcdab[0,2)b` |
+| Rebased inserts with no neighbour order by site | `ab` |
+| A pending end at the split point keeps the left element it names | `abXc[0,2)b` |
+| A pending start at the split point keeps the right element it names | `abXc[3,4)b` |
+| A pending start at the split point leaves a growing piece on the left | `abX[2,3)b` |
+| A pending end at the split point leaves a growing piece on the right | `Xbc[0,1)b` |
+| A pending insert whose origin was rebased stays next to it | `ahZYb` |
+| Text typed at a junction ignores a cut piece whose partner was shadowed | `aZbc[0,2)link[2,4)b` |
+| The same with the right partner shadowed | `abZc[0,2)b[2,4)link` |
+| Text typed at a compacted junction is outside such a piece | `aZbc[0,1)link[2,4)b` |
+
+`epochs` is red against a `rebase` that drops a pending closed edge, checked by hand: the
+pending cut-mark case fails, and no generated seed does, so that case alone catches it.
+
 ### `parity`
 
 `replay(input: Bytes) -> Bytes`, in `tests/parity/replay.hirsel`, takes an encoded trace. It
 returns the encoded outcomes, the op log, every replica's `Text` and every replica's `spans`.
 
-In CI, the native program prints the trace and native result for `converge` seeds 0–63. The
-`replay` export, built for `wasm32-unknown-unknown`, replays each trace, and
-`tools/parity.mjs` requires byte-equal results.
+In CI, the native program prints the trace and native result for seeds 0–63 of four generators:
+`converge` and the three of `epochs` (epoch changes, a refusal, the junction). The `replay`
+export, built for `wasm32-unknown-unknown`, replays each trace, epoch operations and `rebase`
+included, and `tools/parity.mjs` requires byte-equal results.
 
 ### `loro-oracle`
 

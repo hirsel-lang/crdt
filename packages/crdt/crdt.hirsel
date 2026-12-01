@@ -80,6 +80,8 @@ pub type EditError = Range | Counter | Stamp | Surrogate
 
 pub type ApplyError = Stale(u64) | Missing(Id) | Ahead(u32) | Malformed
 
+pub type StructureError = Missing(Id) | Overlap(Id) | Epoch
+
 const RUN: u64 = 40
 
 const IDX: u64 = 16
@@ -501,7 +503,7 @@ fn apply_mark(mut t: Text, mut out: List[Edit], op: Mark) -> Result[(), ApplyErr
         return Error(Malformed)
     }
     let n = piece_count(t.marks)
-    let mut held = false
+    let mut own: List[u64] = list.new()
     let mut i: u64 = 0
     while i < n {
         let p = piece_at(t.marks, i)
@@ -509,12 +511,12 @@ fn apply_mark(mut t: Text, mut out: List[Edit], op: Mark) -> Result[(), ApplyErr
             if same_piece(t.marks, p, op) {
                 return Ok(())
             }
-            held = true
+            if !same_content(t.marks, p, op) {
+                return Error(Malformed)
+            }
+            list.push(mut own, i)
         }
         i += 1
-    }
-    if held {
-        return Error(Malformed)
     }
     let mut from: u64 = 0
     match point(t, op.start) {
@@ -530,8 +532,15 @@ fn apply_mark(mut t: Text, mut out: List[Edit], op: Mark) -> Result[(), ApplyErr
         },
         None => return Error(Missing(option.unwrap(anchor_id(op.end)))),
     }
-    if from >= to {
+    if from >= to && !closed_edge(op.start, op.end) {
         return Error(Malformed)
+    }
+    // A further piece of a held mark overlaps no piece of it; it may meet one.
+    for w in own {
+        let p = piece_at(t.marks, w)
+        if overlap(option.unwrap(point(t, p.start)), option.unwrap(point(t, p.end)), from, to) {
+            return Error(Malformed)
+        }
     }
     if widen(op.stamp) > widen(t.clock) + 1 {
         return Error(Ahead(t.clock))
@@ -789,6 +798,67 @@ pub fn compare(t: Text, a: Anchor, b: Anchor) -> Option[Order] {
     }
 }
 
+// The anchor `compact` turns `a` into: an anchor on a dead element moves to the nearest live
+// element on its own side, and every other anchor is returned as it is.
+pub fn reanchor(t: Text, a: Anchor) -> Anchor {
+    match a {
+        Start => Start,
+        End => End,
+        After(x) => match find(t, x) {
+            Some((r, _k)) => {
+                if run_at(t.runs, r).flags & DEAD == 0 {
+                    return After(x)
+                }
+                let mut q = r
+                while q > 0 {
+                    q -= 1
+                    let y = run_at(t.runs, q)
+                    if y.flags & DEAD == 0 {
+                        return After(make_id(y.site, y.counter + y.ids - 1))
+                    }
+                }
+                Start
+            },
+            None => After(x),
+        },
+        Before(x) => match find(t, x) {
+            Some((r, _k)) => {
+                if run_at(t.runs, r).flags & DEAD == 0 {
+                    return Before(x)
+                }
+                let nr = run_count(t)
+                let mut q = r + 1
+                while q < nr {
+                    if run_at(t.runs, q).flags & DEAD == 0 {
+                        return Before(first_id(t, q))
+                    }
+                    q += 1
+                }
+                End
+            },
+            None => Before(x),
+        },
+    }
+}
+
+pub fn head(t: Text) -> Anchor {
+    if run_count(t) == 0 {
+        End
+    } else {
+        Before(first_id(t, 0))
+    }
+}
+
+pub fn tail(t: Text) -> Anchor {
+    let nr = run_count(t)
+    if nr == 0 {
+        Start
+    } else {
+        let y = run_at(t.runs, nr - 1)
+        After(make_id(y.site, y.counter + y.ids - 1))
+    }
+}
+
 // The live elements before element k of run r; a dead run's elements count for nothing.
 fn live_before(t: Text, r: u64, k: u64) -> u64 {
     let c = before(t, r)
@@ -914,11 +984,13 @@ fn ask(t: Text, mut asks: List[u64], r0: u64, r1: u64, a: Anchor, starts: bool) 
 
 // Which held pieces an accepted mark removes: those of its key with a lesser (stamp, site,
 // counter) that it encloses. None when a greater piece of its key encloses the mark, which
-// is then dropped. Enclosure compares anchor points, never resolved indexes.
+// is then dropped. Enclosure compares anchor points, never resolved indexes, and a piece
+// that reaches the block boundary is never enclosed (README "Shadowing").
 fn shadowing(t: Text, op: Mark, from: u64, to: u64) -> Option[List[bool]] {
     let n = piece_count(t.marks)
     let kb = string.as_bytes(op.key)
     let rank = (op.stamp, op.id.site, op.id.counter)
+    let open = boundary(op.start, op.end)
     let mut gone: List[bool] = list.new()
     let mut i: u64 = 0
     while i < n {
@@ -928,10 +1000,10 @@ fn shadowing(t: Text, op: Mark, from: u64, to: u64) -> Option[List[bool]] {
             let s = option.unwrap(point(t, p.start))
             let e = option.unwrap(point(t, p.end))
             if (p.stamp, p.site, p.counter) > rank {
-                if s <= from && to <= e {
+                if !open && s <= from && to <= e {
                     return None
                 }
-            } else if from <= s && e <= to {
+            } else if !boundary(p.start, p.end) && from <= s && e <= to {
                 lost = true
             }
         }
@@ -962,7 +1034,15 @@ fn with_mark(t: Text, gone: List[bool], op: Mark) -> Bytes {
     if !placed {
         add_mark(mut b, op)
     }
+    column(b)
+}
+
+// The `marks` column of the pieces in `b`, in the order they were added.
+fn column(b: Pieces) -> Bytes {
     let mut out: Bytes = list.new()
+    if b.count == 0 {
+        return out
+    }
     push_word(mut out, b.count)
     list.append(mut out, b.records)
     list.append(mut out, b.area)
@@ -976,7 +1056,7 @@ fn sorts_first(marks: Bytes, p: Piece, op: Mark) -> bool {
         Equal => {
             let a = (op.stamp, op.id.site, op.id.counter)
             let b = (p.stamp, p.site, p.counter)
-            a < b || (a == b && code(op.start) < code(p.start))
+            a < b || (a == b && (code(op.start), code(op.end)) < (code(p.start), code(p.end)))
         },
     }
 }
@@ -1116,6 +1196,42 @@ fn same_piece(marks: Bytes, p: Piece, op: Mark) -> bool {
             Equal,
         None => !p.valued,
     }
+}
+
+// A held piece with the mark's stamp, key and value.
+fn same_content(marks: Bytes, p: Piece, op: Mark) -> bool {
+    if p.stamp != op.stamp || list.compare_bytes(string.as_bytes(op.key), list.slice(marks,
+        p.key_at, p.value_at)) != Equal {
+        return false
+    }
+    match op.value {
+        Some(v) => p.valued && list.compare_bytes(v, list.slice(marks, p.value_at, p.end_at)) ==
+            Equal,
+        None => !p.valued,
+    }
+}
+
+// Whether two pieces, given by their anchor points, overlap: each starts before the point
+// where the other ends (README "Pieces"). Pieces that share one point meet and do not overlap.
+fn overlap(s0: u64, e0: u64, s1: u64, e1: u64) -> bool {
+    s0 < e1 && s1 < e0
+}
+
+// Whether a piece with these anchors reaches the block boundary: it starts at `Start` or ends
+// at `End`. Such a piece is never enclosed (README "Shadowing"); closed edges are among them.
+fn boundary(start: Anchor, end: Anchor) -> bool {
+    code(start) == code(Start) || code(end) == code(End)
+}
+
+// A closed edge, `[Start, Start]` or `[End, End]` (README "Closed edges"): it covers nothing
+// and overlaps and meets no piece.
+fn closed(p: Piece) -> bool {
+    closed_edge(p.start, p.end)
+}
+
+fn closed_edge(start: Anchor, end: Anchor) -> bool {
+    let a = code(start)
+    a == code(end) && (a == code(Start) || a == code(End))
 }
 
 // The visible ranges on which a value of the key wins, in order, each with a piece that
@@ -1338,7 +1454,7 @@ fn marks_ok(t: Text) -> bool {
         }
         match (point(t, p.start), point(t, p.end)) {
             (Some(s), Some(e)) => {
-                if s >= e {
+                if s >= e && !closed(p) {
                     return false
                 }
                 list.push(mut from, s)
@@ -1380,7 +1496,7 @@ fn anchor_ok(marks: Bytes, at: u64) -> bool {
     }
 }
 
-// Strictly ascending (key, stamp, site, counter, start).
+// Strictly ascending (key, stamp, site, counter, start, end).
 fn in_order(marks: Bytes, a: Piece, b: Piece) -> bool {
     match list.compare_bytes(list.slice(marks, a.key_at, a.value_at), list.slice(marks, b.key_at,
         b.value_at)) {
@@ -1389,14 +1505,14 @@ fn in_order(marks: Bytes, a: Piece, b: Piece) -> bool {
         Equal => {
             let x = (a.stamp, a.site, a.counter)
             let y = (b.stamp, b.site, b.counter)
-            x < y || (x == y && code(a.start) < code(b.start))
+            x < y || (x == y && (code(a.start), code(a.end)) < (code(b.start), code(b.end)))
         },
     }
 }
 
 // The pieces g0..g1 of one key: none is enclosed by a piece with a greater (stamp, site,
-// counter), and pieces of one mark ID share a value and do not overlap. `from` and `to` hold
-// every piece's anchor points. Pieces are visited from the greatest mark down; `peak` keeps,
+// counter), and pieces of one mark ID share a value and do not overlap. A piece that reaches
+// the block boundary is never enclosed. `from` and `to` hold every piece's anchor points. Pieces are visited from the greatest mark down; `peak` keeps,
 // for each rank of start point, the furthest end among the greater marks seen so far.
 fn group_ok(marks: Bytes, from: List[u64], to: List[u64], g0: u64, g1: u64) -> bool {
     let mut starts: List[u64] = list.new()
@@ -1423,18 +1539,23 @@ fn group_ok(marks: Bytes, from: List[u64], to: List[u64], g0: u64, g1: u64) -> b
         let mut own: List[(u64, u64)] = list.new()
         i = lo
         while i < hi {
-            // The furthest end among greater marks that start at or before this piece.
-            let mut x = lower(starts, from[i]) + 1
-            while x > 0 {
-                if peak[x] >= to[i] {
-                    return false
-                }
-                x = x & (x - 1)
-            }
             if !same_value(marks, piece_at(marks, i), marks, last) {
                 return false
             }
-            list.push(mut own, (from[i], to[i]))
+            let p = piece_at(marks, i)
+            if !boundary(p.start, p.end) {
+                // The furthest end among greater marks that start at or before this piece.
+                let mut x = lower(starts, from[i]) + 1
+                while x > 0 {
+                    if peak[x] >= to[i] {
+                        return false
+                    }
+                    x = x & (x - 1)
+                }
+            }
+            if from[i] < to[i] {
+                list.push(mut own, (from[i], to[i]))
+            }
             i += 1
         }
         list.sort(mut own, fn(a: (u64, u64), b: (u64, u64)) -> Order {
@@ -1448,9 +1569,9 @@ fn group_ok(marks: Bytes, from: List[u64], to: List[u64], g0: u64, g1: u64) -> b
         })
         i = 1
         while i < list.len(own) {
-            let (_s0, e0) = own[i - 1]
-            let (s1, _e1) = own[i]
-            if e0 > s1 {
+            let (s0, e0) = own[i - 1]
+            let (s1, e1) = own[i]
+            if overlap(s0, e0, s1, e1) {
                 return false
             }
             i += 1
@@ -1506,6 +1627,797 @@ fn copy_of(b: Bytes) -> Bytes {
     let mut out: Bytes = list.new()
     list.append(mut out, b)
     out
+}
+
+// ---- Epoch operations --------------------------------------------------------------------
+pub fn compact(mut t: Text, at_epoch: u64) -> Result[(), StructureError] {
+    if at_epoch <= t.epoch {
+        return Error(Epoch)
+    }
+    let n = piece_count(t.marks)
+    let mut raw = Pieces(count: 0, records: list.new(), area: list.new())
+    let mut i: u64 = 0
+    while i < n {
+        let mut p = piece_at(t.marks, i)
+        let from_start = code(p.start) == code(Start)
+        let to_end = code(p.end) == code(End)
+        p.start = reanchor(t, p.start)
+        p.end = reanchor(t, p.end)
+        // A piece from `Start` whose end moves to `Start`, or to `End` whose start moves to
+        // `End`, stays as a closed edge; no other piece may come out with that shape.
+        if !closed(p) || (from_start && code(p.end) == code(Start)) || (to_end && code(p.start) ==
+            code(End)) {
+            add_piece(mut raw, p, list.slice(t.marks, p.key_at, p.value_at), list.slice(t.marks,
+                p.value_at, p.end_at))
+        }
+        i += 1
+    }
+    let nr = run_count(t)
+    let mut live: Bytes = list.new()
+    let mut r: u64 = 0
+    while r < nr {
+        let y = run_at(t.runs, r)
+        if y.flags & DEAD == 0 {
+            put_run(mut live, y)
+        }
+        r += 1
+    }
+    t.runs = settled(live)
+    reindex(mut t)
+    t.marks = canonical(t, column(raw), true, true)
+    t.epoch = at_epoch
+    Ok(())
+}
+
+pub fn split(mut t: Text, at: Anchor, left_epoch: u64, right_epoch: u64) -> Result[Text,
+    StructureError] {
+    if left_epoch <= t.epoch || right_epoch <= t.epoch || left_epoch == right_epoch {
+        return Error(Epoch)
+    }
+    let nr = run_count(t)
+    // (r, k) is the first element of the right part.
+    let mut r: u64 = 0
+    let mut k: u64 = 0
+    match at {
+        Start => {},
+        End => {
+            r = nr
+        },
+        Before(x) => match find(t, x) {
+            Some((r0, k0)) => {
+                r = r0
+                k = k0
+            },
+            None => return Error(Missing(x)),
+        },
+        After(x) => match find(t, x) {
+            Some((r0, k0)) => {
+                r = r0
+                k = k0 + 1
+            },
+            None => return Error(Missing(x)),
+        },
+    }
+    let cut = slot(r, k)
+    let n = piece_count(t.marks)
+    let mut lp = Pieces(count: 0, records: list.new(), area: list.new())
+    let mut rp = Pieces(count: 0, records: list.new(), area: list.new())
+    let mut i: u64 = 0
+    while i < n {
+        let p = piece_at(t.marks, i)
+        let starts_left = match p.start {
+            Start => true,
+            End => false,
+            Before(x) => slot_of(t, Some(x)) < cut,
+            After(x) => slot_of(t, Some(x)) < cut,
+        }
+        let ends_right = match p.end {
+            Start => false,
+            End => true,
+            Before(x) => slot_of(t, Some(x)) >= cut,
+            After(x) => slot_of(t, Some(x)) >= cut,
+        }
+        if starts_left {
+            let mut q = piece_at(t.marks, i)
+            if ends_right {
+                q.end = End
+            }
+            add_piece(mut lp, q, list.slice(t.marks, p.key_at, p.value_at), list.slice(t.marks,
+                p.value_at, p.end_at))
+        }
+        if ends_right {
+            let mut q = piece_at(t.marks, i)
+            if starts_left {
+                q.start = Start
+            }
+            add_piece(mut rp, q, list.slice(t.marks, p.key_at, p.value_at), list.slice(t.marks,
+                p.value_at, p.end_at))
+        }
+        i += 1
+    }
+    let c = before(t, r)
+    let mut octets = c.octets
+    let mut lruns = copy_of(list.slice(t.runs, 0, r * RUN))
+    let mut rruns: Bytes = list.new()
+    let mut next = r
+    if r < nr && k > 0 {
+        let y = run_at(t.runs, r)
+        if k < y.ids {
+            let mut kb: u64 = 0
+            let mut ku: u64 = 0
+            if y.flags & DEAD == 0 {
+                let (wb, wu) = walk(t.text, c.octets, k)
+                kb = wb
+                ku = wu
+            }
+            put_run(mut lruns, piece(y, 0, k, kb, ku))
+            put_run(mut rruns, piece(y, k, y.ids, y.octets - kb, y.units - ku))
+            octets += kb
+        } else {
+            put_run(mut lruns, y)
+            octets += y.octets
+        }
+        next = r + 1
+    }
+    list.append(mut rruns, list.slice(t.runs, next * RUN, nr * RUN))
+    let mut right = Text(
+        epoch: right_epoch,
+        clock: t.clock,
+        runs: settled(rruns),
+        text: copy_of(list.slice(t.text, octets, list.len(t.text))),
+        index: list.new(),
+        sums: list.new(),
+        marks: list.new(),
+    )
+    reindex(mut right)
+    right.marks = canonical(right, column(rp), false, false)
+    t.runs = settled(lruns)
+    list.truncate(mut t.text, octets)
+    reindex(mut t)
+    t.marks = canonical(t, column(lp), false, false)
+    t.epoch = left_epoch
+    Ok(right)
+}
+
+pub fn join(mut t: Text, take right: Text, at_epoch: u64) -> Result[(), StructureError] {
+    if at_epoch <= t.epoch || at_epoch <= right.epoch {
+        return Error(Epoch)
+    }
+    let nrr = run_count(right)
+    let mut r: u64 = 0
+    while r < nrr {
+        let y = run_at(right.runs, r)
+        if present_any(t, y.site, y.counter, y.ids) {
+            let mut k: u64 = 0
+            while k < y.ids {
+                let x = make_id(y.site, y.counter + k)
+                if find(t, x) != None {
+                    return Error(Overlap(x))
+                }
+                k += 1
+            }
+        }
+        r += 1
+    }
+    let hd = head(right)
+    let tl = tail(t)
+    let edge = option.unwrap(point(t, tl))
+    let front = option.unwrap(point(right, hd))
+    let nl = piece_count(t.marks)
+    let nrp = piece_count(right.marks)
+    // Right pieces that start at the junction, and whether a left piece has taken each.
+    let mut starts: List[u64] = list.new()
+    let mut taken: List[bool] = list.new()
+    let mut j: u64 = 0
+    while j < nrp {
+        let q = piece_at(right.marks, j)
+        if option.unwrap(point(right, q.start)) <= front {
+            list.push(mut starts, j)
+            list.push(mut taken, false)
+        }
+        j += 1
+    }
+    let mut raw = Pieces(count: 0, records: list.new(), area: list.new())
+    let mut i: u64 = 0
+    while i < nl {
+        let mut p = piece_at(t.marks, i)
+        if option.unwrap(point(t, p.end)) >= edge {
+            let mut s: u64 = 0
+            let mut joined = false
+            while s < list.len(starts) && !joined {
+                let q = piece_at(right.marks, starts[s])
+                if !taken[s] && same_mark(p, q) && list.compare_bytes(list.slice(t.marks, p.key_at,
+                    p.value_at), list.slice(right.marks, q.key_at, q.value_at)) == Equal &&
+                    same_value(t.marks, p, right.marks, q) {
+                    let _ = list.set(mut taken, s, true)
+                    p.end = if code(q.end) == code(Start) {
+                        tl
+                    } else {
+                        q.end
+                    }
+                    joined = true
+                }
+                s += 1
+            }
+            if !joined && code(p.end) == code(End) {
+                p.end = hd
+            }
+        }
+        if code(p.start) == code(End) {
+            p.start = hd
+        }
+        add_piece(mut raw, p, list.slice(t.marks, p.key_at, p.value_at), list.slice(t.marks,
+            p.value_at, p.end_at))
+        i += 1
+    }
+    let mut s: u64 = 0
+    j = 0
+    while j < nrp {
+        let mut q = piece_at(right.marks, j)
+        let mut keep = true
+        if s < list.len(starts) && starts[s] == j {
+            keep = !taken[s]
+            s += 1
+        }
+        if keep {
+            if code(q.start) == code(Start) {
+                q.start = tl
+            }
+            if code(q.end) == code(Start) {
+                q.end = tl
+            }
+            add_piece(mut raw, q, list.slice(right.marks, q.key_at, q.value_at), list.slice(
+                right.marks, q.value_at, q.end_at))
+        }
+        j += 1
+    }
+    let mut runs = copy_of(t.runs)
+    list.append(mut runs, right.runs)
+    t.runs = settled(runs)
+    list.append(mut t.text, right.text)
+    reindex(mut t)
+    if right.clock > t.clock {
+        t.clock = right.clock
+    }
+    t.marks = canonical(t, column(raw), false, true)
+    t.epoch = at_epoch
+    Ok(())
+}
+
+pub fn rebase(mut t: Text, mut out: List[Op], from: Text, pending: List[Op]) {
+    let c = t.clock
+    for op in pending {
+        match op {
+            Insert(x) => rebase_insert(mut t, mut out, from, x),
+            Delete(x) => rebase_delete(mut t, mut out, x),
+            Mark(x) => rebase_mark(mut t, mut out, from, x, c),
+        }
+    }
+}
+
+// The scalars of the insert that `from` holds and `t` lacks, one insert for each stretch of
+// them that no element of `t` separates in `from`, each placed after the nearest element to
+// its left in `from` that `t` holds.
+fn rebase_insert(mut t: Text, mut out: List[Op], from: Text, x: Insert) {
+    let b = string.as_bytes(x.text)
+    let size = measure(b)
+    let first = widen(x.id.counter)
+    // An insert no author could have produced has no result.
+    if size.scalars == 0 || x.id.site == NO_SITE || first + size.scalars > LAST_COUNTER {
+        return
+    }
+    let end = first + size.scalars
+    let mut c = first
+    let mut at: u64 = 0
+    while c < end {
+        let x0 = make_id(x.id.site, c)
+        let mut n: u64 = 1
+        match find(from, x0) {
+            Some((r, k)) => if find(t, x0) == None {
+                let left = held_left(t, from, r, k)
+                let mut last = slot(r, k)
+                while c + n < end {
+                    let y = make_id(x.id.site, c + n)
+                    match find(from, y) {
+                        Some((r1, k1)) => {
+                            if find(t, y) != None || slot(r1, k1) < last || !same(held_left(t, from,
+                                r1, k1), left) {
+                                break
+                            }
+                            last = slot(r1, k1)
+                        },
+                        None => break,
+                    }
+                    n += 1
+                }
+                let right = match left {
+                    Some(l) => successor(t, l),
+                    None => first_element(t),
+                }
+                let (octets, _units) = walk(b, at, n)
+                let mut text = string.new()
+                match string.view_utf8(list.slice(b, at, at + octets)) {
+                    Some(v) => string.push(mut text, v),
+                    None => {},
+                }
+                let moved = Insert(epoch: t.epoch, id: x0, left, right, text)
+                let mut edits: List[Edit] = list.new()
+                match apply_insert(mut t, mut edits, moved) {
+                    Ok(()) => list.push(mut out, Insert(moved)),
+                    Error(_) => {},
+                }
+            },
+            None => {},
+        }
+        let (skip, _units) = walk(b, at, n)
+        at += skip
+        c += n
+    }
+}
+
+// The delete restricted to the IDs `t` holds.
+fn rebase_delete(mut t: Text, mut out: List[Op], x: Delete) {
+    let mut held: List[IdSpan] = list.new()
+    for s in x.spans {
+        let first = widen(s.id.counter)
+        let n = widen(s.count)
+        if s.id.site != NO_SITE && first + n <= LAST_COUNTER {
+            let mut c = first
+            while c < first + n {
+                if find(t, make_id(s.id.site, c)) != None {
+                    push_span(mut held, s.id.site, c, 1)
+                }
+                c += 1
+            }
+        }
+    }
+    if list.len(held) == 0 {
+        return
+    }
+    let moved = Delete(epoch: t.epoch, spans: held)
+    let mut edits: List[Edit] = list.new()
+    match apply_delete(mut t, mut edits, moved) {
+        Ok(()) => list.push(mut out, Delete(moved)),
+        Error(_) => {},
+    }
+}
+
+// One result for each piece of `from` with the mark's ID; `c` is `t`'s clock as the rebase
+// started.
+fn rebase_mark(mut t: Text, mut out: List[Op], from: Text, x: Mark, c: u32) {
+    let n = piece_count(from.marks)
+    let mut i: u64 = 0
+    while i < n {
+        let p = piece_at(from.marks, i)
+        if p.site == x.id.site && p.counter == x.id.counter {
+            let stamp: u32 = int.narrow(least(widen(p.stamp), widen(c) + 1))
+            let start = carried(t, from, p.start)
+            let end = carried(t, from, p.end)
+            rebase_piece(mut t, mut out, x, stamp, start, end)
+        }
+        i += 1
+    }
+}
+
+fn rebase_piece(mut t: Text, mut out: List[Op], x: Mark, stamp: u32, from: Anchor, to: Anchor) {
+    let mut start = from
+    let mut end = to
+    let (s0, e0) = match (point(t, start), point(t, end)) {
+        (Some(a), Some(b)) => (a, b),
+        _ => return,
+    }
+    let mut s = s0
+    let mut e = e0
+    let n = piece_count(t.marks)
+    if closed_edge(start, end) {
+        // A closed edge `t` holds was committed.
+        let mut i: u64 = 0
+        while i < n {
+            let p = piece_at(t.marks, i)
+            if p.site == x.id.site && p.counter == x.id.counter && code(p.start) == code(start) &&
+                code(p.end) == code(end) {
+                return
+            }
+            i += 1
+        }
+    } else if s >= e {
+        return
+    }
+    // Held pieces of the mark that reach over the result's start cut it back to their end,
+    // and those that reach over its end cut it back to their start; pieces that meet carry
+    // the cut on. Nothing left: the held pieces cover the whole result, which was committed.
+    let mut cut = s < e
+    while cut {
+        cut = false
+        let mut i: u64 = 0
+        while i < n {
+            let p = piece_at(t.marks, i)
+            if p.site == x.id.site && p.counter == x.id.counter {
+                let ps = option.unwrap(point(t, p.start))
+                let pe = option.unwrap(point(t, p.end))
+                if ps < pe && ps <= s && pe > s {
+                    s = pe
+                    start = p.end
+                    cut = true
+                } else if ps < pe && pe >= e && ps < e {
+                    e = ps
+                    end = p.start
+                    cut = true
+                }
+                if s >= e {
+                    return
+                }
+            }
+            i += 1
+        }
+    }
+    let moved = mark_copy(x, t.epoch, stamp, start, end)
+    let mut edits: List[Edit] = list.new()
+    match apply_mark(mut t, mut edits, moved) {
+        Ok(()) => list.push(mut out, Mark(moved)),
+        Error(_) => {},
+    }
+}
+
+// An anchor of a piece of `from`, on `t`: one whose element `t` lacks moves by the `reanchor`
+// rule in `from`, with the elements `t` holds standing for the live ones.
+fn carried(t: Text, from: Text, a: Anchor) -> Anchor {
+    match a {
+        Start => Start,
+        End => End,
+        After(x) => {
+            if find(t, x) != None {
+                return After(x)
+            }
+            let (r, k) = option.unwrap(find(from, x))
+            match held_left(t, from, r, k) {
+                Some(l) => After(l),
+                None => Start,
+            }
+        },
+        Before(x) => {
+            if find(t, x) != None {
+                return Before(x)
+            }
+            let (r, k) = option.unwrap(find(from, x))
+            match held_right(t, from, r, k) {
+                Some(n) => Before(n),
+                None => End,
+            }
+        },
+    }
+}
+
+// The nearest element before element k of run r of `from` that `t` holds.
+fn held_left(t: Text, from: Text, r0: u64, k0: u64) -> Option[Id] {
+    let mut r = r0
+    let mut k = k0
+    loop {
+        if k == 0 {
+            if r == 0 {
+                return None
+            }
+            r -= 1
+            k = run_at(from.runs, r).ids
+        }
+        k -= 1
+        let y = run_at(from.runs, r)
+        let x = make_id(y.site, y.counter + k)
+        if find(t, x) != None {
+            return Some(x)
+        }
+    }
+}
+
+// The nearest element after element k of run r of `from` that `t` holds.
+fn held_right(t: Text, from: Text, r0: u64, k0: u64) -> Option[Id] {
+    let nr = run_count(from)
+    let mut r = r0
+    let mut k = k0 + 1
+    while r < nr {
+        let y = run_at(from.runs, r)
+        while k < y.ids {
+            let x = make_id(y.site, y.counter + k)
+            if find(t, x) != None {
+                return Some(x)
+            }
+            k += 1
+        }
+        r += 1
+        k = 0
+    }
+    None
+}
+
+fn first_element(t: Text) -> Option[Id] {
+    if run_count(t) == 0 {
+        None
+    } else {
+        Some(first_id(t, 0))
+    }
+}
+
+// The element after `x` in the full sequence.
+fn successor(t: Text, x: Id) -> Option[Id] {
+    let (r, k) = option.unwrap(find(t, x))
+    let y = run_at(t.runs, r)
+    if k + 1 < y.ids {
+        Some(make_id(y.site, y.counter + k + 1))
+    } else if r + 1 < run_count(t) {
+        Some(first_id(t, r + 1))
+    } else {
+        None
+    }
+}
+
+fn mark_copy(x: Mark, at_epoch: u64, stamp: u32, start: Anchor, end: Anchor) -> Mark {
+    Mark(
+        epoch: at_epoch,
+        id: x.id,
+        stamp,
+        key: string.from(x.key),
+        value: match x.value {
+            Some(v) => Some(copy_of(v)),
+            None => None,
+        },
+        start,
+        end,
+    )
+}
+
+// The runs as an epoch starts: every element settled, with no origins, and merged.
+fn settled(runs: Bytes) -> Bytes {
+    let mut out: Bytes = list.new()
+    let n = list.len(runs) / RUN
+    let mut r: u64 = 0
+    while r < n {
+        let mut y = run_at(runs, r)
+        y.flags = y.flags | SETTLED
+        y.left = None
+        y.right = None
+        put_run(mut out, y)
+        r += 1
+    }
+    normalize(out)
+}
+
+// `index` and `sums` from `runs`.
+fn reindex(mut t: Text) {
+    let nr = run_count(t)
+    let mut keys: List[(u32, u64, u64, u64)] = list.new()
+    let mut r: u64 = 0
+    while r < nr {
+        let y = run_at(t.runs, r)
+        list.push(mut keys, (y.site, y.counter, y.ids, r))
+        r += 1
+    }
+    list.sort(mut keys, fn(a: (u32, u64, u64, u64), b: (u32, u64, u64, u64)) -> Order {
+        if a < b {
+            Less
+        } else if a > b {
+            Greater
+        } else {
+            Equal
+        }
+    })
+    let mut index: Bytes = list.new()
+    for key in keys {
+        let (site, counter, count, ord) = key
+        list.put_word_le(mut index, site)
+        push_word(mut index, counter)
+        push_word(mut index, count)
+        push_word(mut index, ord)
+    }
+    t.index = index
+    t.sums = list.new()
+    rebuild_sums(mut t, 0)
+}
+
+// The `marks` column for the pieces of `raw`, a column in any order whose anchors name
+// elements of `t`: pieces whose start is not before their end are dropped unless they are
+// closed edges, pieces of one mark that overlap become one, and with `meeting` so do those
+// that meet; with `shadow`, shadowed pieces are removed; the rest are sorted. A closed edge
+// is kept once and is not merged. `split` passes neither flag: it drops no piece (README
+// "split").
+fn canonical(t: Text, raw: Bytes, meeting: bool, shadow: bool) -> Bytes {
+    let n = piece_count(raw)
+    let mut order: List[u64] = list.new()
+    let mut i: u64 = 0
+    while i < n {
+        list.push(mut order, i)
+        i += 1
+    }
+    list.sort(mut order, fn(a: u64, b: u64) -> Order {
+        piece_order(raw, piece_at(raw, a), piece_at(raw, b))
+    })
+    let mut kept: List[Piece] = list.new()
+    let mut from: List[u64] = list.new()
+    let mut to: List[u64] = list.new()
+    let mut g0: u64 = 0
+    while g0 < n {
+        let first = piece_at(raw, order[g0])
+        let mut own: List[(u64, u64, u64)] = list.new()
+        let mut g1 = g0
+        while g1 < n {
+            let p = piece_at(raw, order[g1])
+            if !same_mark(first, p) || !same_key(raw, first, p) {
+                break
+            }
+            let s = option.unwrap(point(t, p.start))
+            let e = option.unwrap(point(t, p.end))
+            if s < e || closed(p) {
+                list.push(mut own, (s, e, order[g1]))
+            }
+            g1 += 1
+        }
+        list.sort(mut own, fn(a: (u64, u64, u64), b: (u64, u64, u64)) -> Order {
+            if a < b {
+                Less
+            } else if a > b {
+                Greater
+            } else {
+                Equal
+            }
+        })
+        // Pieces of the mark that overlap or meet become one.
+        let mut parts: List[Piece] = list.new()
+        let mut tops: List[u64] = list.new()
+        let mut bases: List[u64] = list.new()
+        i = 0
+        while i < list.len(own) {
+            let (s, e, w) = own[i]
+            let p = piece_at(raw, w)
+            let m = list.len(parts)
+            if s == e {
+                // A closed edge: `[Start, Start]` sorts first and `[End, End]` last.
+                if m == 0 || bases[m - 1] != s || tops[m - 1] != e {
+                    list.push(mut parts, p)
+                    list.push(mut bases, s)
+                    list.push(mut tops, e)
+                }
+            } else if m > 0 && bases[m - 1] < tops[m - 1] && (s < tops[m - 1] || (meeting && s ==
+                tops[m - 1])) {
+                if e > tops[m - 1] {
+                    let mut wide = parts[m - 1]
+                    wide.end = p.end
+                    let _ = list.set(mut parts, m - 1, wide)
+                    let _ = list.set(mut tops, m - 1, e)
+                }
+            } else {
+                list.push(mut parts, p)
+                list.push(mut bases, s)
+                list.push(mut tops, e)
+            }
+            i += 1
+        }
+        let mut codes: List[(u32, u32, u32, u32, u32, u32, u64)] = list.new()
+        i = 0
+        while i < list.len(parts) {
+            let (kind, site, counter) = code(parts[i].start)
+            let (kind2, site2, counter2) = code(parts[i].end)
+            list.push(mut codes, (kind, site, counter, kind2, site2, counter2, i))
+            i += 1
+        }
+        list.sort(mut codes, fn(a: (u32, u32, u32, u32, u32, u32, u64), b: (u32, u32, u32, u32, u32,
+            u32, u64)) -> Order {
+            if a < b {
+                Less
+            } else if a > b {
+                Greater
+            } else {
+                Equal
+            }
+        })
+        for c in codes {
+            let (_k, _s, _c, _k2, _s2, _c2, w) = c
+            list.push(mut kept, parts[w])
+            list.push(mut from, bases[w])
+            list.push(mut to, tops[w])
+        }
+        g0 = g1
+    }
+    let mut gone: List[bool] = list.new()
+    if shadow {
+        gone = shadowed(raw, kept, from, to)
+    }
+    let mut b = Pieces(count: 0, records: list.new(), area: list.new())
+    i = 0
+    while i < list.len(kept) {
+        if !shadow || !gone[i] {
+            let p = kept[i]
+            add_piece(mut b, p, list.slice(raw, p.key_at, p.value_at), list.slice(raw, p.value_at,
+                p.end_at))
+        }
+        i += 1
+    }
+    column(b)
+}
+
+fn piece_order(raw: Bytes, a: Piece, b: Piece) -> Order {
+    match list.compare_bytes(list.slice(raw, a.key_at, a.value_at), list.slice(raw, b.key_at,
+        b.value_at)) {
+        Less => Less,
+        Greater => Greater,
+        Equal => {
+            let x = (a.stamp, a.site, a.counter, code(a.start))
+            let y = (b.stamp, b.site, b.counter, code(b.start))
+            if x < y {
+                Less
+            } else if x > y {
+                Greater
+            } else {
+                Equal
+            }
+        },
+    }
+}
+
+// Which of the sorted pieces `kept` a piece of the same key with a greater (stamp, site,
+// counter) encloses; a piece that reaches the block boundary is never enclosed. `from` and
+// `to` hold their anchor points. Pieces of a key are visited from the greatest mark down;
+// `peak` keeps, for each rank of start point, the furthest end among the greater marks seen
+// so far.
+fn shadowed(raw: Bytes, kept: List[Piece], from: List[u64], to: List[u64]) -> List[bool] {
+    let n = list.len(kept)
+    let mut gone: List[bool] = list.new()
+    let mut i: u64 = 0
+    while i < n {
+        list.push(mut gone, false)
+        i += 1
+    }
+    let mut g0: u64 = 0
+    while g0 < n {
+        let mut g1 = g0 + 1
+        while g1 < n && same_key(raw, kept[g0], kept[g1]) {
+            g1 += 1
+        }
+        let mut starts: List[u64] = list.new()
+        i = g0
+        while i < g1 {
+            list.push(mut starts, from[i])
+            i += 1
+        }
+        sort_words(mut starts)
+        list.dedup(mut starts)
+        let mut peak: List[u64] = list.new()
+        i = 0
+        while i <= list.len(starts) {
+            list.push(mut peak, 0)
+            i += 1
+        }
+        let mut hi = g1
+        while hi > g0 {
+            let mut lo = hi - 1
+            while lo > g0 && same_mark(kept[lo - 1], kept[hi - 1]) {
+                lo -= 1
+            }
+            i = lo
+            while i < hi {
+                let mut x = lower(starts, from[i]) + 1
+                while !boundary(kept[i].start, kept[i].end) && x > 0 {
+                    if peak[x] >= to[i] {
+                        let _ = list.set(mut gone, i, true)
+                    }
+                    x = x & (x - 1)
+                }
+                i += 1
+            }
+            i = lo
+            while i < hi {
+                let mut x = lower(starts, from[i]) + 1
+                while x < list.len(peak) {
+                    if peak[x] < to[i] {
+                        let _ = list.set(mut peak, x, to[i])
+                    }
+                    x += x - (x & (x - 1))
+                }
+                i += 1
+            }
+            hi = lo
+        }
+        g0 = g1
+    }
+    gone
 }
 
 // ---- Verification ------------------------------------------------------------------------
@@ -1804,7 +2716,11 @@ fn piece(y: Run, k0: u64, k1: u64, octets: u64, units: u64) -> Run {
         units,
         octets,
         flags: y.flags,
-        left: elem_left(y, k0),
+        left: if y.flags & SETTLED != 0 {
+            None
+        } else {
+            elem_left(y, k0)
+        },
         right: y.right,
     )
 }
@@ -1908,14 +2824,14 @@ fn rebuild_sums(mut t: Text, from_block: u64) {
 fn splice(mut b: Bytes, at: u64, remove: u64, add: Bytes) {
     let old = list.len(b)
     let n = list.len(add)
-    let tail = old - at - remove
+    let rest = old - at - remove
     if n > remove {
         list.append(mut b, list.slice(add, 0, n - remove))
-        list.copy_within(mut b, at + remove, at + n, tail)
+        list.copy_within(mut b, at + remove, at + n, rest)
         list.copy_from_slice(mut b, at, add)
     } else {
         list.copy_from_slice(mut b, at, add)
-        list.copy_within(mut b, at + remove, at + n, tail)
+        list.copy_within(mut b, at + remove, at + n, rest)
         list.truncate(mut b, old - remove + n)
     }
 }

@@ -4,14 +4,25 @@
 // Replica i authors as site i + 1 with counters from 0. Every op a local edit produces is
 // appended to the trace's op log; delivery steps name an op by its log index.
 pub type Refusal: codec = Stale(u64) | Missing(crdt.Id) | Ahead(u32) | Malformed | Range | Counter
-    | Stamp | Surrogate
+    | Stamp | Surrogate | Epoch | Overlap(crdt.Id)
 
-pub type Outcome: codec = Authored | Applied(List[crdt.Edit]) | Refused(Refusal)
+// `Structured` is an epoch step that succeeded; `Moved(n)` a rebase that appended n ops.
+pub type Outcome: codec = Authored | Applied(List[crdt.Edit]) | Refused(Refusal) | Structured
+    | Moved(u32)
 
+// The epoch steps (DESIGN §5.3, §5.4):
+// - `Forking` appends a copy of the replica's text as a new replica.
+// - `Compacting` compacts the replica into `epoch`.
+// - `Splitting` splits the replica at `anchor(at, expand)`; the right part is a new replica.
+// - `Joining` joins a copy of replica `right` onto the replica.
+// - `Rebasing` rebases the pending log ops `ops`, placed as they stand in replica `from`, onto
+//   the replica; each op it appends joins the log.
 pub type Step: codec = Typing(replica: u32, at: u64, text: String) | Erasing(replica: u32, at: u64,
     count: u64) | Marking(replica: u32, from: u64, to: u64, key: String, value: Option[Bytes],
     expand: u32) | Delivery(replica: u32, op: u32) | Restamped(replica: u32, op: u32) | Stretched(
-    replica: u32, op: u32)
+    replica: u32, op: u32) | Forking(replica: u32) | Compacting(replica: u32, epoch: u64)
+    | Splitting(replica: u32, at: u64, expand: u32, epoch: u64, right_epoch: u64) | Joining(
+    replica: u32, right: u32, epoch: u64) | Rebasing(replica: u32, from: u32, ops: List[u32])
 
 pub type Trace: codec {
     epoch: u64,
@@ -49,97 +60,177 @@ type Columns: codec {
     marks: Bytes
 }
 
-pub fn run(tr: Trace) -> Replay {
-    let mut texts: List[crdt.Text] = list.new()
-    let mut authors: List[crdt.Author] = list.new()
-    let mut i: u32 = 0
-    while i < tr.replicas {
-        list.push(mut texts, crdt.new(tr.epoch))
-        list.push(mut authors, crdt.Author(site: i + 1, counter: 0))
-        i += 1
-    }
-    let mut log: List[crdt.Op] = list.new()
-    let mut outcomes: List[Outcome] = list.new()
+// A trace in progress: `step` runs one step, so a generator can read the texts it has made
+// so far.
+pub type Run {
+    texts: List[crdt.Text],
+    authors: List[crdt.Author],
+    log: List[crdt.Op],
+    outcomes: List[Outcome],
     // held[r]: the log indexes of the marks replica r authored or accepted.
-    let mut held: List[List[u64]] = list.new()
-    i = 0
-    while i < tr.replicas {
-        list.push(mut held, list.new())
+    held: List[List[u64]],
+    clear_edge: bool,
+    dead_mark_anchor: bool
+}
+
+pub fn start(at_epoch: u64, replicas: u32) -> Run {
+    let mut st = Run(
+        texts: list.new(),
+        authors: list.new(),
+        log: list.new(),
+        outcomes: list.new(),
+        held: list.new(),
+        clear_edge: false,
+        dead_mark_anchor: false,
+    )
+    let mut i: u32 = 0
+    while i < replicas {
+        list.push(mut st.texts, crdt.new(at_epoch))
+        list.push(mut st.authors, crdt.Author(site: i + 1, counter: 0))
+        list.push(mut st.held, list.new())
         i += 1
     }
-    let mut clear_edge = false
-    let mut dead_mark_anchor = false
-    for s in tr.steps {
-        match s {
-            Typing(replica: r, at: at, text: x) => {
-                let ri: u64 = int.widen(r)
-                let (edge, dead) = probe(texts[ri], log, held[ri], at)
-                clear_edge = clear_edge || edge
-                dead_mark_anchor = dead_mark_anchor || dead
-                let mut ops: List[crdt.Op] = list.new()
-                match crdt.insert(mut texts[ri], mut authors[ri], mut ops, at, x) {
-                    Ok(()) => {
-                        for op in ops {
-                            list.push(mut log, dup(op))
-                        }
-                        list.push(mut outcomes, Authored)
+    st
+}
+
+pub fn step(mut st: Run, s: Step) {
+    match s {
+        Typing(replica: r, at: at, text: x) => {
+            let ri: u64 = int.widen(r)
+            let (edge, dead) = probe(st.texts[ri], st.log, st.held[ri], at)
+            st.clear_edge = st.clear_edge || edge
+            st.dead_mark_anchor = st.dead_mark_anchor || dead
+            let mut ops: List[crdt.Op] = list.new()
+            match crdt.insert(mut st.texts[ri], mut st.authors[ri], mut ops, at, x) {
+                Ok(()) => {
+                    for op in ops {
+                        list.push(mut st.log, dup(op))
+                    }
+                    list.push(mut st.outcomes, Authored)
+                },
+                Error(e) => list.push(mut st.outcomes, Refused(edit_refusal(e))),
+            }
+        },
+        Erasing(replica: r, at: at, count: n) => {
+            let ri: u64 = int.widen(r)
+            let mut ops: List[crdt.Op] = list.new()
+            match crdt.delete(mut st.texts[ri], mut ops, at, n) {
+                Ok(()) => {
+                    for op in ops {
+                        list.push(mut st.log, dup(op))
+                    }
+                    list.push(mut st.outcomes, Authored)
+                },
+                Error(e) => list.push(mut st.outcomes, Refused(edit_refusal(e))),
+            }
+        },
+        Marking(replica: r, from: from, to: to, key: key, value: value, expand: e) => {
+            let ri: u64 = int.widen(r)
+            let mut ops: List[crdt.Op] = list.new()
+            match crdt.mark(mut st.texts[ri], mut st.authors[ri], mut ops, from, to, key, value,
+                expansion(e)) {
+                Ok(()) => {
+                    for op in ops {
+                        list.push(mut st.held[ri], list.len(st.log))
+                        list.push(mut st.log, dup(op))
+                    }
+                    list.push(mut st.outcomes, Authored)
+                },
+                Error(e2) => list.push(mut st.outcomes, Refused(edit_refusal(e2))),
+            }
+        },
+        Delivery(replica: r, op: k) => {
+            let o = deliver(mut st.texts[widen(r)], st.log[widen(k)])
+            let accepted = match o {
+                Applied(_) => true,
+                _ => false,
+            }
+            let marks = match st.log[widen(k)] {
+                Mark(_) => true,
+                _ => false,
+            }
+            if accepted && marks && !list.contains(st.held[widen(r)], widen(k)) {
+                list.push(mut st.held[widen(r)], widen(k))
+            }
+            list.push(mut st.outcomes, take o)
+        },
+        Restamped(replica: r, op: k) => {
+            let o = deliver(mut st.texts[widen(r)], restamp(st.log[widen(k)]))
+            list.push(mut st.outcomes, take o)
+        },
+        Stretched(replica: r, op: k) => {
+            let o = deliver(mut st.texts[widen(r)], stretch(st.log[widen(k)]))
+            list.push(mut st.outcomes, take o)
+        },
+        Forking(replica: r) => {
+            let fresh = fork(st.texts[widen(r)])
+            let site: u32 = int.narrow(list.len(st.texts) + 1)
+            list.push(mut st.texts, take fresh)
+            list.push(mut st.authors, crdt.Author(site, counter: 0))
+            let known = copy_held(st.held[widen(r)])
+            list.push(mut st.held, take known)
+            list.push(mut st.outcomes, Structured)
+        },
+        Compacting(replica: r, epoch: e) => match crdt.compact(mut st.texts[widen(r)], e) {
+            Ok(()) => list.push(mut st.outcomes, Structured),
+            Error(x) => list.push(mut st.outcomes, Refused(structure_refusal(x))),
+        },
+        Splitting(replica: r, at: at, expand: x, epoch: e, right_epoch: e2) => {
+            match crdt.anchor(st.texts[widen(r)], at, expansion(x)) {
+                Some(a) => match crdt.split(mut st.texts[widen(r)], a, e, e2) {
+                    Ok(right) => {
+                        let site: u32 = int.narrow(list.len(st.texts) + 1)
+                        list.push(mut st.texts, take right)
+                        list.push(mut st.authors, crdt.Author(site, counter: 0))
+                        let known = copy_held(st.held[widen(r)])
+                        list.push(mut st.held, take known)
+                        list.push(mut st.outcomes, Structured)
                     },
-                    Error(e) => list.push(mut outcomes, Refused(edit_refusal(e))),
+                    Error(x2) => list.push(mut st.outcomes, Refused(structure_refusal(x2))),
+                },
+                None => list.push(mut st.outcomes, Refused(Range)),
+            }
+        },
+        Joining(replica: r, right: r2, epoch: e) => {
+            let other = fork(st.texts[widen(r2)])
+            match crdt.join(mut st.texts[widen(r)], take other, e) {
+                Ok(()) => {
+                    let known = copy_held(st.held[widen(r2)])
+                    list.extend(mut st.held[widen(r)], known)
+                    list.push(mut st.outcomes, Structured)
+                },
+                Error(x) => list.push(mut st.outcomes, Refused(structure_refusal(x))),
+            }
+        },
+        Rebasing(replica: r, from: r0, ops: ks) => {
+            let from = fork(st.texts[widen(r0)])
+            let mut pending: List[crdt.Op] = list.new()
+            for k in ks {
+                list.push(mut pending, dup(st.log[widen(k)]))
+            }
+            let mut moved: List[crdt.Op] = list.new()
+            crdt.rebase(mut st.texts[widen(r)], mut moved, from, pending)
+            let n: u32 = int.narrow(list.len(moved))
+            for m in moved {
+                match m {
+                    Mark(_) => list.push(mut st.held[widen(r)], list.len(st.log)),
+                    _ => {},
                 }
-            },
-            Erasing(replica: r, at: at, count: n) => {
-                let ri: u64 = int.widen(r)
-                let mut ops: List[crdt.Op] = list.new()
-                match crdt.delete(mut texts[ri], mut ops, at, n) {
-                    Ok(()) => {
-                        for op in ops {
-                            list.push(mut log, dup(op))
-                        }
-                        list.push(mut outcomes, Authored)
-                    },
-                    Error(e) => list.push(mut outcomes, Refused(edit_refusal(e))),
-                }
-            },
-            Marking(replica: r, from: from, to: to, key: key, value: value, expand: e) => {
-                let ri: u64 = int.widen(r)
-                let mut ops: List[crdt.Op] = list.new()
-                match crdt.mark(mut texts[ri], mut authors[ri], mut ops, from, to, key, value,
-                    expansion(e)) {
-                    Ok(()) => {
-                        for op in ops {
-                            list.push(mut held[ri], list.len(log))
-                            list.push(mut log, dup(op))
-                        }
-                        list.push(mut outcomes, Authored)
-                    },
-                    Error(e2) => list.push(mut outcomes, Refused(edit_refusal(e2))),
-                }
-            },
-            Delivery(replica: r, op: k) => {
-                let o = deliver(mut texts[widen(r)], log[widen(k)])
-                let accepted = match o {
-                    Applied(_) => true,
-                    _ => false,
-                }
-                let marks = match log[widen(k)] {
-                    Mark(_) => true,
-                    _ => false,
-                }
-                if accepted && marks && !list.contains(held[widen(r)], widen(k)) {
-                    list.push(mut held[widen(r)], widen(k))
-                }
-                list.push(mut outcomes, take o)
-            },
-            Restamped(replica: r, op: k) => {
-                let o = deliver(mut texts[widen(r)], restamp(log[widen(k)]))
-                list.push(mut outcomes, take o)
-            },
-            Stretched(replica: r, op: k) => {
-                let o = deliver(mut texts[widen(r)], stretch(log[widen(k)]))
-                list.push(mut outcomes, take o)
-            },
-        }
+                list.push(mut st.log, dup(m))
+            }
+            list.push(mut st.outcomes, Moved(n))
+        },
     }
+}
+
+fn copy_held(xs: List[u64]) -> List[u64] {
+    let mut out: List[u64] = list.new()
+    list.extend(mut out, xs)
+    out
+}
+
+pub fn finish(take st: Run) -> Replay {
+    let Run(outcomes, log, texts, clear_edge, dead_mark_anchor, ..) = st
     let mut spans: List[List[crdt.Span]] = list.new()
     for t in texts {
         let mut found: List[crdt.Span] = list.new()
@@ -147,6 +238,14 @@ pub fn run(tr: Trace) -> Replay {
         list.push(mut spans, take found)
     }
     Replay(outcomes, log, texts, spans, clear_edge, dead_mark_anchor)
+}
+
+pub fn run(tr: Trace) -> Replay {
+    let mut st = start(tr.epoch, tr.replicas)
+    for s in tr.steps {
+        step(mut st, s)
+    }
+    finish(take st)
 }
 
 // Before a local insert at visible index `at` into `t`, whose held marks are the log entries
@@ -207,8 +306,14 @@ fn on_gap(t: crdt.Text, a: crdt.Anchor, at: u64) -> bool {
     }
 }
 
-// Whether a held mark of the same key with a greater (stamp, site, counter) encloses `x`.
+// Whether a held mark of the same key with a greater (stamp, site, counter) encloses `x`. A
+// mark that starts at `Start` or ends at `End` is never enclosed (DESIGN §5.1).
 fn shadowed(t: crdt.Text, log: List[crdt.Op], held: List[u64], x: crdt.Mark) -> bool {
+    match (x.start, x.end) {
+        (Start, _) => return false,
+        (_, End) => return false,
+        _ => {},
+    }
     for k in held {
         match log[k] {
             Mark(y) => {
@@ -245,6 +350,23 @@ fn deliver(mut t: crdt.Text, op: crdt.Op) -> Outcome {
         Error(Missing(x)) => Refused(Missing(x)),
         Error(Ahead(c)) => Refused(Ahead(c)),
         Error(Malformed) => Refused(Malformed),
+    }
+}
+
+fn structure_refusal(e: crdt.StructureError) -> Refusal {
+    match e {
+        Missing(x) => Missing(x),
+        Overlap(x) => Overlap(x),
+        Epoch => Epoch,
+    }
+}
+
+// A copy of the text, through its codec.
+pub fn fork(t: crdt.Text) -> crdt.Text {
+    let tc: std.codec.Codec[crdt.Text] = std.codec.of()
+    match std.codec.decode(tc, encoded(t)) {
+        Ok(out) => out,
+        Error(_) => crdt.new(crdt.epoch(t)),
     }
 }
 

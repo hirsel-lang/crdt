@@ -1,0 +1,1335 @@
+// Hand cases for the `epochs` law (DESIGN §7.4). Replica i authors as site i + 1. Each case
+// names the replica that plays the Place's block and the text and spans it must end with,
+// derived by hand from DESIGN §5.3 and §5.4. The generated laws follow them.
+//
+// A client follows an epoch operation as §5.4 says. It forks the Place's block and delivers
+// its pending inserts and marks: the carried text. It runs the Place's operation on that.
+// For each block that results it forks the Place's block and rebases its pending list onto
+// the fork, placed as it stands in the carried text.
+fn id(site: u32, counter: u32) -> crdt.Id {
+    crdt.Id(site, counter)
+}
+
+const NONE: u32 = 0xffff_ffff
+
+// A pending list of up to three log indexes; `NONE` fills the rest.
+fn ops(a: u32, b: u32, c: u32) -> List[u32] {
+    let mut out: List[u32] = list.new()
+    if a != NONE {
+        list.push(mut out, a)
+    }
+    if b != NONE {
+        list.push(mut out, b)
+    }
+    if c != NONE {
+        list.push(mut out, c)
+    }
+    out
+}
+
+fn one() -> Option[Bytes] {
+    let mut v: Bytes = list.new()
+    list.push(mut v, 1)
+    Some(v)
+}
+
+// The replica's text, then each span as `[from,to)key`.
+fn shown(rp: trace.Replay, k: u64) -> String {
+    let mut out = string.new()
+    let _ = crdt.read(rp.texts[k], mut out, 0, crdt.len(rp.texts[k]))
+    for sp in rp.spans[k] {
+        string.push(mut out, "[")
+        string.push_u64(mut out, sp.from)
+        string.push(mut out, ",")
+        string.push_u64(mut out, sp.to)
+        string.push(mut out, ")")
+        string.push(mut out, sp.key)
+    }
+    out
+}
+
+fn fixed(take steps: List[trace.Step], replicas: u32, place: u64, want: String) -> Result[(),
+    String] {
+    let rp = trace.run(trace.Trace(epoch: 7, replicas, steps))
+    if !crdt.verify(rp.texts[place]) {
+        return Error("verify refused the Place's text")
+    }
+    let got = shown(rp, place)
+    if got == want {
+        Ok(())
+    } else {
+        Error(got)
+    }
+}
+
+// Site 3 commits `ab`, then `Y` between them. Site 4, without `Y`, types `X` between `a` and
+// `b` and then receives `Y`. `X` and `Y` have the same origins, so §2.1 orders them by
+// ascending site and the optimistic text is `aYXb`. After `compact` the rebased `X` takes the
+// origins `Y` and `b`, its nearest neighbours in the carried text that the confirmed text
+// holds (§5.4 Insert), and stays where it stood: `aYXb`, as with no epoch change.
+@test
+fn a_rebased_insert_stays_right_of_an_element_its_author_received_after_it() -> Result[(), String] {
+    let mut s: List[trace.Step] = list.new()
+    list.push(mut s, Typing(replica: 2, at: 0, text: "ab"))
+    list.push(mut s, Delivery(replica: 0, op: 0))
+    list.push(mut s, Delivery(replica: 3, op: 0))
+    list.push(mut s, Typing(replica: 2, at: 1, text: "Y"))
+    list.push(mut s, Delivery(replica: 0, op: 1))
+    list.push(mut s, Typing(replica: 3, at: 1, text: "X"))
+    list.push(mut s, Delivery(replica: 3, op: 1))
+    list.push(mut s, Forking(replica: 0))
+    list.push(mut s, Delivery(replica: 4, op: 2))
+    list.push(mut s, Compacting(replica: 0, epoch: 8))
+    list.push(mut s, Compacting(replica: 4, epoch: 8))
+    list.push(mut s, Forking(replica: 0))
+    list.push(mut s, Rebasing(replica: 5, from: 4, ops: ops(2, NONE, NONE)))
+    list.push(mut s, Delivery(replica: 0, op: 3))
+    fixed(take s, 4, 0, "aYXb")
+}
+
+// `abcd` is committed. Site 1 has a pending bold over `bc`, site 2 a pending `Z` between
+// `b` and `c`. The block is split at `After(b)`. `split` cuts the bold on site 1's carried
+// text into `[Before(b), End]` and `[Start, After(c)]`, and on site 2's carried text `abZcd`
+// it puts `Z` in the right half, where the rebase gives it no left origin and the right
+// origin `c`. After `join` the pieces are one, `[Before(b), After(c)]`, with `Z` inside.
+@test
+fn a_mark_rebased_across_a_split_keeps_text_typed_at_the_cut() -> Result[(), String] {
+    let mut s: List[trace.Step] = list.new()
+    list.push(mut s, Typing(replica: 0, at: 0, text: "abcd"))
+    list.push(mut s, Delivery(replica: 1, op: 0))
+    list.push(mut s, Delivery(replica: 2, op: 0))
+    list.push(mut s, Marking(replica: 0, from: 1, to: 3, key: "b", value: one(), expand: 0))
+    list.push(mut s, Typing(replica: 1, at: 2, text: "Z"))
+    list.push(mut s, Forking(replica: 2))
+    list.push(mut s, Delivery(replica: 3, op: 1))
+    list.push(mut s, Forking(replica: 2))
+    list.push(mut s, Delivery(replica: 4, op: 2))
+    list.push(mut s, Splitting(replica: 2, at: 2, expand: 0, epoch: 8, right_epoch: 9))
+    list.push(mut s, Splitting(replica: 3, at: 2, expand: 0, epoch: 8, right_epoch: 9))
+    list.push(mut s, Splitting(replica: 4, at: 2, expand: 0, epoch: 8, right_epoch: 9))
+    list.push(mut s, Forking(replica: 2))
+    list.push(mut s, Rebasing(replica: 8, from: 3, ops: ops(1, NONE, NONE)))
+    list.push(mut s, Forking(replica: 5))
+    list.push(mut s, Rebasing(replica: 9, from: 6, ops: ops(1, NONE, NONE)))
+    list.push(mut s, Forking(replica: 2))
+    list.push(mut s, Rebasing(replica: 10, from: 4, ops: ops(2, NONE, NONE)))
+    list.push(mut s, Forking(replica: 5))
+    list.push(mut s, Rebasing(replica: 11, from: 7, ops: ops(2, NONE, NONE)))
+    list.push(mut s, Delivery(replica: 2, op: 3))
+    list.push(mut s, Delivery(replica: 5, op: 4))
+    list.push(mut s, Delivery(replica: 5, op: 5))
+    list.push(mut s, Joining(replica: 2, right: 5, epoch: 10))
+    fixed(take s, 3, 2, "abZcd[1,4)b")
+}
+
+// `abcd` with a pending bold over `bc` is split between `b` and `c` and joined as `cdab`.
+// The client follows both: the split leaves it one piece for each half, and the join of its
+// carried halves keeps them apart as `[Start, After(c)]` and `[Before(b), End]`. Its two
+// pending pieces have one ID, and the rebase gives one result for each piece.
+@test
+fn a_mark_rebased_onto_an_opposite_order_join_is_one_piece_for_each_half() -> Result[(), String] {
+    let mut s: List[trace.Step] = list.new()
+    list.push(mut s, Typing(replica: 0, at: 0, text: "abcd"))
+    list.push(mut s, Delivery(replica: 1, op: 0))
+    list.push(mut s, Marking(replica: 0, from: 1, to: 3, key: "b", value: one(), expand: 0))
+    list.push(mut s, Forking(replica: 1))
+    list.push(mut s, Delivery(replica: 2, op: 1))
+    list.push(mut s, Splitting(replica: 1, at: 2, expand: 0, epoch: 8, right_epoch: 9))
+    list.push(mut s, Splitting(replica: 2, at: 2, expand: 0, epoch: 8, right_epoch: 9))
+    list.push(mut s, Forking(replica: 1))
+    list.push(mut s, Rebasing(replica: 5, from: 2, ops: ops(1, NONE, NONE)))
+    list.push(mut s, Forking(replica: 3))
+    list.push(mut s, Rebasing(replica: 6, from: 4, ops: ops(1, NONE, NONE)))
+    list.push(mut s, Forking(replica: 3))
+    list.push(mut s, Delivery(replica: 7, op: 3))
+    list.push(mut s, Forking(replica: 1))
+    list.push(mut s, Delivery(replica: 8, op: 2))
+    list.push(mut s, Joining(replica: 3, right: 1, epoch: 10))
+    list.push(mut s, Joining(replica: 7, right: 8, epoch: 10))
+    list.push(mut s, Forking(replica: 3))
+    list.push(mut s, Rebasing(replica: 9, from: 7, ops: ops(3, 2, NONE)))
+    list.push(mut s, Delivery(replica: 3, op: 4))
+    list.push(mut s, Delivery(replica: 3, op: 5))
+    fixed(take s, 2, 3, "cdab[0,1)b[3,4)b")
+}
+
+// `abcd` with a pending bold over `bc` is split between `b` and `c`. The left piece commits
+// to the left half; the right piece (op 3) is still pending when the halves are joined, and
+// is answered `Stale` afterwards. On the joined block the Place holds `[Before(b),
+// Before(c)]`. The client's carried halves join to one piece, `[Before(b), After(c)]`, which
+// overlaps the held piece at its start and is cut back to `[Before(c), After(c)]`, a further
+// piece that meets the held one.
+@test
+fn a_right_piece_refused_stale_is_rebased_after_the_join() -> Result[(), String] {
+    fixed(stale_right_piece(), 2, 1, "abcd[1,3)b")
+}
+
+fn stale_right_piece() -> List[trace.Step] {
+    let mut s: List[trace.Step] = list.new()
+    list.push(mut s, Typing(replica: 0, at: 0, text: "abcd"))
+    list.push(mut s, Delivery(replica: 1, op: 0))
+    list.push(mut s, Marking(replica: 0, from: 1, to: 3, key: "b", value: one(), expand: 0))
+    list.push(mut s, Forking(replica: 1))
+    list.push(mut s, Delivery(replica: 2, op: 1))
+    list.push(mut s, Splitting(replica: 1, at: 2, expand: 0, epoch: 8, right_epoch: 9))
+    list.push(mut s, Splitting(replica: 2, at: 2, expand: 0, epoch: 8, right_epoch: 9))
+    list.push(mut s, Forking(replica: 1))
+    list.push(mut s, Rebasing(replica: 5, from: 2, ops: ops(1, NONE, NONE)))
+    list.push(mut s, Forking(replica: 3))
+    list.push(mut s, Rebasing(replica: 6, from: 4, ops: ops(1, NONE, NONE)))
+    list.push(mut s, Delivery(replica: 1, op: 2))
+    list.push(mut s, Forking(replica: 1))
+    list.push(mut s, Forking(replica: 3))
+    list.push(mut s, Delivery(replica: 8, op: 3))
+    list.push(mut s, Joining(replica: 1, right: 3, epoch: 10))
+    list.push(mut s, Joining(replica: 7, right: 8, epoch: 10))
+    list.push(mut s, Delivery(replica: 1, op: 3))
+    list.push(mut s, Forking(replica: 1))
+    list.push(mut s, Rebasing(replica: 9, from: 7, ops: ops(3, NONE, NONE)))
+    list.push(mut s, Delivery(replica: 1, op: 4))
+    s
+}
+
+// As above, then `x` typed between `b` and `c` on the Place. The two pieces meet at
+// `Before(c)` and `x` lands inside the first; pieces that only shared the gap between `b`
+// and `c` would both come to cover `x`, which `verify` refuses.
+@test
+fn text_typed_where_two_pieces_meet_is_in_one_of_them() -> Result[(), String] {
+    let mut s = stale_right_piece()
+    list.push(mut s, Typing(replica: 1, at: 2, text: "x"))
+    fixed(take s, 2, 1, "abxcd[1,4)b")
+}
+
+// `abTc` with `T` deleted and a committed bold `[Before(a), After(T)]`; a client has pending
+// `z` typed after `T`, outside the mark. `split` after `b` cuts the mark into `[Before(a),
+// End]` and `[Start, After(T)]`; `compact` of the right half keeps the collapsed right piece
+// as the closed edge `[Start, Start]`; `join` merges the two to `[Before(a), After(b)]`, so
+// the mark does not reach the junction gap. The client follows all three and its `z` lands
+// between `b` and `c`.
+@test
+fn a_cut_mark_whose_right_part_collapsed_stops_at_the_junction() -> Result[(), String] {
+    let mut s: List[trace.Step] = list.new()
+    list.push(mut s, Typing(replica: 0, at: 0, text: "abTc"))
+    list.push(mut s, Delivery(replica: 1, op: 0))
+    list.push(mut s, Delivery(replica: 2, op: 0))
+    list.push(mut s, Marking(replica: 0, from: 0, to: 3, key: "b", value: one(), expand: 0))
+    list.push(mut s, Erasing(replica: 0, at: 2, count: 1))
+    list.push(mut s, Delivery(replica: 2, op: 1))
+    list.push(mut s, Delivery(replica: 2, op: 2))
+    list.push(mut s, Delivery(replica: 1, op: 1))
+    list.push(mut s, Delivery(replica: 1, op: 2))
+    list.push(mut s, Typing(replica: 1, at: 2, text: "z"))
+    list.push(mut s, Forking(replica: 2))
+    list.push(mut s, Delivery(replica: 3, op: 3))
+    list.push(mut s, Splitting(replica: 2, at: 2, expand: 0, epoch: 8, right_epoch: 9))
+    list.push(mut s, Splitting(replica: 3, at: 2, expand: 0, epoch: 8, right_epoch: 9))
+    list.push(mut s, Forking(replica: 2))
+    list.push(mut s, Rebasing(replica: 6, from: 3, ops: ops(3, NONE, NONE)))
+    list.push(mut s, Forking(replica: 4))
+    list.push(mut s, Rebasing(replica: 7, from: 5, ops: ops(3, NONE, NONE)))
+    list.push(mut s, Forking(replica: 4))
+    list.push(mut s, Delivery(replica: 8, op: 4))
+    list.push(mut s, Compacting(replica: 4, epoch: 10))
+    list.push(mut s, Compacting(replica: 8, epoch: 10))
+    list.push(mut s, Forking(replica: 4))
+    list.push(mut s, Rebasing(replica: 9, from: 8, ops: ops(4, NONE, NONE)))
+    list.push(mut s, Forking(replica: 2))
+    list.push(mut s, Forking(replica: 4))
+    list.push(mut s, Delivery(replica: 11, op: 5))
+    list.push(mut s, Joining(replica: 2, right: 4, epoch: 11))
+    list.push(mut s, Joining(replica: 10, right: 11, epoch: 11))
+    list.push(mut s, Forking(replica: 2))
+    list.push(mut s, Rebasing(replica: 12, from: 10, ops: ops(5, NONE, NONE)))
+    list.push(mut s, Delivery(replica: 2, op: 6))
+    fixed(take s, 3, 2, "abzc[0,2)b")
+}
+
+// As above, but the bold is the client's own and pending: it marks `abT`, receives the
+// delete of `T` and types `z` after `T`. `split` cuts the pending mark on the carried text
+// as it cut the committed one, and `compact` of the right carried half leaves the closed
+// edge `[Start, Start]`, which the client keeps pending (op 7) and `apply` accepts. At the
+// `join` its carried halves merge to `[Before(a), After(b)]` and `z` is outside. A client
+// that drops the closed edge has no right piece to merge: the left piece's `End` becomes
+// the head of the right half and reaches over `z`.
+@test
+fn a_pending_cut_mark_whose_right_part_collapsed_stops_at_the_junction() -> Result[(), String] {
+    let mut s: List[trace.Step] = list.new()
+    list.push(mut s, Typing(replica: 0, at: 0, text: "abTc"))
+    list.push(mut s, Delivery(replica: 1, op: 0))
+    list.push(mut s, Delivery(replica: 2, op: 0))
+    list.push(mut s, Marking(replica: 1, from: 0, to: 3, key: "b", value: one(), expand: 0))
+    list.push(mut s, Erasing(replica: 0, at: 2, count: 1))
+    list.push(mut s, Delivery(replica: 2, op: 2))
+    list.push(mut s, Delivery(replica: 1, op: 2))
+    list.push(mut s, Typing(replica: 1, at: 2, text: "z"))
+    list.push(mut s, Forking(replica: 2))
+    list.push(mut s, Delivery(replica: 3, op: 1))
+    list.push(mut s, Delivery(replica: 3, op: 3))
+    list.push(mut s, Splitting(replica: 2, at: 2, expand: 0, epoch: 8, right_epoch: 9))
+    list.push(mut s, Splitting(replica: 3, at: 2, expand: 0, epoch: 8, right_epoch: 9))
+    list.push(mut s, Forking(replica: 2))
+    list.push(mut s, Rebasing(replica: 6, from: 3, ops: ops(1, 3, NONE)))
+    list.push(mut s, Forking(replica: 4))
+    list.push(mut s, Rebasing(replica: 7, from: 5, ops: ops(1, 3, NONE)))
+    list.push(mut s, Forking(replica: 4))
+    list.push(mut s, Delivery(replica: 8, op: 5))
+    list.push(mut s, Delivery(replica: 8, op: 6))
+    list.push(mut s, Compacting(replica: 4, epoch: 10))
+    list.push(mut s, Compacting(replica: 8, epoch: 10))
+    list.push(mut s, Forking(replica: 4))
+    list.push(mut s, Rebasing(replica: 9, from: 8, ops: ops(5, 6, NONE)))
+    list.push(mut s, Forking(replica: 2))
+    list.push(mut s, Delivery(replica: 10, op: 4))
+    list.push(mut s, Forking(replica: 4))
+    list.push(mut s, Delivery(replica: 11, op: 7))
+    list.push(mut s, Delivery(replica: 11, op: 8))
+    list.push(mut s, Joining(replica: 2, right: 4, epoch: 11))
+    list.push(mut s, Joining(replica: 10, right: 11, epoch: 11))
+    list.push(mut s, Forking(replica: 2))
+    list.push(mut s, Rebasing(replica: 12, from: 10, ops: ops(4, 7, 8)))
+    list.push(mut s, Delivery(replica: 2, op: 9))
+    list.push(mut s, Delivery(replica: 2, op: 10))
+    fixed(take s, 3, 2, "abzc[0,2)b")
+}
+
+// The mirror image. `aTcd` with `T` deleted and a committed bold `[Before(T), After(d)]`; a
+// client has pending `z` typed before `T`, outside the mark. `split` before `c` cuts the
+// mark into `[Before(T), End]` and `[Start, After(d)]`; `compact` of the left half keeps the
+// collapsed left piece as the closed edge `[End, End]`; `join` merges the two to
+// `[Before(c), After(d)]`, and the rebased `z`, between `a` and `c`, is outside.
+@test
+fn a_cut_mark_whose_left_part_collapsed_starts_at_the_junction() -> Result[(), String] {
+    let mut s: List[trace.Step] = list.new()
+    list.push(mut s, Typing(replica: 0, at: 0, text: "aTcd"))
+    list.push(mut s, Delivery(replica: 1, op: 0))
+    list.push(mut s, Delivery(replica: 2, op: 0))
+    list.push(mut s, Marking(replica: 0, from: 1, to: 4, key: "b", value: one(), expand: 0))
+    list.push(mut s, Erasing(replica: 0, at: 1, count: 1))
+    list.push(mut s, Delivery(replica: 2, op: 1))
+    list.push(mut s, Delivery(replica: 2, op: 2))
+    list.push(mut s, Delivery(replica: 1, op: 1))
+    list.push(mut s, Delivery(replica: 1, op: 2))
+    list.push(mut s, Typing(replica: 1, at: 1, text: "z"))
+    list.push(mut s, Forking(replica: 2))
+    list.push(mut s, Delivery(replica: 3, op: 3))
+    list.push(mut s, Splitting(replica: 2, at: 1, expand: 2, epoch: 8, right_epoch: 9))
+    list.push(mut s, Splitting(replica: 3, at: 2, expand: 2, epoch: 8, right_epoch: 9))
+    list.push(mut s, Forking(replica: 2))
+    list.push(mut s, Rebasing(replica: 6, from: 3, ops: ops(3, NONE, NONE)))
+    list.push(mut s, Forking(replica: 4))
+    list.push(mut s, Rebasing(replica: 7, from: 5, ops: ops(3, NONE, NONE)))
+    list.push(mut s, Forking(replica: 2))
+    list.push(mut s, Delivery(replica: 8, op: 4))
+    list.push(mut s, Compacting(replica: 2, epoch: 10))
+    list.push(mut s, Compacting(replica: 8, epoch: 10))
+    list.push(mut s, Forking(replica: 2))
+    list.push(mut s, Rebasing(replica: 9, from: 8, ops: ops(4, NONE, NONE)))
+    list.push(mut s, Forking(replica: 2))
+    list.push(mut s, Delivery(replica: 10, op: 5))
+    list.push(mut s, Forking(replica: 4))
+    list.push(mut s, Joining(replica: 2, right: 4, epoch: 11))
+    list.push(mut s, Joining(replica: 10, right: 11, epoch: 11))
+    list.push(mut s, Forking(replica: 2))
+    list.push(mut s, Rebasing(replica: 12, from: 10, ops: ops(5, NONE, NONE)))
+    list.push(mut s, Delivery(replica: 2, op: 6))
+    fixed(take s, 3, 2, "azcd[2,4)b")
+}
+
+// `abcd` is committed with clock 0. Site 2 has pending marks `x` over `a` (stamp 1) and bold
+// over `bc` (stamp 2); site 3 has a pending clear of bold over `bc` (stamp 1). The block is
+// split at `After(b)` and each client rebases onto both halves. Every piece takes the stamp
+// `min(stamp, c + 1)` with `c` the confirmed clock as the rebase starts, 0 on both halves:
+// the bold's two pieces share the stamp 1, and the clear, from the greater site, wins on
+// both halves. A stamp taken from the clock as each piece is applied would give the bold 2
+// on the left half, where `x` came first, and 1 on the right.
+@test
+fn the_pieces_of_a_rebased_mark_share_one_stamp() -> Result[(), String] {
+    let mut s: List[trace.Step] = list.new()
+    list.push(mut s, Typing(replica: 0, at: 0, text: "abcd"))
+    list.push(mut s, Delivery(replica: 1, op: 0))
+    list.push(mut s, Delivery(replica: 2, op: 0))
+    list.push(mut s, Marking(replica: 1, from: 0, to: 1, key: "x", value: one(), expand: 0))
+    list.push(mut s, Marking(replica: 1, from: 1, to: 3, key: "b", value: one(), expand: 0))
+    list.push(mut s, Marking(replica: 2, from: 1, to: 3, key: "b", value: None, expand: 0))
+    list.push(mut s, Forking(replica: 0))
+    list.push(mut s, Delivery(replica: 3, op: 1))
+    list.push(mut s, Delivery(replica: 3, op: 2))
+    list.push(mut s, Forking(replica: 0))
+    list.push(mut s, Delivery(replica: 4, op: 3))
+    list.push(mut s, Splitting(replica: 0, at: 2, expand: 0, epoch: 8, right_epoch: 9))
+    list.push(mut s, Splitting(replica: 3, at: 2, expand: 0, epoch: 8, right_epoch: 9))
+    list.push(mut s, Splitting(replica: 4, at: 2, expand: 0, epoch: 8, right_epoch: 9))
+    list.push(mut s, Forking(replica: 0))
+    list.push(mut s, Rebasing(replica: 8, from: 3, ops: ops(1, 2, NONE)))
+    list.push(mut s, Forking(replica: 5))
+    list.push(mut s, Rebasing(replica: 9, from: 6, ops: ops(1, 2, NONE)))
+    list.push(mut s, Forking(replica: 0))
+    list.push(mut s, Rebasing(replica: 10, from: 4, ops: ops(3, NONE, NONE)))
+    list.push(mut s, Forking(replica: 5))
+    list.push(mut s, Rebasing(replica: 11, from: 7, ops: ops(3, NONE, NONE)))
+    list.push(mut s, Delivery(replica: 0, op: 4))
+    list.push(mut s, Delivery(replica: 0, op: 5))
+    list.push(mut s, Delivery(replica: 5, op: 6))
+    list.push(mut s, Delivery(replica: 0, op: 7))
+    list.push(mut s, Delivery(replica: 5, op: 8))
+    list.push(mut s, Joining(replica: 0, right: 5, epoch: 10))
+    fixed(take s, 3, 0, "abcd[0,1)x")
+}
+
+// `abcd` is committed. A client has pending `X` between `b` and `c` and a pending bold over
+// `Xc`, `[Before(X), After(c)]`. The block is split at `After(b)` and joined as `cdab`.
+// `split` on the carried text `abXcd` puts `X` and the whole mark in the right half, which
+// becomes the front of the joined block: `X` has no neighbour to its left there and goes
+// before `c`, and the mark keeps both anchors.
+@test
+fn a_pending_insert_right_of_the_cut_leads_the_half_joined_in_front() -> Result[(), String] {
+    let mut s: List[trace.Step] = list.new()
+    list.push(mut s, Typing(replica: 0, at: 0, text: "abcd"))
+    list.push(mut s, Delivery(replica: 1, op: 0))
+    list.push(mut s, Typing(replica: 1, at: 2, text: "X"))
+    list.push(mut s, Marking(replica: 1, from: 2, to: 4, key: "b", value: one(), expand: 0))
+    list.push(mut s, Forking(replica: 0))
+    list.push(mut s, Delivery(replica: 2, op: 1))
+    list.push(mut s, Delivery(replica: 2, op: 2))
+    list.push(mut s, Splitting(replica: 0, at: 2, expand: 0, epoch: 8, right_epoch: 9))
+    list.push(mut s, Splitting(replica: 2, at: 2, expand: 0, epoch: 8, right_epoch: 9))
+    list.push(mut s, Forking(replica: 0))
+    list.push(mut s, Rebasing(replica: 5, from: 2, ops: ops(1, 2, NONE)))
+    list.push(mut s, Forking(replica: 3))
+    list.push(mut s, Rebasing(replica: 6, from: 4, ops: ops(1, 2, NONE)))
+    list.push(mut s, Forking(replica: 3))
+    list.push(mut s, Delivery(replica: 7, op: 3))
+    list.push(mut s, Delivery(replica: 7, op: 4))
+    list.push(mut s, Forking(replica: 0))
+    list.push(mut s, Joining(replica: 3, right: 0, epoch: 10))
+    list.push(mut s, Joining(replica: 7, right: 8, epoch: 10))
+    list.push(mut s, Forking(replica: 3))
+    list.push(mut s, Rebasing(replica: 9, from: 7, ops: ops(3, 4, NONE)))
+    list.push(mut s, Delivery(replica: 3, op: 5))
+    list.push(mut s, Delivery(replica: 3, op: 6))
+    fixed(take s, 2, 3, "Xcdab[0,2)b")
+}
+
+// Two clients each have a pending scalar in an empty text, which is then compacted. Neither
+// carried text holds an element of the confirmed text, so each rebased insert has no
+// origins. Both are right children of the root, in ascending site (§2.1): `a` of site 2,
+// then `b` of site 3, whichever commits first.
+@test
+fn rebased_inserts_with_no_neighbour_order_by_site() -> Result[(), String] {
+    let mut s: List[trace.Step] = list.new()
+    list.push(mut s, Typing(replica: 1, at: 0, text: "a"))
+    list.push(mut s, Typing(replica: 2, at: 0, text: "b"))
+    list.push(mut s, Forking(replica: 0))
+    list.push(mut s, Delivery(replica: 3, op: 0))
+    list.push(mut s, Forking(replica: 0))
+    list.push(mut s, Delivery(replica: 4, op: 1))
+    list.push(mut s, Compacting(replica: 0, epoch: 8))
+    list.push(mut s, Compacting(replica: 3, epoch: 8))
+    list.push(mut s, Compacting(replica: 4, epoch: 8))
+    list.push(mut s, Forking(replica: 0))
+    list.push(mut s, Rebasing(replica: 5, from: 3, ops: ops(0, NONE, NONE)))
+    list.push(mut s, Forking(replica: 0))
+    list.push(mut s, Rebasing(replica: 6, from: 4, ops: ops(1, NONE, NONE)))
+    list.push(mut s, Delivery(replica: 0, op: 3))
+    list.push(mut s, Delivery(replica: 0, op: 2))
+    fixed(take s, 3, 0, "ab")
+}
+
+// The four cases below pin the cut of a pending mark at an anchor equal to the split point:
+// `split` cuts it on the carried text by the element the anchor names, as it cuts a committed
+// mark. `abc` is committed by site 2, whose replica plays the Place; site 1 holds the pending
+// mark. The halves are replicas 1 and 3; the piece that log op `piece` is commits to `block`.
+fn cut_at_an_anchor(from: u64, to: u64, grows: u32, at: u64, toward: u32, block: u32, piece: u32) ->
+    List[trace.Step] {
+    let mut s: List[trace.Step] = list.new()
+    list.push(mut s, Typing(replica: 1, at: 0, text: "abc"))
+    list.push(mut s, Delivery(replica: 0, op: 0))
+    list.push(mut s, Marking(replica: 0, from, to, key: "b", value: one(), expand: grows))
+    list.push(mut s, Forking(replica: 1))
+    list.push(mut s, Delivery(replica: 2, op: 1))
+    list.push(mut s, Splitting(replica: 1, at, expand: toward, epoch: 8, right_epoch: 9))
+    list.push(mut s, Splitting(replica: 2, at, expand: toward, epoch: 8, right_epoch: 9))
+    list.push(mut s, Forking(replica: 1))
+    list.push(mut s, Rebasing(replica: 5, from: 2, ops: ops(1, NONE, NONE)))
+    list.push(mut s, Forking(replica: 3))
+    list.push(mut s, Rebasing(replica: 6, from: 4, ops: ops(1, NONE, NONE)))
+    list.push(mut s, Delivery(replica: block, op: piece))
+    s
+}
+
+// A pending bold over `ab` ends at `After(b)`, the split point. `b` is an element of the left
+// half, so the left piece keeps `[Before(a), After(b)]` and does not grow: `X` typed at the
+// junction after `join` is outside. A cut by position would make the end `End`.
+@test
+fn a_pending_end_at_the_split_point_keeps_the_left_element_it_names() -> Result[(), String] {
+    let mut s = cut_at_an_anchor(0, 2, 0, 2, 0, 1, 2)
+    list.push(mut s, Joining(replica: 1, right: 3, epoch: 10))
+    list.push(mut s, Typing(replica: 1, at: 2, text: "X"))
+    fixed(take s, 2, 1, "abXc[0,2)b")
+}
+
+// The mirror: a pending bold over `c` starts at `Before(c)`, the split point. `c` is an
+// element of the right half, so the right piece keeps `[Before(c), After(c)]`.
+@test
+fn a_pending_start_at_the_split_point_keeps_the_right_element_it_names() -> Result[(), String] {
+    let mut s = cut_at_an_anchor(2, 3, 0, 2, 2, 3, 2)
+    list.push(mut s, Joining(replica: 1, right: 3, epoch: 10))
+    list.push(mut s, Typing(replica: 1, at: 2, text: "X"))
+    fixed(take s, 2, 1, "abXc[3,4)b")
+}
+
+// A pending bold over `c` that grows at its start, `[After(b), After(c)]`, starts at the
+// split point `After(b)`. `b` is an element of the left half, so the left block takes
+// `[After(b), End]`, as `split` leaves a committed mark: it covers nothing there, and text
+// typed at the end of the left block while the halves are apart is inside the mark.
+@test
+fn a_pending_start_at_the_split_point_leaves_a_growing_piece_on_the_left() -> Result[(), String] {
+    let mut s = cut_at_an_anchor(2, 3, 1, 2, 0, 1, 2)
+    list.push(mut s, Typing(replica: 1, at: 2, text: "X"))
+    fixed(take s, 2, 1, "abX[2,3)b")
+}
+
+// The mirror: a pending bold over `a` that grows at its end, `[Before(a), Before(b)]`, ends
+// at the split point `Before(b)`. The left block takes `[Before(a), End]` (op 2) and the right
+// block `[Start, Before(b)]` (op 3).
+@test
+fn a_pending_end_at_the_split_point_leaves_a_growing_piece_on_the_right() -> Result[(), String] {
+    let mut s = cut_at_an_anchor(0, 1, 2, 1, 2, 3, 3)
+    list.push(mut s, Typing(replica: 3, at: 0, text: "X"))
+    fixed(take s, 2, 3, "Xbc[0,1)b")
+}
+
+// ---- The generated law --------------------------------------------------------------------
+const CASES: u64 = 512
+
+@test
+fn generated_epoch_changes_are_invisible_but_for_the_stated_exceptions() -> Result[(), String] {
+    let mut seed: u64 = 0
+    while seed < CASES {
+        let c = gen.epochs(seed)
+        let told = script(c)
+        match invisible(c) {
+            Ok(()) => {},
+            Error(e) => {
+                let mut out = seeded(seed, e)
+                string.push(mut out, "; ")
+                string.push(mut out, told)
+                return Error(out)
+            },
+        }
+        seed += 1
+    }
+    Ok(())
+}
+
+fn seeded(seed: u64, what: String) -> String {
+    let mut out = string.from("seed ")
+    string.push_u64(mut out, seed)
+    string.push(mut out, ": ")
+    string.push(mut out, what)
+    out
+}
+
+fn num(mut out: String, tag: String, x: u32) {
+    string.push(mut out, tag)
+    string.push_u64(mut out, int.widen(x))
+}
+
+// The epoch steps of the case, for a failure's message: history sites, then each step's
+// number and replicas.
+fn script(c: gen.Epochs) -> String {
+    let mut out = string.from("sites ")
+    string.push_u64(mut out, int.widen(c.sites))
+    let mut k = c.from
+    while k < list.len(c.trace.steps) {
+        string.push(mut out, " ")
+        string.push_u64(mut out, k)
+        match c.trace.steps[k] {
+            Forking(replica: r) => num(mut out, ":fork", r),
+            Compacting(replica: r, epoch: _) => num(mut out, ":compact", r),
+            Splitting(replica: r, at: a, expand: x, epoch: _, right_epoch: _) => {
+                num(mut out, ":split", r)
+                string.push(mut out, "@")
+                string.push_u64(mut out, a)
+                num(mut out, "x", x)
+            },
+            Joining(replica: r, right: r2, epoch: _) => {
+                num(mut out, ":join", r)
+                num(mut out, "+", r2)
+            },
+            Rebasing(replica: r, from: o, ops: qs) => {
+                num(mut out, ":rebase", r)
+                num(mut out, "<", o)
+                for q in qs {
+                    num(mut out, "#", q)
+                }
+            },
+            Delivery(replica: r, op: q) => {
+                num(mut out, ":deliver", r)
+                num(mut out, "#", q)
+            },
+            _ => string.push(mut out, ":step"),
+        }
+        k += 1
+    }
+    out
+}
+
+fn wide(x: u32) -> u64 {
+    int.widen(x)
+}
+
+fn invisible(c: gen.Epochs) -> Result[(), String] {
+    // Every epoch operation, rebase and commit must succeed and leave a text `verify`
+    // accepts, and (c) every anchor point must resolve after `compact` and `join` to the
+    // index it had.
+    let mut st = trace.start(c.trace.epoch, c.trace.replicas)
+    let mut k: u64 = 0
+    let mut g: u64 = 0
+    for s in c.trace.steps {
+        if k < c.from {
+            trace.step(mut st, s)
+        } else {
+            epoch_step(mut st, s)?
+        }
+        k += 1
+        if g < list.len(c.commits) && c.commits[g].done == k {
+            placed(c, c.commits[g], st.texts)?
+            g += 1
+        }
+    }
+    let place = wide(c.place)
+    // (e) Every client's replica is the Place's, byte for byte.
+    let want = trace.encoded(st.texts[place])
+    for cl in c.clients {
+        if list.compare_bytes(trace.encoded(st.texts[wide(cl.last)]), want) != Equal {
+            return Error("(e) a client's replica differs from the Place's")
+        }
+    }
+    let live = sequence(c, st.texts[place])?
+    painted(c, st.texts[place], live)
+}
+
+fn points(t: crdt.Text) -> List[crdt.Anchor] {
+    let mut out: List[crdt.Anchor] = list.new()
+    list.push(mut out, Start)
+    for x in trace.elements(t) {
+        list.push(mut out, Before(id(x.site, x.counter)))
+        list.push(mut out, After(id(x.site, x.counter)))
+    }
+    list.push(mut out, End)
+    out
+}
+
+fn epoch_step(mut st: trace.Run, s: trace.Step) -> Result[(), String] {
+    let mut on: u64 = 0
+    match s {
+        Compacting(replica: r, epoch: _e) => {
+            on = wide(r)
+            let mut was: List[Option[u64]] = list.new()
+            let mut moved: List[crdt.Anchor] = list.new()
+            for a in points(st.texts[on]) {
+                list.push(mut was, crdt.resolve(st.texts[on], a))
+                list.push(mut moved, crdt.reanchor(st.texts[on], a))
+            }
+            trace.step(mut st, s)
+            let mut i: u64 = 0
+            while i < list.len(moved) {
+                if crdt.resolve(st.texts[on], moved[i]) != was[i] {
+                    return Error("(c) a reanchored anchor resolves elsewhere after compact")
+                }
+                i += 1
+            }
+        },
+        Joining(replica: r, right: r2, epoch: _e) => {
+            on = wide(r)
+            let other = wide(r2)
+            let n = crdt.len(st.texts[on])
+            let hd = crdt.head(st.texts[other])
+            let tl = crdt.tail(st.texts[on])
+            let mut was: List[Option[u64]] = list.new()
+            let mut moved: List[crdt.Anchor] = list.new()
+            for a in points(st.texts[on]) {
+                list.push(mut was, crdt.resolve(st.texts[on], a))
+                list.push(mut moved, match a {
+                    End => hd,
+                    _ => a,
+                })
+            }
+            for a in points(st.texts[other]) {
+                list.push(mut was, match crdt.resolve(st.texts[other], a) {
+                    Some(i) => Some(n + i),
+                    None => None,
+                })
+                list.push(mut moved, match a {
+                    Start => tl,
+                    _ => a,
+                })
+            }
+            trace.step(mut st, s)
+            let mut i: u64 = 0
+            while i < list.len(moved) {
+                if crdt.resolve(st.texts[on], moved[i]) != was[i] {
+                    return Error("(c) an anchor rewritten by join resolves elsewhere")
+                }
+                i += 1
+            }
+        },
+        Splitting(replica: r, at: _a, expand: _x, epoch: _e, right_epoch: _e2) => {
+            on = wide(r)
+            trace.step(mut st, s)
+            if !crdt.verify(st.texts[list.len(st.texts) - 1]) {
+                return Error("verify refused the right half of a split")
+            }
+        },
+        Rebasing(replica: r, from: _o, ops: _ks) => {
+            on = wide(r)
+            trace.step(mut st, s)
+        },
+        Delivery(replica: r, op: _k) => {
+            on = wide(r)
+            trace.step(mut st, s)
+        },
+        _ => trace.step(mut st, s),
+    }
+    match st.outcomes[list.len(st.outcomes) - 1] {
+        Refused(why) => {
+            let mut e = refused(s, why)
+            string.push(mut e, " at step ")
+            string.push_u64(mut e, list.len(st.outcomes) - 1)
+            string.push(mut e, " on replica ")
+            string.push_u64(mut e, on)
+            return Error(e)
+        },
+        _ => {},
+    }
+    if !crdt.verify(st.texts[on]) {
+        return Error("verify refused a text after an epoch step")
+    }
+    Ok(())
+}
+
+// (d) names the step an epoch operation or a delivery of a pending or rebased operation was
+// refused at, and why.
+fn refused(s: trace.Step, why: trace.Refusal) -> String {
+    let mut out = string.from("(d) refused ")
+    string.push(mut out, match why {
+        Stale(_) => "Stale",
+        Missing(_) => "Missing",
+        Ahead(_) => "Ahead",
+        Malformed => "Malformed",
+        Overlap(_) => "Overlap",
+        Epoch => "Epoch",
+        Range => "Range",
+        _ => "otherwise",
+    })
+    string.push(mut out, match s {
+        Compacting(replica: _, epoch: _) => ": compact",
+        Splitting(replica: _, at: _, expand: _, epoch: _, right_epoch: _) => ": split",
+        Joining(replica: _, right: _, epoch: _) => ": join",
+        Rebasing(replica: _, from: _, ops: _) => ": rebase",
+        Delivery(replica: _, op: _) => ": delivery",
+        _ => ": step",
+    })
+    out
+}
+
+fn history(c: gen.Epochs, x: crdt.Id) -> bool {
+    x.site <= c.sites
+}
+
+fn same_ids(a: List[crdt.Id], b: List[crdt.Id]) -> bool {
+    if list.len(a) != list.len(b) {
+        return false
+    }
+    let mut i: u64 = 0
+    while i < list.len(a) {
+        if a[i].site != b[i].site || a[i].counter != b[i].counter {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+// The Place's live IDs. (d) The block holds each ID once, and its live pending scalars are
+// the model's. (a) Its live elements are the model's, in the model's order with the blocks
+// of each opposite-order join swapped; the IDs equal the model's outright when one site
+// holds every pending operation. The text is the model's scalar for each ID.
+fn sequence(c: gen.Epochs, t: crdt.Text) -> Result[List[crdt.Id], String] {
+    let m = c.models[c.all]
+    let els = trace.elements(t)
+    let mut live: List[crdt.Id] = list.new()
+    let mut want = string.new()
+    let mut i: u64 = 0
+    while i < list.len(els) {
+        let mut j: u64 = 0
+        while j < i {
+            if els[j].site == els[i].site && els[j].counter == els[i].counter {
+                return Error("(d) the block holds an ID twice")
+            }
+            j += 1
+        }
+        if !els[i].dead {
+            list.push(mut live, id(els[i].site, els[i].counter))
+        }
+        i += 1
+    }
+    let mut lh: List[crdt.Id] = list.new()
+    for x in c.layout {
+        let n = m.nodes[option.unwrap(model.find(m, x))]
+        if !n.dead {
+            list.push(mut lh, x)
+            string.push_char(mut want, n.ch)
+        }
+    }
+    if list.len(lh) != list.len(model.live(m)) {
+        return Error("(d) a pending insert reached no block")
+    }
+    if !same_ids(live, lh) {
+        return Error("(a) the live elements are not the model's sequence")
+    }
+    let mut mids: List[crdt.Id] = list.new()
+    for k in model.live(m) {
+        list.push(mut mids, id(m.nodes[k].site, m.nodes[k].counter))
+    }
+    if list.len(c.clients) == 1 && !c.swapped && !same_ids(live, mids) {
+        return Error("(a) the IDs differ though one site holds every pending operation")
+    }
+    let mut got = string.new()
+    let _ = crdt.read(t, mut got, 0, crdt.len(t))
+    if got != want {
+        return Error("the text is not the model's scalars for its IDs")
+    }
+    Ok(live)
+}
+
+fn within(ids: List[crdt.Id], x: crdt.Id) -> bool {
+    index_of(ids, x) < list.len(ids)
+}
+
+fn bel_ids(els: List[trace.Elem]) -> List[crdt.Id] {
+    let mut out: List[crdt.Id] = list.new()
+    for el in els {
+        list.push(mut out, elem_id(el))
+    }
+    out
+}
+
+fn index_of(ids: List[crdt.Id], x: crdt.Id) -> u64 {
+    let mut i: u64 = 0
+    while i < list.len(ids) && (ids[i].site != x.site || ids[i].counter != x.counter) {
+        i += 1
+    }
+    i
+}
+
+fn elem_id(e: trace.Elem) -> crdt.Id {
+    id(e.site, e.counter)
+}
+
+fn out_of_place(what: String, x: crdt.Id) -> String {
+    let mut out = string.from(what)
+    string.push(mut out, ", element ")
+    num(mut out, "", x.site)
+    num(mut out, ".", x.counter)
+    out
+}
+
+// (a) and (d) as a group of clients has committed. `texts[site - 1]` is that site's
+// optimistic text as the history's epoch ended.
+// - The committed elements keep the order of the model with no epochs, its blocks swapped as
+//   each opposite-order join swapped them.
+// - (d) Every scalar the group's clients typed is in the Place's blocks once, and the blocks
+//   hold no other new element.
+// - (a) The elements of the blocks that a client's optimistic text held stand in that text's
+//   order: each pending scalar lies between the same committed elements, and one site's
+//   pending scalars keep their order. After an opposite-order join the order is the
+//   optimistic text's cut once and its halves swapped.
+fn placed(c: gen.Epochs, at: gen.Commit, texts: List[crdt.Text]) -> Result[(), String] {
+    let mut els: List[crdt.Id] = list.new()
+    for b in at.blocks {
+        list.extend(mut els, bel_ids(trace.elements(texts[wide(b)])))
+    }
+    let mut last: Option[u64] = None
+    for x in els {
+        let seen = index_of(at.layout, x)
+        if seen < list.len(at.layout) {
+            match last {
+                Some(was) => if seen <= was {
+                    return Error("(a) the committed elements are not the model's sequence")
+                },
+                None => {},
+            }
+            last = Some(seen)
+        } else if !list.contains(at.sites, x.site) {
+            return Error(out_of_place("(d) a scalar no client of the group typed", x))
+        }
+    }
+    for t in c.typed {
+        if list.contains(at.sites, t.id.site) {
+            let mut k: u32 = 0
+            while k < t.count {
+                let x = id(t.id.site, t.id.counter + k)
+                k += 1
+                let mut found: u64 = 0
+                for y in els {
+                    if y.site == x.site && y.counter == x.counter {
+                        found += 1
+                    }
+                }
+                if found == 0 {
+                    return Error(out_of_place("(d) a pending scalar reached no block", x))
+                }
+                if found > 1 {
+                    return Error(out_of_place("(d) a pending scalar is in the blocks twice", x))
+                }
+            }
+        }
+    }
+    for site in at.sites {
+        let old = bel_ids(trace.elements(texts[wide(site - 1)]))
+        let mut first: Option[u64] = None
+        let mut prev: Option[u64] = None
+        let mut turned = false
+        for x in els {
+            let p = index_of(old, x)
+            if p == list.len(old) {
+                continue
+            }
+            match prev {
+                Some(was) => if p < was {
+                    if turned || !at.swapped {
+                        return Error(out_of_place(
+                            "(a) left of an element its author's optimistic text has it right of",
+                            x))
+                    }
+                    turned = true
+                },
+                None => {
+                    first = Some(p)
+                },
+            }
+            let wrapped = match first {
+                Some(f) => turned && p > f,
+                None => false,
+            }
+            if wrapped {
+                return Error(out_of_place(
+                    "(a) out of the order of its author's optimistic text after the swap", x))
+            }
+            prev = Some(p)
+        }
+    }
+    Ok(())
+}
+
+fn slot_of(c: gen.Epochs, site: u32) -> u64 {
+    for cl in c.clients {
+        if cl.replica + 1 == site {
+            return cl.slot
+        }
+    }
+    0
+}
+
+// The epoch operation that removed the element, or 0.
+fn removal(c: gen.Epochs, x: crdt.Id) -> u64 {
+    for r in c.removed {
+        if r.id.site == x.site && r.id.counter == x.counter {
+            return r.at
+        }
+    }
+    0
+}
+
+// Whether node `n` stood between two points for a rebase after `slot` epoch operations: a
+// history element no earlier `compact` removed, or a scalar of `site` with a counter below
+// `under`, which that site's later pending operation held.
+fn barrier(c: gen.Epochs, m: model.Model, n: u64, slot: u64, site: u32, under: u32) -> bool {
+    let x = id(m.nodes[n].site, m.nodes[n].counter)
+    if history(c, x) {
+        let at = removal(c, x)
+        return at == 0 || at > slot
+    }
+    x.site == site && x.counter < under
+}
+
+// Whether no barrier lies between the element `x` and node `p` in the model's order.
+fn one_gap(c: gen.Epochs, m: model.Model, rank: List[u64], x: crdt.Id, p: u64, slot: u64, site: u32,
+    under: u32) -> bool {
+    let a = rank[option.unwrap(model.find(m, x))]
+    let b = rank[p]
+    let mut n: u64 = 0
+    while n < list.len(m.nodes) {
+        if ((rank[n] > a && rank[n] < b) || (rank[n] > b && rank[n] < a)) && barrier(c, m, n, slot,
+            site, under) {
+            return false
+        }
+        n += 1
+    }
+    true
+}
+
+// Each node's place in the model's order with the blocks of each opposite-order join swapped
+// as they stood at that join (§7.4(a)): its index in the case's layout. With no such join it
+// is the model's own order.
+fn laid_out(c: gen.Epochs, m: model.Model, rank: List[u64]) -> List[u64] {
+    if !c.swapped {
+        let mut same: List[u64] = list.new()
+        list.extend(mut same, rank)
+        return same
+    }
+    let mut out: List[u64] = list.new()
+    for n in m.nodes {
+        list.push(mut out, index_of(c.layout, id(n.site, n.counter)))
+    }
+    out
+}
+
+// Whether the pending scalar at node `p` may read a mark of `key` otherwise than the model
+// does. These are the exceptions of §7.4(b), and (a)'s where a mark is anchored to another
+// client's pending scalar:
+// - a mark of the key is anchored to a tombstone `compact` removed before the scalar, or
+//   before that mark, was rebased, and the scalar lies in that tombstone's gap. This is the
+//   collapsed gap, the anchor that rests at `After(l)`, and the closed edge. A scalar the
+//   mark's own client typed before the mark keeps its side;
+// - after an opposite-order join, the scalar lies at an outer end of its author's text and a
+//   mark of the key reaches `Start` or `End`, or rested on a removed tombstone;
+// - a mark of the key is anchored to another client's pending scalar in the same gap, whose
+//   order against this one (a) leaves open. The gap is read in the model's order with its
+//   blocks swapped as each opposite-order join swapped them, as (a) reads it.
+fn excepted(c: gen.Epochs, m: model.Model, rank: List[u64], p: u64, key: String) -> bool {
+    let site = m.nodes[p].site
+    let counter = m.nodes[p].counter
+    let slot = slot_of(c, site)
+    let laid = laid_out(c, m, rank)
+    let mut edge = false
+    for h in m.marks {
+        if h.key == key {
+            let mut side: u64 = 0
+            while side < 2 {
+                let a = if side == 0 {
+                    h.start
+                } else {
+                    h.end
+                }
+                side += 1
+                match model.named(a) {
+                    Some(x) => {
+                        let at = removal(c, x)
+                        let own_earlier = h.site == site && counter < h.counter
+                        if at > 0 {
+                            edge = true
+                            if h.site != site && slot >= at && one_gap(c, m, rank, x, p, slot, 0,
+                                0) {
+                                return true
+                            }
+                            let theirs = slot_of(c, h.site)
+                            if !own_earlier && h.site > c.sites && theirs >= at && one_gap(c, m,
+                                rank, x, p, theirs, h.site, h.counter) {
+                                return true
+                            }
+                        } else if x.site > c.sites && x.site != site {
+                            let theirs = slot_of(c, x.site)
+                            let later = if theirs > slot {
+                                theirs
+                            } else {
+                                slot
+                            }
+                            if one_gap(c, m, laid, x, p, later, 0, 0) {
+                                return true
+                            }
+                        }
+                    },
+                    None => {
+                        edge = true
+                    },
+                }
+            }
+        }
+    }
+    if c.swapped && edge {
+        let mut before = false
+        let mut after = false
+        let mut n: u64 = 0
+        while n < list.len(m.nodes) {
+            if barrier(c, m, n, slot, 0, 0) {
+                if rank[n] < rank[p] {
+                    before = true
+                } else {
+                    after = true
+                }
+            }
+            n += 1
+        }
+        return !before || !after
+    }
+    false
+}
+
+fn misread(what: String, key: String, x: crdt.Id) -> String {
+    let mut out = string.from(what)
+    string.push(mut out, key)
+    string.push(mut out, " otherwise than the model, element ")
+    num(mut out, "", x.site)
+    num(mut out, ".", x.counter)
+    out
+}
+
+// The clock of the confirmed text as the history's epoch ended: the greatest stamp among the
+// history's marks.
+fn confirmed_clock(c: gen.Epochs, m: model.Model) -> u32 {
+    let mut top: u32 = 0
+    for h in m.marks {
+        if h.site <= c.sites && h.stamp > top {
+            top = h.stamp
+        }
+    }
+    top
+}
+
+// (b) Every live element reads each key as the model does when each pending mark carries
+// the smaller of its stamp and the confirmed clock plus one, a pending scalar within the
+// stated exceptions apart.
+fn painted(c: gen.Epochs, t: crdt.Text, live: List[crdt.Id]) -> Result[(), String] {
+    let m = c.models[c.all]
+    let rank = model.ranks(m)
+    let cap = confirmed_clock(c, m) + 1
+    let mut found: List[crdt.Span] = list.new()
+    crdt.spans(t, mut found)
+    let mut i: u64 = 0
+    while i < list.len(live) {
+        let k = option.unwrap(model.find(m, live[i]))
+        let mut which: u64 = 0
+        while which < 2 {
+            let key = if which == 0 {
+                "b"
+            } else {
+                "link"
+            }
+            which += 1
+            let mut got: Option[Bytes] = None
+            for sp in found {
+                if sp.from <= i && i < sp.to && sp.key == key {
+                    let mut v: Bytes = list.new()
+                    list.append(mut v, sp.value)
+                    got = Some(v)
+                }
+            }
+            if !model.same_value(got, model.value_capped(m, rank, key, k, c.sites, cap)) {
+                if history(c, live[i]) {
+                    return Error(misread("(b) a committed element reads ", key, live[i]))
+                }
+                if !excepted(c, m, rank, k, key) {
+                    return Error(misread("(b) a pending scalar reads ", key, live[i]))
+                }
+            }
+        }
+        i += 1
+    }
+    Ok(())
+}
+
+// ---- The second generator: a refusal in the same epoch ------------------------------------
+// One pending operation is refused and dropped, and the client rebases the list that is left
+// onto its confirmed text. `apply` accepts every op that comes out, in order, on a fresh copy
+// of the confirmed text, which ends byte-equal to the rebased one. The rebased text's
+// elements are the optimistic text's, in its order, without the lost scalars.
+@test
+fn operations_rebased_after_a_refusal_keep_their_place_in_the_optimistic_text() -> Result[(),
+    String] {
+    let mut seed: u64 = 0
+    while seed < CASES {
+        match kept(gen.dropped(seed)) {
+            Ok(()) => {},
+            Error(e) => return Error(seeded(seed, e)),
+        }
+        seed += 1
+    }
+    Ok(())
+}
+
+fn kept(c: gen.Dropped) -> Result[(), String] {
+    let was = bel_ids(model.elements(c.models[c.confirmed]))
+    let mut st = trace.start(c.trace.epoch, c.trace.replicas)
+    let mut k: u64 = 0
+    for s in c.trace.steps {
+        trace.step(mut st, s)
+        if k > c.from {
+            match st.outcomes[list.len(st.outcomes) - 1] {
+                Applied(_) => {},
+                _ => return Error("a fresh copy of the confirmed text refused a rebased operation"),
+            }
+        }
+        k += 1
+    }
+    if !crdt.verify(st.texts[c.confirmed]) {
+        return Error("verify refused the rebased text")
+    }
+    if list.compare_bytes(trace.encoded(st.texts[c.confirmed]), trace.encoded(st.texts[c.fresh])) !=
+        Equal {
+        return Error("the fresh copy differs from the rebased text")
+    }
+    let got = bel_ids(trace.elements(st.texts[c.confirmed]))
+    let mut next: u64 = 0
+    for x in bel_ids(model.elements(c.models[c.optimistic])) {
+        if !within(was, x) && !pending(c.typed, x) {
+            continue
+        }
+        if next == list.len(got) {
+            return Error(out_of_place("a pending scalar reached no text", x))
+        }
+        if got[next].site != x.site || got[next].counter != x.counter {
+            return Error(out_of_place("not where the optimistic text has it", x))
+        }
+        next += 1
+    }
+    if next < list.len(got) {
+        return Error(out_of_place("an element the optimistic text lacks or that was lost",
+            got[next]))
+    }
+    Ok(())
+}
+
+fn pending(typed: List[gen.Typed], x: crdt.Id) -> bool {
+    for t in typed {
+        if t.id.site == x.site && t.id.counter <= x.counter && x.counter - t.id.counter < t.count {
+            return true
+        }
+    }
+    false
+}
+
+// The minimal case of the law above (lane 4192, seed 15). Site 1 commits `ab` and site 2 `h`
+// between them. Site 4, on `ab` alone, types `X` between `a` and `b`, then `Y` before `X`,
+// then `Z` before `Y`, and then receives `h`: its optimistic text is `ahZYXb`. `X` is refused
+// and dropped. `Y` takes the origins `h` and `b`, its nearest neighbours in the optimistic
+// text that the confirmed text `ahb` holds. `Z` then takes `h` and its successor `Y`, not
+// its own origins `a` and `Y`, which the scan of §2.1 would order against `h` by ID: `ahZYb`.
+@test
+fn a_pending_insert_whose_origin_was_rebased_stays_next_to_it() -> Result[(), String] {
+    let mut s: List[trace.Step] = list.new()
+    list.push(mut s, Typing(replica: 0, at: 0, text: "ab"))
+    list.push(mut s, Delivery(replica: 1, op: 0))
+    list.push(mut s, Delivery(replica: 2, op: 0))
+    list.push(mut s, Delivery(replica: 3, op: 0))
+    list.push(mut s, Typing(replica: 1, at: 1, text: "h"))
+    list.push(mut s, Delivery(replica: 2, op: 1))
+    list.push(mut s, Typing(replica: 3, at: 1, text: "X"))
+    list.push(mut s, Typing(replica: 3, at: 1, text: "Y"))
+    list.push(mut s, Typing(replica: 3, at: 1, text: "Z"))
+    list.push(mut s, Delivery(replica: 3, op: 1))
+    list.push(mut s, Rebasing(replica: 2, from: 3, ops: ops(3, 4, NONE)))
+    fixed(take s, 4, 2, "ahZYb")
+}
+
+// ---- (f) Text typed at a junction ---------------------------------------------------------
+// A committed history is split at a random index and joined again, and text is typed at the
+// junction. The text and every span are the model's, which typed the same text with no
+// epoch change.
+@test
+fn text_typed_at_a_junction_reads_the_marks_it_would_without_the_split_and_join() -> Result[(),
+    String] {
+    let mut seed: u64 = 0
+    while seed < CASES {
+        let c = gen.junction(seed)
+        let rp = trace.run(c.trace)
+        let n = list.len(rp.outcomes)
+        let mut k = n - 3
+        while k < n {
+            match rp.outcomes[k] {
+                Refused(_) => return Error(seeded(seed,
+                    "(f) the split, join or typing was refused")),
+                _ => {},
+            }
+            k += 1
+        }
+        if !crdt.verify(rp.texts[0]) {
+            return Error(seeded(seed, "verify refused the joined text"))
+        }
+        let mut got = string.new()
+        let _ = crdt.read(rp.texts[0], mut got, 0, crdt.len(rp.texts[0]))
+        if got != model.content(c.models[0]) {
+            return Error(seeded(seed, "(f) the text is not the model's"))
+        }
+        if list.compare_bytes(trace.encoded(rp.spans[0]), trace.encoded(model.painted(
+            c.models[0]))) != Equal {
+            return Error(seeded(seed,
+                "(f) text typed at the junction reads other marks than the model"))
+        }
+        seed += 1
+    }
+    Ok(())
+}
+
+// The minimal case of the generated law above (seed 130 before DESIGN §5.1 excluded boundary
+// pieces from enclosure). `aXYbc` with `X` and `Y` deleted; a link `[Before(a), After(Y)]`, a
+// bold `[Before(X), After(c)]` and a later bold `[Before(X), After(b)]`. With no epoch change
+// the gap holds `Before(X)` twice and `After(Y)`, all fixed, so `Z` typed between `a` and `b`
+// goes left of `X` (§2.1): inside the link, outside both bolds. `split` at `Before(b)` leaves
+// the earlier bold's left piece `[Before(X), End]` under the later one's; were it dropped
+// there, `join` would find no partner for its right piece `[Start, After(c)]` and rewrite it
+// to `[After(Y), After(c)]`, a growing start on the gap's last tombstone, which draws `Z`
+// right of `Y`, out of the link and into the bold.
+@test
+fn text_typed_at_a_junction_ignores_a_cut_piece_whose_partner_was_shadowed() -> Result[(), String] {
+    let mut s = two_bolds_from_a_dead_start()
+    list.push(mut s, Splitting(replica: 0, at: 1, expand: 2, epoch: 8, right_epoch: 9))
+    list.push(mut s, Joining(replica: 0, right: 1, epoch: 10))
+    list.push(mut s, Typing(replica: 0, at: 1, text: "Z"))
+    fixed(take s, 1, 0, "aZbc[0,2)link[2,4)b")
+}
+
+fn two_bolds_from_a_dead_start() -> List[trace.Step] {
+    let mut s: List[trace.Step] = list.new()
+    list.push(mut s, Typing(replica: 0, at: 0, text: "aXYbc"))
+    list.push(mut s, Marking(replica: 0, from: 0, to: 3, key: "link", value: one(), expand: 0))
+    list.push(mut s, Marking(replica: 0, from: 1, to: 5, key: "b", value: one(), expand: 0))
+    list.push(mut s, Marking(replica: 0, from: 1, to: 4, key: "b", value: one(), expand: 0))
+    list.push(mut s, Erasing(replica: 0, at: 1, count: 2))
+    s
+}
+
+// The mirror. `abXYc` with `X` and `Y` deleted; a link `[Before(X), After(c)]`, a bold
+// `[Before(a), After(X)]` and a later bold `[Before(b), After(Y)]`, which starts and ends
+// later, so neither encloses the other. With no epoch change the gap holds the fixed anchors
+// `After(X)`, `After(Y)` and `Before(X)`; the place right of `Y` is on the wrong side of one
+// and every other place of two, so `Z` typed between `b` and `c` goes right of `Y` (§2.1):
+// inside the link, outside both bolds. `split` at `After(b)` leaves the earlier bold's right
+// piece `[Start, After(X)]` under the later one's `[Start, After(Y)]`; were it dropped there,
+// `join` would rewrite the left piece `[Before(a), End]` to `[Before(a), Before(X)]`, a
+// growing end on the gap's first tombstone, which draws `Z` left of `X`, out of the link and
+// into the bold.
+@test
+fn text_typed_at_a_junction_ignores_a_cut_piece_whose_right_partner_was_shadowed() -> Result[(),
+    String] {
+    let mut s: List[trace.Step] = list.new()
+    list.push(mut s, Typing(replica: 0, at: 0, text: "abXYc"))
+    list.push(mut s, Marking(replica: 0, from: 2, to: 5, key: "link", value: one(), expand: 0))
+    list.push(mut s, Marking(replica: 0, from: 0, to: 3, key: "b", value: one(), expand: 0))
+    list.push(mut s, Marking(replica: 0, from: 1, to: 4, key: "b", value: one(), expand: 0))
+    list.push(mut s, Erasing(replica: 0, at: 2, count: 2))
+    list.push(mut s, Splitting(replica: 0, at: 2, expand: 0, epoch: 8, right_epoch: 9))
+    list.push(mut s, Joining(replica: 0, right: 1, epoch: 10))
+    list.push(mut s, Typing(replica: 0, at: 2, text: "Z"))
+    fixed(take s, 1, 0, "abZc[0,2)b[2,4)link")
+}
+
+// The first case with the left half compacted between `split` and `join`. `compact` moves
+// the link's end to `After(a)` and both bolds' left pieces `[Before(X), End]` to the closed
+// edge `[End, End]`; `join` then gives the bolds `[Before(b), After(c)]` and `[Before(b),
+// After(b)]`. `Z` typed in the collapsed gap is right of the `After` anchor and left of the
+// `Before` anchors that rested on its tombstones (§7.4(b)): outside the link and both bolds.
+// Were the earlier bold's left piece dropped at the split, `join` would start its right
+// piece at `After(a)` and `Z` would be bold.
+@test
+fn text_typed_at_a_compacted_junction_is_outside_a_cut_piece_whose_partner_was_shadowed() -> Result[
+    (), String] {
+    let mut s = two_bolds_from_a_dead_start()
+    list.push(mut s, Splitting(replica: 0, at: 1, expand: 2, epoch: 8, right_epoch: 9))
+    list.push(mut s, Compacting(replica: 0, epoch: 10))
+    list.push(mut s, Joining(replica: 0, right: 1, epoch: 11))
+    list.push(mut s, Typing(replica: 0, at: 1, text: "Z"))
+    fixed(take s, 1, 0, "aZbc[0,1)link[2,4)b")
+}

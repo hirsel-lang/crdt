@@ -10,7 +10,7 @@
 // texts derived by hand from Algorithm 1, and mark cases with literal expected spans derived
 // by hand from DESIGN §2.1 and §5.1. The model reads marks by trying every mark against every
 // element and never drops one.
-const SEEDS: u64 = 256
+const SEEDS: u64 = 512
 
 @test
 fn generated_traces_converge_to_the_fugue_model() -> Result[(), String] {

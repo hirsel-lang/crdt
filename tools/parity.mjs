@@ -27,16 +27,16 @@ for (const line of readFileSync(vectors, 'utf8').split('\n')) {
   if (line.trim() === '') continue;
   const v = JSON.parse(line);
   if (v.replay === '') {
-    console.error(`seed ${v.seed}: the native replay refused its own trace`);
+    console.error(`${v.law} seed ${v.seed}: the native replay refused its own trace`);
     failed++;
     continue;
   }
   const out = binding.call.replay.replay(unhex(v.trace), limits);
   if (out.tag !== 'Returned') {
-    console.error(`seed ${v.seed}: wasm32 ${out.tag} ${JSON.stringify(out, (_, x) => typeof x === 'bigint' ? String(x) : x)}`);
+    console.error(`${v.law} seed ${v.seed}: wasm32 ${out.tag} ${JSON.stringify(out, (_, x) => typeof x === 'bigint' ? String(x) : x)}`);
     failed++;
   } else if (hex(out.value) !== v.replay) {
-    console.error(`seed ${v.seed}: wasm32 replay differs from native (${out.value.length} vs ${v.replay.length / 2} bytes)`);
+    console.error(`${v.law} seed ${v.seed}: wasm32 replay differs from native (${out.value.length} vs ${v.replay.length / 2} bytes)`);
     failed++;
   }
   checked++;
@@ -45,5 +45,5 @@ if (checked === 0) {
   console.error('no vectors');
   process.exit(1);
 }
-console.log(`parity: ${checked - failed}/${checked} seeds byte-equal`);
+console.log(`parity: ${checked - failed}/${checked} traces byte-equal`);
 process.exit(failed === 0 ? 0 : 1);

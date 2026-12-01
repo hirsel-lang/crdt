@@ -16,7 +16,7 @@ pkg_v1.Package(
     ],
     program: Some(Program(module: Some("main"))),
     tests: Some(Tests(
-        sources: [("converge.hirsel", "converge")],
+        sources: [("converge.hirsel", "converge"), ("epochs.hirsel", "epochs")],
         root_limit: Some(1073741824),
         grants: [],
         runs: [],

@@ -527,14 +527,50 @@ fn value_of(m: Model, w: Option[u64]) -> Option[Bytes] {
     }
 }
 
-// For each mark, whether no greater mark of its key encloses it. Used only to say which
-// anchors a local insert reads; reading values never uses it.
+// The value of the key on node k.
+pub fn value_at(m: Model, rank: List[u64], key: String, k: u64) -> Option[Bytes] {
+    value_of(m, winner(m, rank, key, k))
+}
+
+// The value of the key on node k when every mark of a site above `sites` carries the
+// smaller of its stamp and `cap`: how DESIGN §7.4(b) reads the stamp of a mark that was
+// pending when its epoch ended.
+pub fn value_capped(m: Model, rank: List[u64], key: String, k: u64, sites: u32, cap: u32) -> Option[
+    Bytes] {
+    let mut best: Option[u64] = None
+    let mut top: (u32, u32, u32) = (0, 0, 0)
+    let mut i: u64 = 0
+    while i < list.len(m.marks) {
+        if m.marks[i].key == key && covers(m, rank, m.marks[i], k) {
+            let mut stamp = m.marks[i].stamp
+            if m.marks[i].site > sites && stamp > cap {
+                stamp = cap
+            }
+            let at = (stamp, m.marks[i].site, m.marks[i].counter)
+            if best == None || at > top {
+                best = Some(i)
+                top = at
+            }
+        }
+        i += 1
+    }
+    value_of(m, best)
+}
+
+// For each mark, whether no greater mark of its key encloses it; a mark that starts at
+// `Start` or ends at `End` is never enclosed (DESIGN §5.1). Used only to say which anchors a
+// local insert reads; reading values never uses it.
 fn unenclosed(m: Model, rank: List[u64]) -> List[bool] {
     let mut out: List[bool] = list.new()
     for a in m.marks {
         let mut free = true
+        let inner = match (a.start, a.end) {
+            (Start, _) => false,
+            (_, End) => false,
+            _ => true,
+        }
         for b in m.marks {
-            if b.key == a.key && greater(b, a) && option.unwrap(point(m, rank, b.start)) <=
+            if inner && b.key == a.key && greater(b, a) && option.unwrap(point(m, rank, b.start)) <=
                 option.unwrap(point(m, rank, a.start)) && option.unwrap(point(m, rank, a.end)) <=
                 option.unwrap(point(m, rank, b.end)) {
                 free = false

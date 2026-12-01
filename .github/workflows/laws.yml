@@ -68,7 +68,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Replay the converge seeds natively
+      - name: Replay the converge and epochs seeds natively
         run: hirsel run packages/crdt/tests --locked --grant Stdout > "$RUNNER_TEMP/vectors.jsonl"
       - name: Build the replay export for wasm32
         run: |
