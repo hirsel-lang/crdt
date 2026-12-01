@@ -1,0 +1,124 @@
+// The §6.2 documents, built by replaying edits: typists on sites 1–4 move the cursor to a
+// random place, type a burst, and sometimes backspace over its end. A burst is inserted with
+// one `insert`, which gives the runs that typing it one key at a time gives (each scalar's
+// left origin is the previous one and all share the right origin).
+pub const SCALARS: u64 = 2000000
+
+pub const BLOCKS: u64 = 20000
+
+pub const BLOCK_SCALARS: u64 = 100
+
+// The bench's own typists. Their sites are above every document site.
+pub const LOCAL: u32 = 100
+
+pub const REMOTE: u32 = 101
+
+const TYPISTS: u64 = 4
+
+// ASCII-dominant text: letters, space, punctuation and newline, with one scalar in 32 drawn
+// from two- to four-byte ones.
+const ASCII: String = "etaoinshrdlucmfwypvbgkqjxz etaoinshrdlu ETAOIN,.;\n"
+
+fn wide_scalar(mut g: std.rand.Pcg) -> String {
+    let i = std.rand.below(mut g, 8)
+    if i == 0 {
+        "é"
+    } else if i == 1 {
+        "ß"
+    } else if i == 2 {
+        "ж"
+    } else if i == 3 {
+        "中"
+    } else if i == 4 {
+        "語"
+    } else if i == 5 {
+        "€"
+    } else if i == 6 {
+        "😀"
+    } else {
+        "𝄞"
+    }
+}
+
+pub fn burst(mut g: std.rand.Pcg, n: u64, multibyte: bool) -> String {
+    let mut s = string.new()
+    let pool = string.as_bytes(ASCII)
+    let mut i: u64 = 0
+    while i < n {
+        if multibyte || std.rand.below(mut g, 32) == 0 {
+            string.push(mut s, wide_scalar(mut g))
+        } else {
+            let b = pool[std.rand.below(mut g, list.len(pool))]
+            string.push_char(mut s, option.unwrap(char.from_u32(int.widen(b))))
+        }
+        i += 1
+    }
+    s
+}
+
+pub fn type_at(mut t: crdt.Text, mut a: crdt.Author, at: u64, s: String) {
+    let mut ops: List[crdt.Op] = list.new()
+    match crdt.insert(mut t, mut a, mut ops, at, s) {
+        Ok(()) => {},
+        Error(_) => fail("bench insert refused"),
+    }
+}
+
+pub fn erase(mut t: crdt.Text, at: u64, n: u64) {
+    let mut ops: List[crdt.Op] = list.new()
+    match crdt.delete(mut t, mut ops, at, n) {
+        Ok(()) => {},
+        Error(_) => fail("bench delete refused"),
+    }
+}
+
+// Bursts of `lo`..`lo + span` scalars at random places until the text has `total` scalars;
+// three bursts in ten lose their last one to five scalars.
+fn replay(mut g: std.rand.Pcg, total: u64, lo: u64, span: u64, multibyte: bool) -> crdt.Text {
+    let mut t = crdt.new(0)
+    let mut counters: List[u32] = list.new()
+    list.fill(mut counters, TYPISTS, 0)
+    let mut i: u64 = 0
+    while crdt.len(t) < total {
+        let have = crdt.len(t)
+        let mut n = lo + std.rand.below(mut g, span)
+        if n > total - have {
+            n = total - have
+        }
+        let at = std.rand.below(mut g, have + 1)
+        let s = burst(mut g, n, multibyte)
+        let j = i % TYPISTS
+        let mut a = crdt.Author(site: int.narrow(j + 1), counter: counters[j])
+        type_at(mut t, mut a, at, s)
+        let _ = list.set(mut counters, j, a.counter)
+        if n > 1 && std.rand.below(mut g, 10) < 3 {
+            let mut k = 1 + std.rand.below(mut g, 5)
+            if k >= n {
+                k = n - 1
+            }
+            erase(mut t, at + n - k, k)
+        }
+        i += 1
+    }
+    t
+}
+
+// D-blocks: block `i` of 20,000, 100 scalars typed in bursts of 3 to 17.
+pub fn block(i: u64) -> crdt.Text {
+    let mut g = std.rand.new(0xB10C, i)
+    replay(mut g, BLOCK_SCALARS, 3, 15, false)
+}
+
+// D-one: 2M scalars in bursts of 20 to 72, which leaves about 100,000 runs.
+pub fn one() -> crdt.Text {
+    let mut g = std.rand.new(0x0E, 1)
+    replay(mut g, SCALARS, 20, 53, false)
+}
+
+// D-wide: 2M scalars of two to four UTF-8 bytes in four bursts of 500,000, so the text is a
+// few long runs. `compact` (slice S5) is not built yet, so the runs are unsettled; the scan
+// inside a run that this document measures is the same for settled and unsettled runs.
+pub fn wide() -> crdt.Text {
+    let mut g = std.rand.new(0x51DE, 1)
+    replay(mut g, SCALARS, SCALARS / 4, 1, true)
+}

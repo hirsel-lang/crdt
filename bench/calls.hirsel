@@ -1,0 +1,56 @@
+// The two calls §6.2 times, as compute exports: the browser arm calls them through the
+// generated binding's `rawInto`, and the native arm times the same bodies in-process.
+// `text` comes first so the caller's buffer holds the next call's `Text` in place.
+pub type Stroke: codec + send {
+    text: crdt.Text,
+    edit: crdt.Edit,
+    op: crdt.Op
+}
+
+pub type Remote: codec + send {
+    text: crdt.Text,
+    edits: List[crdt.Edit]
+}
+
+// A keystroke: one local insert of `ch` before visible index `at` by (site, counter),
+// returning the new `Text`, its one `Op` and its one `Edit`.
+pub fn keystroke(take t: crdt.Text, site: u32, counter: u32, at: u64, ch: String) -> Stroke {
+    let mut x = take t
+    let mut ops: List[crdt.Op] = list.with_capacity(1)
+    let edit = type_one(mut x, mut ops, site, counter, at, ch)
+    let Some(op) = list.pop(mut ops) else {
+        fail("keystroke appended no op")
+    }
+    Stroke(text: take x, edit: take edit, op: take op)
+}
+
+// One remote `apply`, returning the new `Text` and the edits it reports.
+pub fn remote(take t: crdt.Text, op: crdt.Op) -> Remote {
+    let mut x = take t
+    let mut edits: List[crdt.Edit] = list.with_capacity(1)
+    match crdt.apply(mut x, mut edits, op) {
+        Ok(()) => {},
+        Error(_) => fail("bench apply refused"),
+    }
+    Remote(text: take x, edits: take edits)
+}
+
+// The keystroke both arms time: `insert`, then the UTF-16 position of its `Edit`.
+pub fn type_one(mut t: crdt.Text, mut ops: List[crdt.Op], site: u32, counter: u32, at: u64,
+    ch: String) -> crdt.Edit {
+    let mut a = crdt.Author(site, counter)
+    match crdt.insert(mut t, mut a, mut ops, at, ch) {
+        Ok(()) => {},
+        Error(_) => fail("bench keystroke refused"),
+    }
+    let Some(at16) = crdt.to16(t, at) else {
+        fail("bench keystroke has no UTF-16 position")
+    }
+    Inserted(at, at16, text: string.from(ch))
+}
+
+// The same `Text` back, unchanged: the floor of decoding and encoding the value inside the
+// guest, which every call pays before and after the kernel runs.
+pub fn pass(take t: crdt.Text) -> crdt.Text {
+    t
+}

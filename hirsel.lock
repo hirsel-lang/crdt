@@ -8,6 +8,12 @@ source = "member:packages/crdt"
 edges = ["std@1"]
 
 [[package]]
+id = "local/crdt_bench@1"
+version = "1.0.0"
+source = "member:bench"
+edges = ["hirsel.ai/crdt@1", "std@1"]
+
+[[package]]
 id = "local/crdt_laws@1"
 version = "1.0.0"
 source = "member:packages/crdt/tests"

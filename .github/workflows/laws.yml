@@ -43,6 +43,8 @@ jobs:
           hirsel fmt --check packages/crdt/tests
           hirsel check --frozen packages/crdt
           hirsel check --frozen packages/crdt/tests
+          hirsel fmt --check bench
+          hirsel check --frozen bench
       - name: Audit the kernel's authority
         run: |
           hirsel audit packages/crdt/tests --json > "$RUNNER_TEMP/audit.json"

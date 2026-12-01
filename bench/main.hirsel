@@ -1,0 +1,507 @@
+// The §6.2 spike, native arm, and the trace statistics. One run:
+//
+//   1. builds D-blocks, D-one and D-wide (bench/docs.hirsel) and writes each encoded `Text`
+//      to DIR (blocks.bin holds the 20,000 blocks back to back) for the browser arm;
+//   2. times 10,000 keystrokes and 10,000 remote applies per document, at a random index and
+//      at a typing position, in this process;
+//   3. replays the law-3 traces (DIR/traces.txt, written by bench/traces.mjs) and reports
+//      R per live scalar and encoded bytes per scalar.
+//
+// Every result is one JSON line on stdout.
+//
+// A random-index sample runs on a fresh copy of the document, so every sample measures the
+// stated document. A typing-position sample continues where the previous one typed: one
+// cursor per document (per block for D-blocks), placed at random. A remote sample's op is
+// authored by site REMOTE on a second replica, untimed.
+const SAMPLES: u64 = 10000
+
+pub fn main(files: Dir, c: Clock, out: Stdout) -> Result[(), WriteError] waits {
+    let t0 = host.mono_ns(c)
+    let mut blocks: List[crdt.Text] = list.with_capacity(docs.BLOCKS)
+    let mut i: u64 = 0
+    while i < docs.BLOCKS {
+        list.push(mut blocks, docs.block(i))
+        i += 1
+    }
+    let t1 = host.mono_ns(c)
+    let one = docs.one()
+    let t2 = host.mono_ns(c)
+    let wide = docs.wide()
+    let t3 = host.mono_ns(c)
+    let mut all: Bytes = list.new()
+    for b in blocks {
+        list.append(mut all, encoded(b))
+    }
+    write(files, "blocks.bin", all)
+    write(files, "one.bin", encoded(one))
+    write(files, "wide.bin", encoded(wide))
+    doc_line(out, "D-blocks (block 0)", blocks[0], t1 - t0)?
+    doc_line(out, "D-one", one, t2 - t1)?
+    doc_line(out, "D-wide", wide, t3 - t2)?
+    let mut g = std.rand.new(0x5A, 2)
+    cell_line(out, "D-blocks", "keystroke", "random", blocks_random(blocks, mut g, c, false))?
+    cell_line(out, "D-blocks", "apply", "random", blocks_random(blocks, mut g, c, true))?
+    cell_line(out, "D-blocks", "keystroke", "typing", blocks_typing(blocks, mut g, c, false))?
+    cell_line(out, "D-blocks", "apply", "typing", blocks_typing(blocks, mut g, c, true))?
+    for (name, d, ch) in[("D-one", one, "x"), ("D-wide", wide, "é")] {
+        cell_line(out, name, "keystroke", "random", random(d, ch, mut g, c, false))?
+        cell_line(out, name, "apply", "random", random(d, ch, mut g, c, true))?
+        cell_line(out, name, "keystroke", "typing", typing(d, ch, mut g, c, false))?
+        cell_line(out, name, "apply", "typing", typing(d, ch, mut g, c, true))?
+    }
+    traces(files, out)
+}
+
+// ---- Samples ---------------------------------------------------------------------------
+type Clocked {
+    ns: u64,
+    counter: u32
+}
+
+// One sample on `x` at `at`: a keystroke by LOCAL, or an apply of an op REMOTE authored at
+// `at` on `y`. Only the kernel call (and the keystroke's UTF-16 position) is timed.
+fn sample(mut x: crdt.Text, mut y: crdt.Text, at: u64, ch: String, counter: u32, c: Clock,
+    remote: bool) -> Clocked {
+    let mut ops: List[crdt.Op] = list.with_capacity(1)
+    if remote {
+        let _ = calls.type_one(mut y, mut ops, docs.REMOTE, counter, at, ch)
+        let Some(op) = list.pop(mut ops) else {
+            fail("no op")
+        }
+        let mut edits: List[crdt.Edit] = list.with_capacity(1)
+        let s = host.mono_ns(c)
+        let r = crdt.apply(mut x, mut edits, op)
+        let e = host.mono_ns(c)
+        match r {
+            Ok(()) => {},
+            Error(_) => fail("bench apply refused"),
+        }
+        Clocked(ns: e - s, counter: counter + 1)
+    } else {
+        let s = host.mono_ns(c)
+        let _ = calls.type_one(mut x, mut ops, docs.LOCAL, counter, at, ch)
+        let e = host.mono_ns(c)
+        Clocked(ns: e - s, counter: counter + 1)
+    }
+}
+
+fn random(d: crdt.Text, ch: String, mut g: std.rand.Pcg, c: Clock, remote: bool) -> List[u64] {
+    let mut ns: List[u64] = list.with_capacity(SAMPLES)
+    let mut counter: u32 = 0
+    while list.len(ns) < SAMPLES {
+        let mut x: crdt.Text = clone(d)
+        let mut y: crdt.Text = if remote {
+            clone(d)
+        } else {
+            crdt.new(0)
+        }
+        let at = std.rand.below(mut g, crdt.len(d) + 1)
+        let k = sample(mut x, mut y, at, ch, counter, c, remote)
+        list.push(mut ns, k.ns)
+        counter = k.counter
+    }
+    ns
+}
+
+fn typing(d: crdt.Text, ch: String, mut g: std.rand.Pcg, c: Clock, remote: bool) -> List[u64] {
+    let mut ns: List[u64] = list.with_capacity(SAMPLES)
+    let mut x: crdt.Text = clone(d)
+    let mut y: crdt.Text = if remote {
+        clone(d)
+    } else {
+        crdt.new(0)
+    }
+    let mut at = std.rand.below(mut g, crdt.len(d) + 1)
+    let mut counter: u32 = 0
+    while list.len(ns) < SAMPLES {
+        let k = sample(mut x, mut y, at, ch, counter, c, remote)
+        list.push(mut ns, k.ns)
+        counter = k.counter
+        at += 1
+    }
+    ns
+}
+
+fn blocks_random(bs: List[crdt.Text], mut g: std.rand.Pcg, c: Clock, remote: bool) -> List[u64] {
+    let mut ns: List[u64] = list.with_capacity(SAMPLES)
+    let mut counter: u32 = 0
+    while list.len(ns) < SAMPLES {
+        let b = std.rand.below(mut g, list.len(bs))
+        let mut x: crdt.Text = clone(bs[b])
+        let mut y: crdt.Text = if remote {
+            clone(bs[b])
+        } else {
+            crdt.new(0)
+        }
+        let at = std.rand.below(mut g, crdt.len(bs[b]) + 1)
+        let k = sample(mut x, mut y, at, "x", counter, c, remote)
+        list.push(mut ns, k.ns)
+        counter = k.counter
+    }
+    ns
+}
+
+// Each block has its own cursor; each sample types at the cursor of a random block.
+fn blocks_typing(bs: List[crdt.Text], mut g: std.rand.Pcg, c: Clock, remote: bool) -> List[u64] {
+    let mut ns: List[u64] = list.with_capacity(SAMPLES)
+    let mut xs: List[crdt.Text] = clone(bs)
+    let mut ys: List[crdt.Text] = clone(bs)
+    let mut cursors: List[u64] = list.with_capacity(list.len(bs))
+    let mut counters: List[u32] = list.with_capacity(list.len(bs))
+    for b in bs {
+        list.push(mut cursors, std.rand.below(mut g, crdt.len(b) + 1))
+        list.push(mut counters, 0)
+    }
+    while list.len(ns) < SAMPLES {
+        let b = std.rand.below(mut g, list.len(bs))
+        let mut x = list.set(mut xs, b, crdt.new(0))
+        let mut y = list.set(mut ys, b, crdt.new(0))
+        let k = sample(mut x, mut y, cursors[b], "x", counters[b], c, remote)
+        let _ = list.set(mut xs, b, take x)
+        let _ = list.set(mut ys, b, take y)
+        let _ = list.set(mut cursors, b, cursors[b] + 1)
+        let _ = list.set(mut counters, b, k.counter)
+        list.push(mut ns, k.ns)
+    }
+    ns
+}
+
+// ---- Layout ----------------------------------------------------------------------------
+type Layout {
+    scalars: u64,
+    runs: u64,
+    text: u64,
+    encoded: u64
+}
+
+pub fn encoded(t: crdt.Text) -> Bytes {
+    let k: std.codec.Codec[crdt.Text] = std.codec.of()
+    let mut b: Bytes = list.new()
+    match std.codec.encode(k, t, mut b) {
+        Ok(()) => b,
+        Error(_) => fail("Text does not encode"),
+    }
+}
+
+// The derived codec writes `epoch` (8 bytes) and `clock` (4), then each `Bytes` column as a
+// u32 length and its bytes, in declaration order: runs, text, index, sums, marks
+// (README "Layout"). A run record is 40 bytes.
+fn layout(t: crdt.Text) -> Layout {
+    let b = encoded(t)
+    let mut at: u64 = 12
+    let mut cols: List[u64] = list.new()
+    while list.len(cols) < 5 {
+        let n: u32 = list.word_le(b, at)
+        list.push(mut cols, (int.widen(n) : u64))
+        let w: u64 = int.widen(n)
+        at += 4 + w
+    }
+    if at != list.len(b) || cols[0] % 40 != 0 {
+        fail("encoded Text is not epoch, clock and five length-prefixed columns")
+    }
+    Layout(scalars: crdt.len(t), runs: cols[0] / 40, text: cols[1], encoded: list.len(b))
+}
+
+// ---- Traces ----------------------------------------------------------------------------
+type Patch {
+    pos: u64,
+    del: u64,
+    ins: String
+}
+
+type Txn {
+    agent: u64,
+    parents: List[u64],
+    patches: List[Patch]
+}
+
+type Trace {
+    name: String,
+    agents: u64,
+    txns: List[Txn],
+    end: String
+}
+
+type State {
+    text: crdt.Text,
+    have: List[bool]
+}
+
+fn traces(files: Dir, out: Stdout) -> Result[(), WriteError] waits {
+    let src = match std.file.read_string(files, "traces.txt") {
+        Ok(s) => s,
+        Error(_) => fail("cannot read traces.txt"),
+    }
+    for tr in parse(src) {
+        let t = replay(tr)
+        let mut got = string.new()
+        let _ = crdt.read(t, mut got, 0, crdt.len(t))
+        let l = layout(t)
+        let mut line = string.from("{\"kind\":\"trace\",\"name\":\"")
+        string.push(mut line, tr.name)
+        string.push(mut line, "\",\"txns\":")
+        string.push_u64(mut line, list.len(tr.txns))
+        string.push(mut line, ",\"end_content_equal\":")
+        string.push(mut line, if got == tr.end {
+            "true"
+        } else {
+            "false"
+        })
+        layout_fields(mut line, l)
+        string.push(mut line, "}\n")
+        stdout.write(out, line)?
+    }
+    Ok(())
+}
+
+fn parse(src: String) -> List[Trace] {
+    let mut all: List[Trace] = list.new()
+    let mut at: u64 = 0
+    loop {
+        let Some((line, next)) = string.next_line(src, at) else {
+            break
+        }
+        at = next
+        let f = fields(line)
+        if list.len(f) == 0 {
+            continue
+        }
+        let k = f[0]
+        if k == "trace" {
+            list.push(mut all, Trace(name: string.from(f[1]), agents: num(f[2]), txns: list.new(),
+                end: string.new()))
+        } else if k == "txn" {
+            let mut parents: List[u64] = list.new()
+            if f[2] != "-" {
+                let mut p: u64 = 0
+                loop {
+                    let Some((piece, after)) = string.next_split(f[2], p, ",") else {
+                        break
+                    }
+                    list.push(mut parents, num(piece))
+                    p = after
+                }
+            }
+            let n = list.len(all)
+            let mut tr = list.set(mut all, n - 1, empty_trace())
+            list.push(mut tr.txns, Txn(agent: num(f[1]), parents: take parents,
+                patches: list.new()))
+            let _ = list.set(mut all, n - 1, take tr)
+        } else if k == "p" {
+            let n = list.len(all)
+            let mut tr = list.set(mut all, n - 1, empty_trace())
+            let m = list.len(tr.txns)
+            let mut tx = list.set(mut tr.txns, m - 1, Txn(agent: 0, parents: list.new(),
+                patches: list.new()))
+            list.push(mut tx.patches, Patch(pos: num(f[1]), del: num(f[2]), ins: unhex(f[3])))
+            let _ = list.set(mut tr.txns, m - 1, take tx)
+            let _ = list.set(mut all, n - 1, take tr)
+        } else if k == "end" {
+            let n = list.len(all)
+            let mut tr = list.set(mut all, n - 1, empty_trace())
+            tr.end = unhex(f[1])
+            let _ = list.set(mut all, n - 1, take tr)
+        }
+    }
+    all
+}
+
+fn empty_trace() -> Trace {
+    Trace(name: string.new(), agents: 0, txns: list.new(), end: string.new())
+}
+
+fn fields(line: String) -> List[String] {
+    let mut f: List[String] = list.new()
+    let mut p: u64 = 0
+    loop {
+        let Some((piece, after)) = string.next_split(line, p, " ") else {
+            break
+        }
+        list.push(mut f, string.from(piece))
+        p = after
+    }
+    f
+}
+
+fn num(s: String) -> u64 {
+    match int.parse_uint(s, 10) {
+        Ok(n) => n,
+        Error(_) => fail("bad number in traces.txt"),
+    }
+}
+
+fn unhex(s: String) -> String {
+    if s == "-" {
+        return string.new()
+    }
+    let Some(b) = std.hex.decode(string.as_bytes(s)) else {
+        fail("bad hex in traces.txt")
+    }
+    match string.from_utf8(take b) {
+        Ok(x) => x,
+        Error(_) => fail("traces.txt insert is not UTF-8"),
+    }
+}
+
+// The recipe of concurrent_traces/README.md: one replica per transaction, forked by value
+// from its first parent, merged by applying the ops of the other parents' histories that
+// it lacks, in transaction order. Agent `i` is site `i + 1`.
+fn replay(tr: Trace) -> crdt.Text {
+    let n = list.len(tr.txns)
+    let mut children: List[u64] = list.new()
+    list.fill(mut children, n, 0)
+    for tx in tr.txns {
+        for p in tx.parents {
+            let _ = list.set(mut children, p, children[p] + 1)
+        }
+    }
+    let mut states: List[Option[State]] = list.new()
+    let mut log: List[List[crdt.Op]] = list.new()
+    let mut i: u64 = 0
+    while i < n {
+        list.push(mut states, None)
+        list.push(mut log, list.new())
+        i += 1
+    }
+    let mut counters: List[u32] = list.new()
+    list.fill(mut counters, tr.agents, 0)
+    let mut last: Option[crdt.Text] = None
+    i = 0
+    while i < n {
+        let tx = view tr.txns[i]
+        let mut s = State(text: crdt.new(0), have: list.new())
+        if list.len(tx.parents) == 0 {
+            list.fill(mut s.have, n, false)
+        } else {
+            s = release(mut states, mut children, tx.parents[0])
+            let mut k: u64 = 1
+            while k < list.len(tx.parents) {
+                merge(mut s, tr.txns, log, tx.parents[k])
+                let _ = release(mut states, mut children, tx.parents[k])
+                k += 1
+            }
+        }
+        let mut ops: List[crdt.Op] = list.new()
+        let mut a = crdt.Author(site: int.narrow(tx.agent + 1), counter: counters[tx.agent])
+        for p in tx.patches {
+            if p.del > 0 {
+                match crdt.delete(mut s.text, mut ops, p.pos, p.del) {
+                    Ok(()) => {},
+                    Error(_) => fail("trace delete refused"),
+                }
+            }
+            match crdt.insert(mut s.text, mut a, mut ops, p.pos, p.ins) {
+                Ok(()) => {},
+                Error(_) => fail("trace insert refused"),
+            }
+        }
+        let _ = list.set(mut counters, tx.agent, a.counter)
+        let _ = list.set(mut log, i, take ops)
+        let _ = list.set(mut s.have, i, true)
+        if i + 1 == n {
+            last = Some(clone(s.text))
+        }
+        if children[i] > 0 {
+            let _ = list.set(mut states, i, Some(take s))
+        }
+        i += 1
+    }
+    option.unwrap(take last)
+}
+
+// The state after transaction `p`, moved out when this is its last child, else a copy.
+fn release(mut states: List[Option[State]], mut children: List[u64], p: u64) -> State {
+    let _ = list.set(mut children, p, children[p] - 1)
+    if children[p] == 0 {
+        option.unwrap(list.set(mut states, p, None))
+    } else {
+        match states[p] {
+            Some(st) => clone(st),
+            None => fail("trace parent has no state"),
+        }
+    }
+}
+
+fn merge(mut s: State, txns: List[Txn], log: List[List[crdt.Op]], p: u64) {
+    let mut missing: List[u64] = list.new()
+    let mut stack: List[u64] = list.new()
+    list.push(mut stack, p)
+    while list.len(stack) > 0 {
+        let x = option.unwrap(list.pop(mut stack))
+        if s.have[x] {
+            continue
+        }
+        let _ = list.set(mut s.have, x, true)
+        list.push(mut missing, x)
+        for q in txns[x].parents {
+            list.push(mut stack, q)
+        }
+    }
+    list.sort(mut missing, fn(a: u64, b: u64) -> Order {
+        std.order.compare(a, b)
+    })
+    let mut edits: List[crdt.Edit] = list.new()
+    for x in missing {
+        for op in log[x] {
+            match crdt.apply(mut s.text, mut edits, op) {
+                Ok(()) => {},
+                Error(_) => fail("trace merge refused"),
+            }
+        }
+    }
+}
+
+// ---- Output ----------------------------------------------------------------------------
+fn write(files: Dir, name: String, b: Bytes) waits {
+    match std.file.write(files, name, b) {
+        Ok(()) => {},
+        Error(_) => fail("cannot write a document"),
+    }
+}
+
+fn layout_fields(mut line: String, l: Layout) {
+    string.push(mut line, ",\"scalars\":")
+    string.push_u64(mut line, l.scalars)
+    string.push(mut line, ",\"runs\":")
+    string.push_u64(mut line, l.runs)
+    string.push(mut line, ",\"text_bytes\":")
+    string.push_u64(mut line, l.text)
+    string.push(mut line, ",\"encoded_bytes\":")
+    string.push_u64(mut line, l.encoded)
+}
+
+fn doc_line(out: Stdout, name: String, t: crdt.Text, build_ns: u64) -> Result[(),
+    WriteError] waits {
+    let mut line = string.from("{\"kind\":\"doc\",\"doc\":\"")
+    string.push(mut line, name)
+    string.push(mut line, "\",\"build_ns\":")
+    string.push_u64(mut line, build_ns)
+    layout_fields(mut line, layout(t))
+    string.push(mut line, "}\n")
+    stdout.write(out, line)
+}
+
+fn cell_line(out: Stdout, d: String, call: String, pos: String, take ns: List[u64]) -> Result[(),
+    WriteError] waits {
+    let mut xs = take ns
+    list.sort(mut xs, fn(a: u64, b: u64) -> Order {
+        std.order.compare(a, b)
+    })
+    let n = list.len(xs)
+    let mut line = string.from("{\"kind\":\"cell\",\"arm\":\"native\",\"doc\":\"")
+    string.push(mut line, d)
+    string.push(mut line, "\",\"call\":\"")
+    string.push(mut line, call)
+    string.push(mut line, "\",\"pos\":\"")
+    string.push(mut line, pos)
+    string.push(mut line, "\",\"n\":")
+    string.push_u64(mut line, n)
+    string.push(mut line, ",\"median_ns\":")
+    string.push_u64(mut line, xs[n / 2])
+    string.push(mut line, ",\"p99_ns\":")
+    string.push_u64(mut line, xs[(n * 99 + 99) / 100 - 1])
+    string.push(mut line, ",\"max_ns\":")
+    string.push_u64(mut line, xs[n - 1])
+    string.push(mut line, "}\n")
+    stdout.write(out, line)
+}

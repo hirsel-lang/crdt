@@ -345,6 +345,19 @@ So the encoding is **canonical**: two `Text` values with the same elements have 
 So the columns stay as separate `Bytes` fields. Loading a `Text` costs a few hundred steps plus
 a copy of its bytes, with no per-record work.
 
+### The §6.2 spike
+
+`bench/` (`local/crdt_bench`, not part of the package) times one keystroke and one remote
+`apply` on D-blocks, D-one and D-wide:
+
+- natively, in `bench/main.hirsel`;
+- in Chrome for Testing, through the generated binding's `rawInto`, in `bench/page.mjs`, driven
+  by `bench/browser.mjs`.
+
+It also replays the editing traces (`bench/traces.mjs`) to report `R` and encoded bytes per
+scalar. The numbers, the machine, the profiles and the decision rule's outcome are in
+[`bench/RESULTS.md`](bench/RESULTS.md).
+
 ## Laws
 
 Both laws live in `packages/crdt/tests`, the package `local/crdt_laws`.
