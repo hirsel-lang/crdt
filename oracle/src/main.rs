@@ -238,7 +238,7 @@ fn compare(work: &Path, kernel: &Path) -> Result<bool, String> {
         let before = reds.len();
         if let Some(k) = got.get(id).filter(|k| k.get("error").is_none()) {
             // 3: an insert took a dead left origin, which matters only against a concurrent insert.
-            // 4: an insert landed at a resolved edge of a clear of a key that is not `Both`.
+            // 4: an insert landed at the resolved start of a clear of a key that is not `Both`.
             // 5: an insert's gap held an anchor of a mark with no live element.
             let shows = [family != "sequential" && k["dead_left"] == true, k["clear_edge"] == true, k["dead_mark_anchor"] == true];
             for (d, s) in shows.iter().enumerate() {
@@ -283,7 +283,7 @@ fn compare(work: &Path, kernel: &Path) -> Result<bool, String> {
     }
     let why = [
         "concurrent augmented traces in which an insert took a dead left origin",
-        "augmented traces in which an insert landed at a resolved edge of a clear of a key that is not Both",
+        "augmented traces in which an insert landed at the resolved start of a clear of a key that is not Both",
         "augmented traces in which an insert's gap held an anchor of a mark with no live element",
     ];
     for (d, ids) in left_out.iter().enumerate() {

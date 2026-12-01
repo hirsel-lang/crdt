@@ -514,8 +514,9 @@ the visible text is the same.
 Two more differences leave augmented traces out of the span comparison. `trace.run` sets a hook
 for each before every local insert, and the kernel runner reports both:
 
-- **Difference 4, `clear_edge`.** An insert lands at a resolved edge of a clear of a key that is
-  not `Both`. Loro never grows a clear at its start; here a clear's edges follow the key.
+- **Difference 4, `clear_edge`.** An insert lands at the resolved start of a clear of a key that
+  is not `Both`. Loro never grows a clear at its start; here a clear's edges follow the key. A
+  clear's end agrees with Loro, so an insert there is compared.
 - **Difference 5, `dead_mark_anchor`.** The insert's gap holds, on one of its tombstones, an
   anchor of a held mark that covers no live scalar. Loro forgets such a mark; here its anchors
   still place the text. This is left out in sequential traces too.

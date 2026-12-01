@@ -150,7 +150,7 @@ pub fn run(tr: Trace) -> Replay {
 }
 
 // Before a local insert at visible index `at` into `t`, whose held marks are the log entries
-// `held`: whether the insert lands at a resolved edge of a clear with an expanding edge (the
+// `held`: whether the insert lands at the resolved start of a clear with an expanding edge (the
 // clear of a key whose expand is not `Both`, DESIGN §7.3 difference 4), and whether the gap
 // holds, on one of its tombstones, an anchor of an unshadowed mark that covers no live element
 // (difference 5).
@@ -166,7 +166,7 @@ fn probe(t: crdt.Text, log: List[crdt.Op], held: List[u64], at: u64) -> (bool, b
                     Some(_) => false,
                     None => true,
                 }
-                if clear && expands(x) && (from == Some(at) || to == Some(at)) {
+                if clear && expands(x) && from == Some(at) {
                     edge = true
                 }
                 if from == to && (on_gap(t, x.start, at) || on_gap(t, x.end, at)) && !shadowed(t,
@@ -181,7 +181,7 @@ fn probe(t: crdt.Text, log: List[crdt.Op], held: List[u64], at: u64) -> (bool, b
 }
 
 // Whether some edge of the mark expands: a start after the first marked element or an end
-// before the element after the last.
+// before the element after the last. For a clear this holds exactly when its key is not `Both`.
 fn expands(x: crdt.Mark) -> bool {
     let s = match x.start {
         Before(_) => false,
