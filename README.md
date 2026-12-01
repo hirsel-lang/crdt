@@ -5,10 +5,9 @@ columns. Every Unicode scalar has a stable ID. A deleted scalar stays as a tombs
 content, so the value you edit is also the snapshot and the stored row: loading one is a copy,
 with no replay and no parse.
 
-This is slice S1: the sequence. It has inserts, deletes, reads, ID lookups and UTF-16
-conversion. Marks, anchors and epoch operations come in later slices. Their types and refusals
-are already declared where S1 has to carry them: `EditError.Stamp`, `ApplyError.Ahead` and the
-`marks` column.
+It has the sequence (inserts, deletes, reads, ID lookups and UTF-16 conversion) and marks:
+ranges of text that carry a key and a value, anchored to scalar IDs so they follow the text
+through concurrent edits, with anchors a host can also use for cursors.
 
 ```
 packages/crdt/            the package hirsel.ai/crdt@1, module `crdt`
@@ -72,12 +71,19 @@ pub type Id: codec + send { site: u32, counter: u32 }
 pub type IdSpan: codec + send { id: Id, count: u32 }
 pub type Insert: codec + send { epoch: u64, id: Id, left: Option[Id], right: Option[Id], text: String }
 pub type Delete: codec + send { epoch: u64, spans: List[IdSpan] }
-pub type Op: codec + send = Insert(Insert) | Delete(Delete)
+pub type Anchor: codec + send = Start | End | Before(Id) | After(Id)
+pub type Expand = None | Before | After | Both
+pub type Mark: codec + send {
+    epoch: u64, id: Id, stamp: u32, key: String, value: Option[Bytes], start: Anchor, end: Anchor
+}
+pub type Op: codec + send = Insert(Insert) | Delete(Delete) | Mark(Mark)
 pub opaque type Text: codec + send
 pub type Author { site: u32, counter: u32 }
 pub type Edit: codec + send =
     Inserted(at: u64, at16: u64, text: String)
   | Deleted(at: u64, at16: u64, count: u64, count16: u64)
+  | Marked(from: u64, to: u64, from16: u64, to16: u64, key: String)
+pub type Span: codec + send { from: u64, to: u64, key: String, value: Bytes }
 pub type Presence = Live(u64) | Dead(u64) | Absent
 pub type EditError = Range | Counter | Stamp | Surrogate
 pub type ApplyError = Stale(u64) | Missing(Id) | Ahead(u32) | Malformed
@@ -88,8 +94,10 @@ pub type ApplyError = Stale(u64) | Missing(Id) | Ahead(u32) | Malformed
   origin.
 - **Reserved site.** Site `0xFFFF_FFFF` is reserved, so no ID may use it.
 - **`Op`.** The encoding of `Op` from its derived codec is the wire form.
-- **Not produced in S1.** `Stamp` and `Ahead` are declared now, but nothing produces them before
-  marks land.
+- **`Anchor`** names a point between scalars: the start of the text, the end, or directly
+  before or after the scalar with an ID, live or dead. See [Marks](#marks).
+- **`Mark`** gives `key` the value `value` from `start` to `end`. A `value` of `None` clears
+  the key there. A mark has its own ID, drawn from its author's counters like a scalar's.
 
 ### State
 
@@ -115,7 +123,13 @@ pub fn verify(t: Text) -> bool
   - No two adjacent runs can be merged.
   - Every unsettled run's left origin is present and before it, live or dead. Its right origin is
     present and after it.
-  - `marks` is empty and `clock` is 0.
+  - `marks` has the layout below: whole records, a byte area that the records cover exactly
+    and in order, and UTF-8 keys.
+  - Every piece's anchors name present elements, its start is before its end, and its stamp
+    is between 1 and `clock`.
+  - The pieces are in strictly ascending `(key, stamp, site, counter, start)`.
+  - No piece is enclosed by a piece of its key with a greater `(stamp, site, counter)`.
+  - Pieces with one ID have the same key and value and do not overlap.
 
   The derived codec only checks that each column decodes. Call `verify` on a `Text` that came
   from somewhere you do not trust.
@@ -125,15 +139,18 @@ pub fn verify(t: Text) -> bool
 ```hirsel
 pub fn insert(mut t: Text, mut a: Author, mut out: List[Op], at: u64, text: String) -> Result[(), EditError]
 pub fn delete(mut t: Text, mut out: List[Op], at: u64, count: u64) -> Result[(), EditError]
+pub fn mark(mut t: Text, mut a: Author, mut out: List[Op], from: u64, to: u64, key: String,
+    value: Option[Bytes], expand: Expand) -> Result[(), EditError]
 ```
 
 Each local edit applies itself to `t` and appends the op to send to `out`.
 
 - **`insert`** inserts `text` before visible index `at`.
-  - The left origin is the live scalar at `at - 1`, or none when `at` is 0. The right origin is
-    the element directly after it in the full sequence, tombstones included, or none at the end.
-    (From S3 a mark anchor on a tombstone can move the left origin onto that tombstone; S1 has
-    no marks.)
+  - The text goes into the visible gap at `at`, which may hold tombstones. It goes left of
+    all of them unless a held mark is anchored to one: see [Where an insert
+    goes](#where-an-insert-goes). The left origin is the element directly before the chosen
+    place, live or dead, or none at the start. The right origin is the element directly after
+    it, or none at the end.
   - The first scalar uses `a.counter`, and `a.counter` advances by the scalar count.
   - An empty `text` is `Ok` and appends nothing.
   - `Range` when `at > len(t)`.
@@ -144,6 +161,15 @@ Each local edit applies itself to `t` and appends the op to send to `out`.
     joined into one span.
   - A `count` of 0 is `Ok` and appends nothing.
   - `Range` when `at + count > len(t)`.
+- **`mark`** gives `key` the value `value` on the live scalars in `[from, to)`, or clears the
+  key there when `value` is `None`. `expand` says which edges take in text typed at them.
+  - It appends one `Mark` with the ID `(a.site, a.counter)`, and `a.counter` advances by 1.
+    Its stamp is `clock + 1`, which becomes the text's clock.
+  - `from == to` is `Ok` and appends nothing.
+  - `Range` when `from > to` or `to > len(t)`.
+  - `Counter` when `a.site` is reserved, when `a.counter` is `0xFFFF_FFFF`, or when the ID is
+    already present as a scalar or a held mark.
+  - `Stamp` when the clock is `0xFFFF_FFFF`: no stamp is left.
 
 ### Remote operations
 
@@ -156,14 +182,21 @@ pub fn apply(mut t: Text, mut out: List[Edit], op: Op) -> Result[(), ApplyError]
 
 1. **Epoch.** An op from any other epoch is `Stale(e)`, where `e` is the text's epoch.
 2. **Ops no author could produce** are `Malformed`: an empty insert or delete, a zero-count span,
-   the reserved site in an ID or an origin, or a counter range past `u32`.
+   the reserved site in an ID, an origin or an anchor, a counter range past `u32`, a mark with
+   counter `0xFFFF_FFFF`, or a mark with stamp 0.
 3. **An insert of `n` scalars whose IDs are already present:**
    - All `n` present with the same origins is a redelivery: `Ok`, and nothing is appended.
    - None present: the insert applies.
    - Anything else is `Malformed`: only some IDs present, or an ID present with other origins.
-4. **Dependencies.** `Missing(id)` names the first absent dependency: the left origin, then the
-   right origin, then the deleted IDs in span order. An insert whose right origin is not after
-   its left origin is `Malformed`.
+4. **A mark whose ID is held:** the same mark again is a redelivery, `Ok` with nothing
+   appended; an ID held with any other contents is `Malformed`. A mark the text has dropped
+   is not held: it is checked like a new one and dropped again.
+5. **Dependencies.** `Missing(id)` names the first absent dependency: the left origin, then the
+   right origin, then the deleted IDs in span order; for a mark, the ID of its start anchor,
+   then of its end anchor. An insert whose right origin is not after its left origin is
+   `Malformed`, and so is a mark whose start is not before its end.
+6. **Stamp.** A mark whose stamp is above `clock + 1` is `Ahead(c)`, where `c` is the text's
+   clock: its author had applied marks this text has not. Deliver those first.
 
 On success, `out` receives the visible changes in order. Each change is positioned in the state
 it applies to:
@@ -171,9 +204,14 @@ it applies to:
 - An insert appends one `Inserted`.
 - A delete appends one `Deleted` per maximal visible range it removes. Spans that are already
   dead change nothing and append nothing.
+- A mark appends one `Marked` per maximal visible range on which its key's value changed, in
+  order. A mark that changes nothing visible appends nothing: one that a greater mark hides
+  everywhere, one that covers no live scalar, or one that repeats the value already there.
 
-Delivery may happen in any order that satisfies causal validity: an op's origins and the IDs it
-deletes are present. One site's inserts need no order of their own.
+Delivery may happen in any order that satisfies causal validity: an op's origins, the IDs it
+deletes and the IDs its anchors name are present, and a mark comes after the marks its author
+had applied (which keeps its stamp at most `clock + 1`). One site's inserts need no order of
+their own.
 
 ### Reading
 
@@ -183,6 +221,10 @@ pub fn ids(t: Text, mut out: List[IdSpan], from: u64, to: u64) -> bool
 pub fn to16(t: Text, at: u64) -> Option[u64]
 pub fn from16(t: Text, at16: u64) -> Result[u64, EditError]
 pub fn locate(t: Text, x: Id) -> Presence
+pub fn spans(t: Text, mut out: List[Span])
+pub fn anchor(t: Text, at: u64, expand_toward: Expand) -> Option[Anchor]
+pub fn resolve(t: Text, a: Anchor) -> Option[u64]
+pub fn compare(t: Text, a: Anchor, b: Anchor) -> Option[Order]
 ```
 
 - **`read`** appends the live text in `[from, to)`. It returns `false`, appending nothing, when
@@ -197,6 +239,74 @@ pub fn locate(t: Text, x: Id) -> Presence
   - `Live(i)`, with the visible index of a live scalar;
   - `Dead(i)`, with the number of live scalars before a tombstone (the index it would occupy);
   - `Absent`.
+- **`spans`** appends, for each key, the maximal visible ranges on which one value wins, with
+  that value. Ranges where the key is clear or was never set are left out. Two ranges of one
+  key never touch with the same value. The spans are in ascending `from`, then ascending key
+  bytes.
+- **`anchor`** returns the anchor for the gap at visible index `at`, or none when
+  `at > len(t)`. `expand_toward` picks the scalar it holds on to:
+  - `None` and `Before`: `After` the live scalar at `at - 1`, or `Start` when `at` is 0. Text
+    typed at the gap lands after the anchor.
+  - `After` and `Both`: `Before` the live scalar at `at`, or `End` when `at` is `len(t)`. Text
+    typed at the gap lands before the anchor.
+- **`resolve`** returns the visible index of an anchor's gap: the number of live scalars
+  wholly before its point. It returns none when the anchor's ID is absent. An anchor on a
+  tombstone resolves to the index the tombstone would occupy.
+- **`compare`** orders two anchors by their points, and returns none when either ID is absent.
+  Two anchors can resolve to one index and still compare unequal. `Order` is std's
+  `Less | Equal | Greater`; DESIGN calls it `Ordering`.
+
+## Marks
+
+**Anchor points.** Every scalar `x`, live or dead, has two points: `Before(x)` and `After(x)`.
+With the full sequence `x1 … xn` the points are totally ordered:
+
+```
+Start < Before(x1) < After(x1) < Before(x2) < … < After(xn) < End
+```
+
+A mark covers the scalars `x` with `start <= Before(x)` and `After(x) <= end`. Deleting a
+scalar moves no anchor: the tombstone keeps its points.
+
+**Edges.** `mark` picks each anchor from `expand`. An edge that does not grow holds on to the
+marked scalar; an edge that grows holds on to the neighbour outside, in the full sequence with
+tombstones, so text typed between them falls inside.
+
+| `expand` | start | end |
+|---|---|---|
+| `None` | `Before(first)` | `After(last)` |
+| `Before` | `After(previous)`, or `Start` | `After(last)` |
+| `After` | `Before(first)` | `Before(next)`, or `End` |
+| `Both` | `After(previous)`, or `Start` | `Before(next)`, or `End` |
+
+**Which mark wins.** On each scalar and for each key, the covering mark with the greatest
+`(stamp, site, counter)` gives the value. A stamp is one more than the largest stamp its author
+had seen, so a mark made after seeing another wins over it, and concurrent marks are settled
+by site.
+
+**Shadowing.** A mark `N` encloses a mark `M` of the same key when `N.start <= M.start` and
+`M.end <= N.end`, compared as anchor points. An enclosed mark with a lesser
+`(stamp, site, counter)` can never win anywhere, now or after any edit, so the text drops it:
+when a new mark arrives it removes the held marks it encloses, and a new mark that a held one
+encloses is not stored. A mark that reaches past a greater one at either end is kept, because
+text typed there is covered by it alone. Every delivery order ends with the same held marks.
+
+### Where an insert goes
+
+A visible gap can hold tombstones, and marks can be anchored to them. `insert` chooses a place
+among the tombstones `t1 … tk` of the gap at `at`, so that the new text is inside exactly the
+marks whose edges were meant to take it in:
+
+- An anchor `After(tj)` asks for the text to be right of `tj`; `Before(tj)` asks for left.
+- An anchor is **fixed** when its edge does not grow: a mark start of kind `Before`, or a mark
+  end of kind `After`. Text on the wrong side of a fixed anchor would be inside a mark that
+  must not take it, or outside one it was typed inside.
+- The place chosen is the one on the wrong side of the fewest fixed anchors, then of the
+  fewest other anchors, then the leftmost.
+
+With no anchors in the gap this is the leftmost place, directly after the live scalar at
+`at - 1`. Only held marks count, and anchors made by `anchor` for cursors are not stored and
+do not count.
 
 ## Layout
 
@@ -206,12 +316,12 @@ Every column is an array of fixed-width little-endian records.
 | Field | Contents |
 |---|---|
 | `epoch: u64` | The text's epoch. |
-| `clock: u32` | The largest mark stamp accepted. Always 0 in S1. |
+| `clock: u32` | The largest mark stamp accepted. 0 before any mark. |
 | `runs` | 40-byte records in document order. Ten `u32` fields: `site`, `counter`, `ids`, `units16`, `bytes`, `flags`, `left.site`, `left.counter`, `right.site`, `right.counter`. `flags` bit 0 means dead and bit 1 means settled. An absent origin has site `0xFFFF_FFFF` and counter 0. |
 | `text` | The UTF-8 of the live scalars, in document order. |
 | `index` | 16-byte records sorted by `(site, counter)`: `site`, `counter`, `ids`, run ordinal. |
 | `sums` | 12-byte records, one per 64 runs: the scalars, UTF-16 units and bytes before that run. |
-| `marks` | Mark pieces sorted by `(key, stamp, site, counter, start)`. One mark ID may have several pieces. S1 always writes this column empty. |
+| `marks` | Empty when no mark is held. Otherwise a `u32` piece count, then one 52-byte record per piece, then a byte area. A record is thirteen `u32` fields: `site`, `counter`, `stamp`, `start.kind`, `start.site`, `start.counter`, `end.kind`, `end.site`, `end.counter`, `key_at`, `value_at`, `end_at`, `valued`. An anchor kind is 0 `Start`, 1 `Before`, 2 `After`, 3 `End`; `Start` and `End` have site `0xFFFF_FFFF` and counter 0. The area holds each piece's key and then its value, in record order; the three offsets are into the area. `valued` is 1 for a value and 0 for a clearing mark, whose value is empty. Pieces are sorted by `(key, stamp, site, counter, start)`, keys by their bytes. One mark ID may have several pieces. |
 
 Runs merge whenever they can, and `index` and `sums` are functions of `runs`. Two runs can merge
 when all of these hold:
@@ -242,12 +352,16 @@ Both laws live in `packages/crdt/tests`, the package `local/crdt_laws`.
 ### `converge`
 
 **Setup.** Seeds 0–255 each generate a trace: 2 to 4 sites type text (including non-BMP
-scalars), erase it, and exchange ops at random, so concurrent inserts into the same gap occur.
+scalars), erase it, mark it and exchange ops at random, so concurrent inserts into the same gap,
+deletes of text marked concurrently and overlapping concurrent marks occur. Marks use all four
+`Expand` values, two keys, three values and the clearing `None`; a third of them re-mark the
+range of a held mark. Typing and erasing often aim at a mark's edge, so edges come to rest on
+tombstones and text is typed into those gaps.
 Interleaved with these, the generator sends deliveries that must change nothing:
 
 - redeliveries: `Ok`, and both state and `out` unchanged;
 - ops restamped into another epoch: `Stale`;
-- ops ahead of their dependencies: `Missing`;
+- ops ahead of their dependencies: `Missing`, or `Ahead` for a mark ahead of its author's marks;
 - inserts claiming one ID more than they were authored with: `Malformed`.
 
 Then every replica receives the whole op set, and so do fresh replicas, in random causal orders
@@ -260,17 +374,46 @@ replica must:
 - be byte-equal to every other replica;
 - have the model's full ID sequence with dead flags, its text and its live ID spans;
 - answer `locate` correctly for every element, and `to16` and `from16` correctly at every index
-  and offset, including offsets inside surrogate pairs.
+  and offset, including offsets inside surrogate pairs;
+- return the model's `spans`;
+- answer `resolve` for every anchor point, `compare` along the order of the points, and `anchor`
+  at every index for every `Expand`.
 
-The five fixed cases above run through the same checks.
+**The model's marks.** The model keeps every mark it applied and never drops one. For a scalar
+and a key it tries every mark and takes the covering one with the greatest
+`(stamp, site, counter)`. So a kernel that drops a mark which could still win reads differently
+from it. For a local insert it tries every place of the gap against every anchor. There it
+leaves out the marks a greater mark of their key encloses, found by comparing every pair,
+because the kernel no longer holds those and DESIGN §2.1 counts held marks.
+
+The five fixed cases above run through the same checks, and so do four mark cases with spans
+derived by hand:
+
+| Case | Text | Spans |
+|---|---|---|
+| Link on `abc` that does not grow; `c` deleted; `x` typed after `b` | `abx` | `link` on `[0, 2)` |
+| Bold on `ab` of `abcd` that grows at its end; `c` deleted; `x` typed after `b` | `abxd` | `b` on `[0, 3)` |
+| Mark on `bc` of `abc` that grows at its start; `a` deleted; `x` typed at 0 | `xbc` | `b` on `[0, 3)` |
+| Value 1 on `wd` of `wdn` growing at its end, then value 2 on `wd` not growing; `x` typed after `d` | `wdxn` | `b` = 2 on `[0, 2)`, `b` = 1 on `[2, 3)` |
+
+A fifth case sets the clock to `0xFFFF_FFFF` and requires `mark` to refuse with `Stamp`,
+leaving the text, the author and `out` unchanged.
 
 `converge` is red against a kernel whose concurrent-insert tie-break is flipped (`site > y.site`
-in `place`). All six laws fail, on the first differing outcome.
+in `place`). All six of the sequence laws fail, on the first differing outcome.
+
+It is also red against each of these, checked by hand:
+
+- **A shadowing rule that drops a mark which could still win**: enclosure compared by resolved
+  index instead of anchor point. The `wdn` case fails with "spans differ", and so does seed 3.
+- **An anchor step that puts an insert on the wrong side of an `After` anchor**: always the
+  leftmost place. The first and third mark cases fail with "authored ops differ", and seed 4
+  with a differing outcome.
 
 ### `parity`
 
 `replay(input: Bytes) -> Bytes`, in `tests/parity/replay.hirsel`, takes an encoded trace. It
-returns the encoded outcomes, the op log and every replica's `Text`.
+returns the encoded outcomes, the op log, every replica's `Text` and every replica's `spans`.
 
 In CI, the native program prints the trace and native result for `converge` seeds 0–63. The
 `replay` export, built for `wasm32-unknown-unknown`, replays each trace, and

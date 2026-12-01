@@ -1,12 +1,15 @@
 // `converge` (DESIGN §7.1): every replica that received the whole op set holds the same
 // encoded `Text`, and that `Text` reads exactly as the Fugue tree model does: the full ID
 // sequence with dead flags, the text, the live ID spans, `locate` of every element and both
-// index conversions. Every step's outcome (authored, applied with its edits, or refused with
+// index conversions, `spans`, `resolve` and `compare` of every anchor point and `anchor` at
+// every index. Every step's outcome (authored, applied with its edits, or refused with
 // its reason) and every authored op equal the model's.
 //
 // The model is `model.hirsel` (Algorithm 1 of the Fugue paper); the kernel orders by the scan
 // of DESIGN §2.1. The fixed cases are the paper's worked executions with literal expected
-// texts derived by hand from Algorithm 1.
+// texts derived by hand from Algorithm 1, and mark cases with literal expected spans derived
+// by hand from DESIGN §2.1 and §5.1. The model reads marks by trying every mark against every
+// element and never drops one.
 const SEEDS: u64 = 256
 
 @test
@@ -40,7 +43,7 @@ fn figure_4_left_child_of_a_descendant_right_origin() -> Result[(), String] {
     deliver(mut s, 2, 2)
     deliver(mut s, 2, 3)
     deliver(mut s, 2, 4)
-    fixed(take s, 3, "ahgbc", "figure 4")
+    fixed(take s, 3, "ahgbc", list.new(), "figure 4")
 }
 
 // Figures 2 and 5: two users each add three lines after a shared heading, each line typed
@@ -68,7 +71,7 @@ fn figure_5_shopping_lists_do_not_interleave() -> Result[(), String] {
         k += 1
     }
     fixed(take s, 3, "Shopping\nFruit:\n· apples\n· bananas\nBakery:\n· bread\n· cake\n",
-        "figure 5")
+        list.new(), "figure 5")
 }
 
 // Figure 6: A, B, C typed concurrently into an empty text; site 1, holding A and C, types X
@@ -79,7 +82,7 @@ fn figure_6_backward_insert_stays_after_its_left_origin() -> Result[(), String] 
     deliver(mut s, 0, 2)
     typing(mut s, 0, 1, "X")
     everywhere(mut s, 4)
-    fixed(take s, 3, "AXBC", "figure 6")
+    fixed(take s, 3, "AXBC", list.new(), "figure 6")
 }
 
 // Figure 7: as figure 6, and site 2, holding A and B, types Y between them. X and Y are both
@@ -92,7 +95,7 @@ fn figure_7_concurrent_right_children_order_by_id() -> Result[(), String] {
     deliver(mut s, 1, 0)
     typing(mut s, 1, 1, "Y")
     everywhere(mut s, 5)
-    fixed(take s, 3, "AXYBC", "figure 7")
+    fixed(take s, 3, "AXYBC", list.new(), "figure 7")
 }
 
 // Figure 7 with X typed by site 3, holding A and C. Algorithm 1 still makes X and Y right
@@ -105,7 +108,99 @@ fn figure_7_site_3_separates_fugue_from_fuguemax() -> Result[(), String] {
     deliver(mut s, 1, 0)
     typing(mut s, 1, 1, "Y")
     everywhere(mut s, 5)
-    fixed(take s, 3, "AYXBC", "figure 7, X by site 3")
+    fixed(take s, 3, "AYXBC", list.new(), "figure 7, X by site 3")
+}
+
+// A link over `abc` does not grow. Its end is `After(c)`; with c deleted, text typed after b
+// goes right of the tombstone, outside the link.
+@test
+fn text_typed_at_the_deleted_end_of_a_link_stays_outside() -> Result[(), String] {
+    let mut s: List[trace.Step] = list.new()
+    typing(mut s, 0, 0, "abc")
+    marking(mut s, 0, 0, 3, "link", value(1), 0)
+    erasing(mut s, 0, 2, 1)
+    typing(mut s, 0, 2, "x")
+    both(mut s, 4)
+    let mut want: List[crdt.Span] = list.new()
+    list.push(mut want, crdt.Span(from: 0, to: 2, key: "link", value: option.unwrap(value(1))))
+    fixed(take s, 2, "abx", take want, "deleted end of a link")
+}
+
+// Bold over `ab` grows at its end, which is `Before(c)`; with c deleted, text typed after b
+// goes left of the tombstone, inside the bold.
+@test
+fn text_typed_at_the_deleted_end_of_growing_bold_goes_inside() -> Result[(), String] {
+    let mut s: List[trace.Step] = list.new()
+    typing(mut s, 0, 0, "abcd")
+    marking(mut s, 0, 0, 2, "b", value(1), 2)
+    erasing(mut s, 0, 2, 1)
+    typing(mut s, 0, 2, "x")
+    both(mut s, 4)
+    let mut want: List[crdt.Span] = list.new()
+    list.push(mut want, crdt.Span(from: 0, to: 3, key: "b", value: option.unwrap(value(1))))
+    fixed(take s, 2, "abxd", take want, "deleted end of growing bold")
+}
+
+// A mark over `bc` that grows at its start begins at `After(a)`; with a deleted, text typed
+// at the front goes right of the tombstone, inside the mark. The leftmost place is outside.
+@test
+fn text_typed_at_the_deleted_start_of_a_growing_mark_goes_inside() -> Result[(), String] {
+    let mut s: List[trace.Step] = list.new()
+    typing(mut s, 0, 0, "abc")
+    marking(mut s, 0, 1, 3, "b", value(1), 1)
+    erasing(mut s, 0, 0, 1)
+    typing(mut s, 0, 0, "x")
+    both(mut s, 4)
+    let mut want: List[crdt.Span] = list.new()
+    list.push(mut want, crdt.Span(from: 0, to: 3, key: "b", value: option.unwrap(value(1))))
+    fixed(take s, 2, "xbc", take want, "deleted start of a growing mark")
+}
+
+// DESIGN §5.1: two marks of one key over `wd`, the earlier growing at its end and the later
+// not. The later wins on `wd`; text typed after d is covered by the earlier alone, which a
+// kernel that had dropped it would lose.
+@test
+fn an_earlier_mark_that_reaches_further_still_wins_there() -> Result[(), String] {
+    let mut s: List[trace.Step] = list.new()
+    typing(mut s, 0, 0, "wdn")
+    marking(mut s, 0, 0, 2, "b", value(1), 2)
+    marking(mut s, 0, 0, 2, "b", value(2), 0)
+    typing(mut s, 0, 2, "x")
+    both(mut s, 4)
+    let mut want: List[crdt.Span] = list.new()
+    list.push(mut want, crdt.Span(from: 0, to: 2, key: "b", value: option.unwrap(value(2))))
+    list.push(mut want, crdt.Span(from: 2, to: 3, key: "b", value: option.unwrap(value(1))))
+    fixed(take s, 2, "wdxn", take want, "earlier mark reaching further")
+}
+
+// With the clock at its last value there is no stamp left: `mark` refuses with `Stamp` and
+// leaves the text, the author and the sink as they were.
+@test
+fn mark_refuses_when_the_clock_is_exhausted() -> Result[(), String] {
+    let mut t = crdt.new(7)
+    let mut a = crdt.Author(site: 1, counter: 0)
+    let mut ops: List[crdt.Op] = list.new()
+    match crdt.insert(mut t, mut a, mut ops, 0, "ab") {
+        Ok(()) => {},
+        Error(_) => return Error(fail("stamp", "insert refused")),
+    }
+    match trace.with_clock(t, 0xFFFF_FFFF) {
+        Some(full) => {
+            let mut held = full
+            let before = trace.encoded(held)
+            let sink = trace.encoded(ops)
+            match crdt.mark(mut held, mut a, mut ops, 0, 2, "b", value(1), trace.expansion(0)) {
+                Error(Stamp) => {},
+                _ => return Error(fail("stamp", "mark did not refuse with Stamp")),
+            }
+            if !same_bytes(trace.encoded(held), before) || !same_bytes(trace.encoded(ops), sink) ||
+                a.counter != 2 {
+                return Error(fail("stamp", "a refused mark changed the text, sink or author"))
+            }
+            Ok(())
+        },
+        None => Error(fail("stamp", "the Text did not decode with a full clock")),
+    }
 }
 
 // ---- Fixed-case steps --------------------------------------------------------------------
@@ -119,6 +214,30 @@ fn abc() -> List[trace.Step] {
 
 fn typing(mut s: List[trace.Step], r: u32, at: u64, x: String) {
     list.push(mut s, Typing(replica: r, at, text: string.from(x)))
+}
+
+fn erasing(mut s: List[trace.Step], r: u32, at: u64, count: u64) {
+    list.push(mut s, Erasing(replica: r, at, count))
+}
+
+fn marking(mut s: List[trace.Step], r: u32, from: u64, to: u64, key: String, take v: Option[Bytes],
+    expand: u32) {
+    list.push(mut s, Marking(replica: r, from, to, key: string.from(key), value: v, expand))
+}
+
+fn value(b: u8) -> Option[Bytes] {
+    let mut v: Bytes = list.new()
+    list.push(mut v, b)
+    Some(v)
+}
+
+// Delivers ops 0 .. n, all authored by replica 0, to replica 1.
+fn both(mut s: List[trace.Step], n: u32) {
+    let mut k: u32 = 0
+    while k < n {
+        deliver(mut s, 1, k)
+        k += 1
+    }
 }
 
 fn deliver(mut s: List[trace.Step], r: u32, k: u32) {
@@ -138,13 +257,16 @@ fn everywhere(mut s: List[trace.Step], n: u32) {
     }
 }
 
-fn fixed(take steps: List[trace.Step], replicas: u32, want: String, name: String) -> Result[(),
-    String] {
+fn fixed(take steps: List[trace.Step], replicas: u32, want: String, take spans: List[crdt.Span],
+    name: String) -> Result[(), String] {
     let tr = trace.Trace(epoch: 7, replicas, steps)
     let e = gen.expect(tr)
     for m in e.models {
         if model.content(m) != want {
-            return Error(fail(name, "the model's text is not the paper's"))
+            return Error(fail(name, "the model's text is not the expected one"))
+        }
+        if !same_bytes(trace.encoded(model.painted(m)), trace.encoded(spans)) {
+            return Error(fail(name, "the model's spans are not the expected ones"))
         }
     }
     check(tr, e, string.from(name))?
@@ -197,6 +319,11 @@ fn check(tr: trace.Trace, e: gen.Expect, name: String) -> Result[(), String] {
         }
         check_locate(t, m)?
         check_units(t, m)?
+        if !same_bytes(trace.encoded(got.spans[r]), trace.encoded(model.painted(m))) {
+            return Error(fail(name, concat("spans differ", at)))
+        }
+        check_points(t, m)?
+        check_anchor(t, m)?
         r += 1
     }
     Ok(())
@@ -220,6 +347,102 @@ fn check_locate(t: crdt.Text, m: model.Model) -> Result[(), String] {
         }
     }
     Ok(())
+}
+
+// `resolve` of every anchor point is the number of live elements wholly before it, and
+// `compare` orders the points as `Start`, then `Before` and `After` of each element in list
+// order, then `End`. An anchor on an absent ID has neither.
+fn check_points(t: crdt.Text, m: model.Model) -> Result[(), String] {
+    let mut points: List[crdt.Anchor] = list.new()
+    let mut gaps: List[u64] = list.new()
+    list.push(mut points, Start)
+    list.push(mut gaps, 0)
+    let mut before: u64 = 0
+    for k in model.order(m) {
+        let x = m.nodes[k]
+        let id = crdt.Id(site: x.site, counter: x.counter)
+        list.push(mut points, Before(id))
+        list.push(mut gaps, before)
+        if !x.dead {
+            before += 1
+        }
+        list.push(mut points, After(id))
+        list.push(mut gaps, before)
+    }
+    list.push(mut points, End)
+    list.push(mut gaps, before)
+    let n = list.len(points)
+    let mut i: u64 = 0
+    while i < n {
+        if crdt.resolve(t, points[i]) != Some(gaps[i]) {
+            return Error(fail("resolve", label("wrong at anchor point ", i)))
+        }
+        // Against itself, its neighbour and one further point, both ways round.
+        let far = (i * 7 + 3) % n
+        if !ordered(t, points[i], points[i], i, i) || (i + 1 < n && !ordered(t, points[i],
+            points[i + 1], i, i + 1)) || !ordered(t, points[i], points[far], i, far) || !ordered(t,
+            points[far], points[i], far, i) {
+            return Error(fail("compare", label("wrong at anchor point ", i)))
+        }
+        i += 1
+    }
+    let absent: crdt.Anchor = After(crdt.Id(site: 0xFFFF_FF00, counter: 3))
+    match crdt.resolve(t, absent) {
+        None => {},
+        Some(_) => return Error(fail("resolve", "resolved an anchor on an absent ID")),
+    }
+    match crdt.compare(t, points[0], absent) {
+        None => Ok(()),
+        Some(_) => Error(fail("compare", "compared an anchor on an absent ID")),
+    }
+}
+
+fn ordered(t: crdt.Text, a: crdt.Anchor, b: crdt.Anchor, i: u64, j: u64) -> bool {
+    match crdt.compare(t, a, b) {
+        Some(Less) => i < j,
+        Some(Equal) => i == j,
+        Some(Greater) => i > j,
+        None => false,
+    }
+}
+
+// `anchor` at every index: toward the text before it, `After` the scalar there or `Start`;
+// toward the text after it, `Before` the scalar there or `End`.
+fn check_anchor(t: crdt.Text, m: model.Model) -> Result[(), String] {
+    let vis = model.live(m)
+    let n = list.len(vis)
+    let mut i: u64 = 0
+    while i <= n {
+        let mut back: crdt.Anchor = Start
+        if i > 0 {
+            back = After(crdt.Id(site: m.nodes[vis[i - 1]].site, counter: m.nodes[vis[i -
+                1]].counter))
+        }
+        let mut fore: crdt.Anchor = End
+        if i < n {
+            fore = Before(crdt.Id(site: m.nodes[vis[i]].site, counter: m.nodes[vis[i]].counter))
+        }
+        let mut e: u32 = 0
+        while e < 4 {
+            let want = if e < 2 {
+                back
+            } else {
+                fore
+            }
+            match crdt.anchor(t, i, trace.expansion(e)) {
+                Some(a) => if !same_bytes(trace.encoded(a), trace.encoded(want)) {
+                    return Error(fail("anchor", label("wrong at ", i)))
+                },
+                None => return Error(fail("anchor", label("refused ", i))),
+            }
+            e += 1
+        }
+        i += 1
+    }
+    match crdt.anchor(t, n + 1, trace.expansion(0)) {
+        None => Ok(()),
+        Some(_) => Error(fail("anchor", "accepted an index past the end")),
+    }
 }
 
 // `to16` at every index and `from16` at every UTF-16 offset, inside surrogate pairs included.

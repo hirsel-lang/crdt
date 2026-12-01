@@ -7,8 +7,8 @@
 //   text   UTF-8 of the live scalars in document order
 //   index  16-byte records sorted by (site, counter): site, counter, ids, run ordinal
 //   sums   12-byte records, one per 64 runs: scalars, units16, bytes before run 64*b
-//   marks  mark pieces sorted by (key, stamp, site, counter, start); always empty before
-//          marks land
+//   marks  empty, or a u32 piece count, 52-byte piece records sorted by (key, stamp, site,
+//          counter, start) and a byte area with each piece's key and value
 pub type Id: codec + send {
     site: u32,
     counter: u32
@@ -32,7 +32,21 @@ pub type Delete: codec + send {
     spans: List[IdSpan]
 }
 
-pub type Op: codec + send = Insert(Insert) | Delete(Delete)
+pub type Anchor: codec + send = Start | End | Before(Id) | After(Id)
+
+pub type Expand = None | Before | After | Both
+
+pub type Mark: codec + send {
+    epoch: u64,
+    id: Id,
+    stamp: u32,
+    key: String,
+    value: Option[Bytes],
+    start: Anchor,
+    end: Anchor
+}
+
+pub type Op: codec + send = Insert(Insert) | Delete(Delete) | Mark(Mark)
 
 pub opaque type Text: codec + send {
     epoch: u64,
@@ -50,7 +64,15 @@ pub type Author {
 }
 
 pub type Edit: codec + send = Inserted(at: u64, at16: u64, text: String) | Deleted(at: u64,
-    at16: u64, count: u64, count16: u64)
+    at16: u64, count: u64, count16: u64) | Marked(from: u64, to: u64, from16: u64, to16: u64,
+    key: String)
+
+pub type Span: codec + send {
+    from: u64,
+    to: u64,
+    key: String,
+    value: Bytes
+}
 
 pub type Presence = Live(u64) | Dead(u64) | Absent
 
@@ -76,6 +98,19 @@ const SETTLED: u32 = 2
 
 const ROW: u64 = 4294967296
 
+const PIECE: u64 = 52
+
+const AT_START: u32 = 0
+
+const AT_BEFORE: u32 = 1
+
+const AT_AFTER: u32 = 2
+
+const AT_END: u32 = 3
+
+// The anchor point `End`; `Start` is 0 and every other point lies between them.
+const TOP: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
 // One run, widened for arithmetic.
 type Run {
     site: u32,
@@ -86,6 +121,26 @@ type Run {
     flags: u32,
     left: Option[Id],
     right: Option[Id],
+}
+
+// One record of `marks`, with its key and value offsets made absolute.
+type Piece {
+    site: u32,
+    counter: u32,
+    stamp: u32,
+    start: Anchor,
+    end: Anchor,
+    key_at: u64,
+    value_at: u64,
+    end_at: u64,
+    valued: bool,
+}
+
+// A `marks` column under construction.
+type Pieces {
+    count: u64,
+    records: Bytes,
+    area: Bytes
 }
 
 // Scalars, UTF-16 units and UTF-8 bytes before a point.
@@ -142,25 +197,46 @@ pub fn insert(mut t: Text, mut a: Author, mut out: List[Op], at: u64, text: Stri
     let mut r: u64 = 0
     let mut k: u64 = 0
     let mut left: Option[Id] = None
-    let mut right: Option[Id] = None
-    if at == 0 {
-        if nr > 0 {
-            right = Some(first_id(t, 0))
-        }
-    } else {
+    if at > 0 {
         let (r0, k0, _c) = seek(t, at - 1)
         let y = run_at(t.runs, r0)
         left = Some(make_id(y.site, y.counter + k0))
         if k0 + 1 < y.ids {
-            right = Some(make_id(y.site, y.counter + k0 + 1))
             r = r0
             k = k0 + 1
         } else {
             r = r0 + 1
-            if r < nr {
-                right = Some(first_id(t, r))
+        }
+    }
+    // (r, k) is the first place of the visible gap. Mark anchors on the gap's tombstones can
+    // ask for a later one.
+    if k == 0 && list.len(t.marks) > 0 {
+        let mut stop = r
+        while stop < nr && run_at(t.runs, stop).flags & DEAD != 0 {
+            stop += 1
+        }
+        let mut pass = if stop > r {
+            gap_place(t, r, stop)
+        } else {
+            0
+        }
+        while pass > 0 {
+            let y = run_at(t.runs, r)
+            if pass >= y.ids {
+                left = Some(make_id(y.site, y.counter + y.ids - 1))
+                pass -= y.ids
+                r += 1
+            } else {
+                left = Some(make_id(y.site, y.counter + pass - 1))
+                k = pass
+                pass = 0
             }
         }
+    }
+    let mut right: Option[Id] = None
+    if r < nr {
+        let y = run_at(t.runs, r)
+        right = Some(make_id(y.site, y.counter + k))
     }
     let x = Run(
         site: a.site,
@@ -187,17 +263,91 @@ pub fn delete(mut t: Text, mut out: List[Op], at: u64, count: u64) -> Result[(),
     if count == 0 {
         return Ok(())
     }
-    let mut spans: List[IdSpan] = list.new()
+    let mut gone: List[IdSpan] = list.new()
     let mut remaining = count
     while remaining > 0 {
         let (r, k, _c) = seek(t, at)
         let y = run_at(t.runs, r)
         let m = least(y.ids - k, remaining)
-        push_span(mut spans, y.site, y.counter + k, m)
+        push_span(mut gone, y.site, y.counter + k, m)
         let _ = kill(mut t, r, k, k + m)
         remaining -= m
     }
-    list.push(mut out, Delete(Delete(epoch: t.epoch, spans)))
+    list.push(mut out, Delete(Delete(epoch: t.epoch, spans: gone)))
+    Ok(())
+}
+
+pub fn mark(mut t: Text, mut a: Author, mut out: List[Op], from: u64, to: u64, key: String,
+    value: Option[Bytes], expand: Expand) -> Result[(), EditError] {
+    if from > to || to > len(t) {
+        return Error(Range)
+    }
+    if from == to {
+        return Ok(())
+    }
+    let own = widen(a.counter)
+    if a.site == NO_SITE || own + 1 > LAST_COUNTER {
+        return Error(Counter)
+    }
+    if present_any(t, a.site, own, 1) || holds_mark(t, a.site, a.counter) {
+        return Error(Counter)
+    }
+    if widen(t.clock) == LAST_COUNTER {
+        return Error(Stamp)
+    }
+    let (grows_start, grows_end) = match expand {
+        None => (false, false),
+        Before => (true, false),
+        After => (false, true),
+        Both => (true, true),
+    }
+    let (r0, k0, _c0) = seek(t, from)
+    let y0 = run_at(t.runs, r0)
+    let mut start: Anchor = Before(make_id(y0.site, y0.counter + k0))
+    if grows_start {
+        if k0 > 0 {
+            start = After(make_id(y0.site, y0.counter + k0 - 1))
+        } else if r0 > 0 {
+            let p = run_at(t.runs, r0 - 1)
+            start = After(make_id(p.site, p.counter + p.ids - 1))
+        } else {
+            start = Start
+        }
+    }
+    let (r1, k1, _c1) = seek(t, to - 1)
+    let y1 = run_at(t.runs, r1)
+    let mut end: Anchor = After(make_id(y1.site, y1.counter + k1))
+    if grows_end {
+        if k1 + 1 < y1.ids {
+            end = Before(make_id(y1.site, y1.counter + k1 + 1))
+        } else if r1 + 1 < run_count(t) {
+            end = Before(first_id(t, r1 + 1))
+        } else {
+            end = End
+        }
+    }
+    let op = Mark(
+        epoch: t.epoch,
+        id: Id(site: a.site, counter: a.counter),
+        stamp: t.clock + 1,
+        key: string.from(key),
+        value: match value {
+            Some(v) => Some(copy_of(v)),
+            None => None,
+        },
+        start,
+        end,
+    )
+    // A local mark has the greatest stamp, so no held mark shadows it.
+    match shadowing(t, op, option.unwrap(point(t, start)), option.unwrap(point(t, end))) {
+        Some(gone) => {
+            t.marks = with_mark(t, gone, op)
+        },
+        None => {},
+    }
+    t.clock = op.stamp
+    list.push(mut out, Mark(op))
+    a.counter = int.narrow(own + 1)
     Ok(())
 }
 
@@ -206,6 +356,7 @@ pub fn apply(mut t: Text, mut out: List[Edit], op: Op) -> Result[(), ApplyError]
     match op {
         Insert(x) => apply_insert(mut t, mut out, x),
         Delete(x) => apply_delete(mut t, mut out, x),
+        Mark(x) => apply_mark(mut t, mut out, x),
     }
 }
 
@@ -235,7 +386,7 @@ fn apply_insert(mut t: Text, mut out: List[Edit], op: Insert) -> Result[(), Appl
     match op.left {
         Some(l) => match find(t, l) {
             Some((r, k)) => {
-                lk = key(r, k)
+                lk = slot(r, k)
             },
             None => return Error(Missing(l)),
         },
@@ -243,7 +394,7 @@ fn apply_insert(mut t: Text, mut out: List[Edit], op: Insert) -> Result[(), Appl
     }
     match op.right {
         Some(rid) => match find(t, rid) {
-            Some((r, k)) => if key(r, k) <= lk {
+            Some((r, k)) => if slot(r, k) <= lk {
                 return Error(Malformed)
             },
             None => return Error(Missing(rid)),
@@ -314,7 +465,7 @@ fn apply_delete(mut t: Text, mut out: List[Edit], op: Delete) -> Result[(), Appl
             }
         }
     }
-    let mark = list.len(out)
+    let base = list.len(out)
     for s in op.spans {
         let end = widen(s.id.counter) + widen(s.count)
         let mut c = widen(s.id.counter)
@@ -324,7 +475,7 @@ fn apply_delete(mut t: Text, mut out: List[Edit], op: Delete) -> Result[(), Appl
             let m = least(y.ids - k, end - c)
             if y.flags & DEAD == 0 {
                 let (at, at16, n16) = kill(mut t, r, k, k + m)
-                push_deleted(mut out, mark, at, at16, m, n16)
+                push_deleted(mut out, base, at, at16, m, n16)
             }
             c += m
         }
@@ -332,11 +483,74 @@ fn apply_delete(mut t: Text, mut out: List[Edit], op: Delete) -> Result[(), Appl
     Ok(())
 }
 
+fn apply_mark(mut t: Text, mut out: List[Edit], op: Mark) -> Result[(), ApplyError] {
+    if op.epoch != t.epoch {
+        return Error(Stale(t.epoch))
+    }
+    if op.id.site == NO_SITE || widen(op.id.counter) + 1 > LAST_COUNTER || op.stamp == 0 {
+        return Error(Malformed)
+    }
+    if reserved(anchor_id(op.start)) || reserved(anchor_id(op.end)) {
+        return Error(Malformed)
+    }
+    let n = piece_count(t.marks)
+    let mut held = false
+    let mut i: u64 = 0
+    while i < n {
+        let p = piece_at(t.marks, i)
+        if p.site == op.id.site && p.counter == op.id.counter {
+            if same_piece(t.marks, p, op) {
+                return Ok(())
+            }
+            held = true
+        }
+        i += 1
+    }
+    if held {
+        return Error(Malformed)
+    }
+    let mut from: u64 = 0
+    match point(t, op.start) {
+        Some(x) => {
+            from = x
+        },
+        None => return Error(Missing(option.unwrap(anchor_id(op.start)))),
+    }
+    let mut to: u64 = 0
+    match point(t, op.end) {
+        Some(x) => {
+            to = x
+        },
+        None => return Error(Missing(option.unwrap(anchor_id(op.end)))),
+    }
+    if from >= to {
+        return Error(Malformed)
+    }
+    if widen(op.stamp) > widen(t.clock) + 1 {
+        return Error(Ahead(t.clock))
+    }
+    if op.stamp > t.clock {
+        t.clock = op.stamp
+    }
+    match shadowing(t, op, from, to) {
+        Some(gone) => {
+            let kb = string.as_bytes(op.key)
+            let fresh = with_mark(t, gone, op)
+            let was = key_spans(t, t.marks, kb)
+            let now = key_spans(t, fresh, kb)
+            changes(t, mut out, t.marks, was, fresh, now, op.key)
+            t.marks = fresh
+        },
+        None => {},
+    }
+    Ok(())
+}
+
 // Consecutive kills that start where the previous one ended report as one `Deleted`.
-fn push_deleted(mut out: List[Edit], mark: u64, at: u64, at16: u64, count: u64, count16: u64) {
+fn push_deleted(mut out: List[Edit], base: u64, at: u64, at16: u64, count: u64, count16: u64) {
     let n = list.len(out)
     let mut grown: Option[(u64, u64)] = None
-    if n > mark {
+    if n > base {
         match out[n - 1] {
             Deleted(at: a0, at16: _, count: c0, count16: d0) => if a0 == at {
                 grown = Some((c0, d0))
@@ -366,6 +580,51 @@ pub fn read(t: Text, mut out: String, from: u64, to: u64) -> bool {
             true
         },
         None => false,
+    }
+}
+
+pub fn spans(t: Text, mut out: List[Span]) {
+    let n = piece_count(t.marks)
+    let mut all: List[(u64, u64, u64)] = list.new()
+    let mut g0: u64 = 0
+    while g0 < n {
+        let p = piece_at(t.marks, g0)
+        let mut g1 = g0 + 1
+        while g1 < n && same_key(t.marks, p, piece_at(t.marks, g1)) {
+            g1 += 1
+        }
+        let found = group_spans(t, t.marks, g0, g1)
+        let mut i: u64 = 0
+        while i < list.len(found) {
+            list.push(mut all, found[i])
+            i += 1
+        }
+        g0 = g1
+    }
+    // Pieces are sorted by key, so the winning piece's ordinal orders two keys at one `from`.
+    list.sort(mut all, fn(a: (u64, u64, u64), b: (u64, u64, u64)) -> Order {
+        let (af, _at, aw) = a
+        let (bf, _bt, bw) = b
+        if (af, aw) < (bf, bw) {
+            Less
+        } else if (af, aw) > (bf, bw) {
+            Greater
+        } else {
+            Equal
+        }
+    })
+    let mut i: u64 = 0
+    while i < list.len(all) {
+        let (from, to, w) = all[i]
+        let p = piece_at(t.marks, w)
+        let mut key = string.new()
+        match string.view_utf8(list.slice(t.marks, p.key_at, p.value_at)) {
+            Some(s) => string.push(mut key, s),
+            None => {},
+        }
+        list.push(mut out, Span(from, to, key, value: copy_of(list.slice(t.marks, p.value_at,
+            p.end_at))))
+        i += 1
     }
 }
 
@@ -467,11 +726,783 @@ pub fn locate(t: Text, x: Id) -> Presence {
     }
 }
 
-// ---- Verification ------------------------------------------------------------------------
-pub fn verify(t: Text) -> bool {
-    if list.len(t.marks) != 0 || t.clock != 0 {
+// ---- Anchors -----------------------------------------------------------------------------
+pub fn anchor(t: Text, at: u64, expand_toward: Expand) -> Option[Anchor] {
+    let total = len(t)
+    if at > total {
+        return None
+    }
+    let back = match expand_toward {
+        None => true,
+        Before => true,
+        After => false,
+        Both => false,
+    }
+    if back {
+        if at == 0 {
+            return Some(Start)
+        }
+        let (r, k, _c) = seek(t, at - 1)
+        let y = run_at(t.runs, r)
+        return Some(After(make_id(y.site, y.counter + k)))
+    }
+    if at == total {
+        return Some(End)
+    }
+    let (r, k, _c) = seek(t, at)
+    let y = run_at(t.runs, r)
+    Some(Before(make_id(y.site, y.counter + k)))
+}
+
+pub fn resolve(t: Text, a: Anchor) -> Option[u64] {
+    match a {
+        Start => Some(0),
+        End => Some(len(t)),
+        Before(x) => match find(t, x) {
+            Some((r, k)) => Some(live_before(t, r, k)),
+            None => None,
+        },
+        After(x) => match find(t, x) {
+            Some((r, k)) => Some(live_before(t, r, k + 1)),
+            None => None,
+        },
+    }
+}
+
+pub fn compare(t: Text, a: Anchor, b: Anchor) -> Option[Order] {
+    match (point(t, a), point(t, b)) {
+        (Some(x), Some(y)) => Some(if x < y {
+            Less
+        } else if x > y {
+            Greater
+        } else {
+            Equal
+        }),
+        _ => None,
+    }
+}
+
+// The live elements before element k of run r; a dead run's elements count for nothing.
+fn live_before(t: Text, r: u64, k: u64) -> u64 {
+    let c = before(t, r)
+    if run_at(t.runs, r).flags & DEAD == 0 {
+        c.scalars + k
+    } else {
+        c.scalars
+    }
+}
+
+// An anchor's place in the one order of anchor points (README "Anchor points"): `Start`,
+// then `Before(x)` and `After(x)` of each element in document order, then `End`. None when
+// the anchor's ID is absent.
+fn point(t: Text, a: Anchor) -> Option[u64] {
+    match a {
+        Start => Some(0),
+        End => Some(TOP),
+        Before(x) => match find(t, x) {
+            Some((r, k)) => Some(2 * slot(r, k)),
+            None => None,
+        },
+        After(x) => match find(t, x) {
+            Some((r, k)) => Some(2 * slot(r, k) + 1),
+            None => None,
+        },
+    }
+}
+
+fn anchor_id(a: Anchor) -> Option[Id] {
+    match a {
+        Before(x) => Some(x),
+        After(x) => Some(x),
+        _ => None,
+    }
+}
+
+// ---- Marks -------------------------------------------------------------------------------
+// The place for typed text among the tombstones of dead runs r0..r1, one visible gap, as the
+// number of tombstones before it. `After(t)` asks for a place right of tombstone t and
+// `Before(t)` for one left of it. The place is on the wrong side of the fewest fixed anchors
+// (a mark's start of kind `Before`, its end of kind `After`), then of the fewest others,
+// then the leftmost.
+fn gap_place(t: Text, r0: u64, r1: u64) -> u64 {
+    // One entry per anchor on the gap: its tombstone's ordinal from 1, times 4, plus 2 for
+    // `After` and 1 for fixed.
+    let mut asks: List[u64] = list.new()
+    let n = piece_count(t.marks)
+    let mut i: u64 = 0
+    while i < n {
+        let p = piece_at(t.marks, i)
+        ask(t, mut asks, r0, r1, p.start, true)
+        ask(t, mut asks, r0, r1, p.end, false)
+        i += 1
+    }
+    sort_words(mut asks)
+    // The first place is left of every tombstone: wrong for each `After`, right for each
+    // `Before`. Passing a tombstone turns its anchors over.
+    let mut fixed: u64 = 0
+    let mut other: u64 = 0
+    for x in asks {
+        if x & 3 == 3 {
+            fixed += 1
+        } else if x & 3 == 2 {
+            other += 1
+        }
+    }
+    let mut best = (fixed, other)
+    let mut chosen: u64 = 0
+    i = 0
+    while i < list.len(asks) {
+        let j = asks[i] / 4
+        while i < list.len(asks) && asks[i] / 4 == j {
+            let x = asks[i] & 3
+            if x == 3 {
+                fixed -= 1
+            } else if x == 2 {
+                other -= 1
+            } else if x == 1 {
+                fixed += 1
+            } else {
+                other += 1
+            }
+            i += 1
+        }
+        if (fixed, other) < best {
+            best = (fixed, other)
+            chosen = j
+        }
+    }
+    chosen
+}
+
+fn ask(t: Text, mut asks: List[u64], r0: u64, r1: u64, a: Anchor, starts: bool) {
+    let (x, side) = match a {
+        Before(x) => (Some(x), if starts {
+            1u64
+        } else {
+            0u64
+        }),
+        After(x) => (Some(x), if starts {
+            2u64
+        } else {
+            3u64
+        }),
+        _ => (None, 0u64),
+    }
+    match x {
+        Some(id) => match find(t, id) {
+            Some((r, k)) => if r >= r0 && r < r1 {
+                let mut j = k + 1
+                let mut q = r0
+                while q < r {
+                    j += run_at(t.runs, q).ids
+                    q += 1
+                }
+                list.push(mut asks, j * 4 + side)
+            },
+            None => {},
+        },
+        None => {},
+    }
+}
+
+// Which held pieces an accepted mark removes: those of its key with a lesser (stamp, site,
+// counter) that it encloses. None when a greater piece of its key encloses the mark, which
+// is then dropped. Enclosure compares anchor points, never resolved indexes.
+fn shadowing(t: Text, op: Mark, from: u64, to: u64) -> Option[List[bool]] {
+    let n = piece_count(t.marks)
+    let kb = string.as_bytes(op.key)
+    let rank = (op.stamp, op.id.site, op.id.counter)
+    let mut gone: List[bool] = list.new()
+    let mut i: u64 = 0
+    while i < n {
+        let p = piece_at(t.marks, i)
+        let mut lost = false
+        if list.compare_bytes(kb, list.slice(t.marks, p.key_at, p.value_at)) == Equal {
+            let s = option.unwrap(point(t, p.start))
+            let e = option.unwrap(point(t, p.end))
+            if (p.stamp, p.site, p.counter) > rank {
+                if s <= from && to <= e {
+                    return None
+                }
+            } else if from <= s && e <= to {
+                lost = true
+            }
+        }
+        list.push(mut gone, lost)
+        i += 1
+    }
+    Some(gone)
+}
+
+// `marks` without the pieces flagged in `gone` and with `op` at its sorted place.
+fn with_mark(t: Text, gone: List[bool], op: Mark) -> Bytes {
+    let n = piece_count(t.marks)
+    let mut b = Pieces(count: 0, records: list.new(), area: list.new())
+    let mut placed = false
+    let mut i: u64 = 0
+    while i < n {
+        let p = piece_at(t.marks, i)
+        if !placed && sorts_first(t.marks, p, op) {
+            add_mark(mut b, op)
+            placed = true
+        }
+        if !gone[i] {
+            add_piece(mut b, p, list.slice(t.marks, p.key_at, p.value_at), list.slice(t.marks,
+                p.value_at, p.end_at))
+        }
+        i += 1
+    }
+    if !placed {
+        add_mark(mut b, op)
+    }
+    let mut out: Bytes = list.new()
+    push_word(mut out, b.count)
+    list.append(mut out, b.records)
+    list.append(mut out, b.area)
+    out
+}
+
+fn sorts_first(marks: Bytes, p: Piece, op: Mark) -> bool {
+    match list.compare_bytes(string.as_bytes(op.key), list.slice(marks, p.key_at, p.value_at)) {
+        Less => true,
+        Greater => false,
+        Equal => {
+            let a = (op.stamp, op.id.site, op.id.counter)
+            let b = (p.stamp, p.site, p.counter)
+            a < b || (a == b && code(op.start) < code(p.start))
+        },
+    }
+}
+
+// An anchor as its record words: kind, site, counter.
+fn code(a: Anchor) -> (u32, u32, u32) {
+    match a {
+        Start => (AT_START, NO_SITE, 0),
+        Before(x) => (AT_BEFORE, x.site, x.counter),
+        After(x) => (AT_AFTER, x.site, x.counter),
+        End => (AT_END, NO_SITE, 0),
+    }
+}
+
+fn add_mark(mut b: Pieces, op: Mark) {
+    let none: Bytes = list.new()
+    let p = Piece(
+        site: op.id.site,
+        counter: op.id.counter,
+        stamp: op.stamp,
+        start: op.start,
+        end: op.end,
+        key_at: 0,
+        value_at: 0,
+        end_at: 0,
+        valued: op.value != None,
+    )
+    match op.value {
+        Some(v) => add_piece(mut b, p, string.as_bytes(op.key), v),
+        None => add_piece(mut b, p, string.as_bytes(op.key), none),
+    }
+}
+
+fn add_piece(mut b: Pieces, p: Piece, key: Bytes, value: Bytes) {
+    list.put_word_le(mut b.records, p.site)
+    list.put_word_le(mut b.records, p.counter)
+    list.put_word_le(mut b.records, p.stamp)
+    put_anchor(mut b.records, p.start)
+    put_anchor(mut b.records, p.end)
+    push_word(mut b.records, list.len(b.area))
+    list.append(mut b.area, key)
+    push_word(mut b.records, list.len(b.area))
+    list.append(mut b.area, value)
+    push_word(mut b.records, list.len(b.area))
+    push_word(mut b.records, if p.valued {
+        1
+    } else {
+        0
+    })
+    b.count += 1
+}
+
+fn put_anchor(mut out: Bytes, a: Anchor) {
+    let (kind, site, counter) = code(a)
+    list.put_word_le(mut out, kind)
+    list.put_word_le(mut out, site)
+    list.put_word_le(mut out, counter)
+}
+
+fn piece_count(marks: Bytes) -> u64 {
+    if list.len(marks) == 0 {
+        0
+    } else {
+        word(marks, 0)
+    }
+}
+
+fn piece_at(marks: Bytes, i: u64) -> Piece {
+    let at = 4 + i * PIECE
+    let area = 4 + piece_count(marks) * PIECE
+    let site: u32 = list.word_le(marks, at)
+    let counter: u32 = list.word_le(marks, at + 4)
+    let stamp: u32 = list.word_le(marks, at + 8)
+    Piece(
+        site,
+        counter,
+        stamp,
+        start: anchor_at(marks, at + 12),
+        end: anchor_at(marks, at + 24),
+        key_at: area + word(marks, at + 36),
+        value_at: area + word(marks, at + 40),
+        end_at: area + word(marks, at + 44),
+        valued: word(marks, at + 48) == 1,
+    )
+}
+
+fn anchor_at(b: Bytes, at: u64) -> Anchor {
+    let kind: u32 = list.word_le(b, at)
+    let site: u32 = list.word_le(b, at + 4)
+    let counter: u32 = list.word_le(b, at + 8)
+    if kind == AT_START {
+        Start
+    } else if kind == AT_BEFORE {
+        Before(Id(site, counter))
+    } else if kind == AT_AFTER {
+        After(Id(site, counter))
+    } else {
+        End
+    }
+}
+
+fn holds_mark(t: Text, site: u32, counter: u32) -> bool {
+    let n = piece_count(t.marks)
+    let mut i: u64 = 0
+    while i < n {
+        let p = piece_at(t.marks, i)
+        if p.site == site && p.counter == counter {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn same_key(marks: Bytes, a: Piece, b: Piece) -> bool {
+    list.compare_bytes(list.slice(marks, a.key_at, a.value_at), list.slice(marks, b.key_at,
+        b.value_at)) == Equal
+}
+
+// Both absent, or both present with the same bytes.
+fn same_value(x: Bytes, a: Piece, y: Bytes, b: Piece) -> bool {
+    a.valued == b.valued && list.compare_bytes(list.slice(x, a.value_at, a.end_at), list.slice(y,
+        b.value_at, b.end_at)) == Equal
+}
+
+// A held piece with the mark's stamp, key, value and anchors.
+fn same_piece(marks: Bytes, p: Piece, op: Mark) -> bool {
+    if p.stamp != op.stamp || code(p.start) != code(op.start) || code(p.end) != code(op.end) {
         return false
     }
+    if list.compare_bytes(string.as_bytes(op.key), list.slice(marks, p.key_at, p.value_at)) !=
+        Equal {
+        return false
+    }
+    match op.value {
+        Some(v) => p.valued && list.compare_bytes(v, list.slice(marks, p.value_at, p.end_at)) ==
+            Equal,
+        None => !p.valued,
+    }
+}
+
+// The visible ranges on which a value of the key wins, in order, each with a piece that
+// wins there.
+fn key_spans(t: Text, marks: Bytes, kb: Bytes) -> List[(u64, u64, u64)] {
+    let n = piece_count(marks)
+    let mut g0: u64 = 0
+    while g0 < n {
+        let p = piece_at(marks, g0)
+        if list.compare_bytes(kb, list.slice(marks, p.key_at, p.value_at)) == Equal {
+            break
+        }
+        g0 += 1
+    }
+    let mut g1 = g0
+    while g1 < n {
+        let p = piece_at(marks, g1)
+        if list.compare_bytes(kb, list.slice(marks, p.key_at, p.value_at)) != Equal {
+            break
+        }
+        g1 += 1
+    }
+    group_spans(t, marks, g0, g1)
+}
+
+// The same for the pieces g0..g1, which are all the pieces of one key. They are in ascending
+// (stamp, site, counter), so the last piece that covers a range wins it. Ranges are painted
+// from the last piece down, and `next` skips what is already painted. Adjacent ranges with
+// equal values come out as one.
+fn group_spans(t: Text, marks: Bytes, g0: u64, g1: u64) -> List[(u64, u64, u64)] {
+    let mut edges: List[u64] = list.new()
+    let mut i = g0
+    while i < g1 {
+        let p = piece_at(marks, i)
+        list.push(mut edges, option.unwrap(resolve(t, p.start)))
+        list.push(mut edges, option.unwrap(resolve(t, p.end)))
+        i += 1
+    }
+    let mut bounds: List[u64] = list.new()
+    list.extend(mut bounds, edges)
+    sort_words(mut bounds)
+    list.dedup(mut bounds)
+    let m = list.len(bounds)
+    let mut owner: List[u64] = list.new()
+    let mut next: List[u64] = list.new()
+    let mut x: u64 = 0
+    while x < m {
+        list.push(mut owner, 0)
+        list.push(mut next, x)
+        x += 1
+    }
+    i = g1
+    while i > g0 {
+        i -= 1
+        let hi = lower(bounds, edges[(i - g0) * 2 + 1])
+        x = unpainted(mut next, lower(bounds, edges[(i - g0) * 2]))
+        while x < hi {
+            let _ = list.set(mut owner, x, i + 1)
+            let _ = list.set(mut next, x, x + 1)
+            x = unpainted(mut next, x + 1)
+        }
+    }
+    let mut out: List[(u64, u64, u64)] = list.new()
+    x = 0
+    while x + 1 < m {
+        if owner[x] > 0 && piece_at(marks, owner[x] - 1).valued {
+            let w = owner[x] - 1
+            let k = list.len(out)
+            let mut joined = false
+            if k > 0 {
+                let (f0, t0, w0) = out[k - 1]
+                if t0 == bounds[x] && same_value(marks, piece_at(marks, w0), marks, piece_at(marks,
+                    w)) {
+                    let _ = list.set(mut out, k - 1, (f0, bounds[x + 1], w0))
+                    joined = true
+                }
+            }
+            if !joined {
+                list.push(mut out, (bounds[x], bounds[x + 1], w))
+            }
+        }
+        x += 1
+    }
+    out
+}
+
+// The first unpainted range at or after x, with the path to it shortened.
+fn unpainted(mut next: List[u64], x: u64) -> u64 {
+    let mut root = x
+    while next[root] != root {
+        root = next[root]
+    }
+    let mut y = x
+    while next[y] != y {
+        let z = next[y]
+        let _ = list.set(mut next, y, root)
+        y = z
+    }
+    root
+}
+
+// One `Marked` per maximal visible range on which the key's winning value differs between
+// two `marks` columns.
+fn changes(t: Text, mut out: List[Edit], old: Bytes, was: List[(u64, u64, u64)], fresh: Bytes,
+    now: List[(u64, u64, u64)], key: String) {
+    let mut bounds: List[u64] = list.new()
+    let mut i: u64 = 0
+    while i < list.len(was) {
+        let (a, b, _w) = was[i]
+        list.push(mut bounds, a)
+        list.push(mut bounds, b)
+        i += 1
+    }
+    i = 0
+    while i < list.len(now) {
+        let (a, b, _w) = now[i]
+        list.push(mut bounds, a)
+        list.push(mut bounds, b)
+        i += 1
+    }
+    sort_words(mut bounds)
+    list.dedup(mut bounds)
+    i = 0
+    let mut j: u64 = 0
+    let mut from: u64 = 0
+    let mut to: u64 = 0
+    let mut x: u64 = 0
+    while x + 1 < list.len(bounds) {
+        let lo = bounds[x]
+        while i < list.len(was) && ends(was[i]) <= lo {
+            i += 1
+        }
+        while j < list.len(now) && ends(now[j]) <= lo {
+            j += 1
+        }
+        let a = i < list.len(was) && begins(was[i]) <= lo
+        let b = j < list.len(now) && begins(now[j]) <= lo
+        let differs = if a && b {
+            !same_value(old, piece_at(old, winner(was[i])), fresh, piece_at(fresh, winner(now[j])))
+        } else {
+            a != b
+        }
+        if differs {
+            if to > from && to == lo {
+                to = bounds[x + 1]
+            } else {
+                push_marked(t, mut out, from, to, key)
+                from = lo
+                to = bounds[x + 1]
+            }
+        }
+        x += 1
+    }
+    push_marked(t, mut out, from, to, key)
+}
+
+fn push_marked(t: Text, mut out: List[Edit], from: u64, to: u64, key: String) {
+    if to > from {
+        list.push(mut out, Marked(from, to, from16: option.unwrap(to16(t, from)),
+            to16: option.unwrap(to16(t, to)), key: string.from(key)))
+    }
+}
+
+fn begins(s: (u64, u64, u64)) -> u64 {
+    let (a, _b, _w) = s
+    a
+}
+
+fn ends(s: (u64, u64, u64)) -> u64 {
+    let (_a, b, _w) = s
+    b
+}
+
+fn winner(s: (u64, u64, u64)) -> u64 {
+    let (_a, _b, w) = s
+    w
+}
+
+// The `marks` invariants (README "Layout").
+fn marks_ok(t: Text) -> bool {
+    let size = list.len(t.marks)
+    if size == 0 {
+        return true
+    }
+    if size < 4 {
+        return false
+    }
+    let n = word(t.marks, 0)
+    if n == 0 || (size - 4) / PIECE < n {
+        return false
+    }
+    let room = size - 4 - n * PIECE
+    let mut from: List[u64] = list.new()
+    let mut to: List[u64] = list.new()
+    let mut filled: u64 = 0
+    let mut i: u64 = 0
+    while i < n {
+        let at = 4 + i * PIECE
+        let key_at = word(t.marks, at + 36)
+        let value_at = word(t.marks, at + 40)
+        let end_at = word(t.marks, at + 44)
+        let flag = word(t.marks, at + 48)
+        if key_at != filled || value_at < key_at || end_at < value_at || end_at > room || flag > 1 {
+            return false
+        }
+        if flag == 0 && end_at != value_at {
+            return false
+        }
+        filled = end_at
+        if !anchor_ok(t.marks, at + 12) || !anchor_ok(t.marks, at + 24) {
+            return false
+        }
+        let p = piece_at(t.marks, i)
+        if p.site == NO_SITE || widen(p.counter) == LAST_COUNTER || p.stamp == 0 || p.stamp >
+            t.clock {
+            return false
+        }
+        if !string.is_utf8(list.slice(t.marks, p.key_at, p.value_at)) {
+            return false
+        }
+        match (point(t, p.start), point(t, p.end)) {
+            (Some(s), Some(e)) => {
+                if s >= e {
+                    return false
+                }
+                list.push(mut from, s)
+                list.push(mut to, e)
+            },
+            _ => return false,
+        }
+        if i > 0 && !in_order(t.marks, piece_at(t.marks, i - 1), p) {
+            return false
+        }
+        i += 1
+    }
+    if filled != room {
+        return false
+    }
+    let mut g0: u64 = 0
+    while g0 < n {
+        let p = piece_at(t.marks, g0)
+        let mut g1 = g0 + 1
+        while g1 < n && same_key(t.marks, p, piece_at(t.marks, g1)) {
+            g1 += 1
+        }
+        if !group_ok(t.marks, from, to, g0, g1) {
+            return false
+        }
+        g0 = g1
+    }
+    true
+}
+
+// A stored anchor is `Start` or `End` with the absent ID words, or a side of a real site.
+fn anchor_ok(marks: Bytes, at: u64) -> bool {
+    let kind: u32 = list.word_le(marks, at)
+    let site: u32 = list.word_le(marks, at + 4)
+    if kind == AT_START || kind == AT_END {
+        site == NO_SITE && word(marks, at + 8) == 0
+    } else {
+        kind <= AT_END && site != NO_SITE
+    }
+}
+
+// Strictly ascending (key, stamp, site, counter, start).
+fn in_order(marks: Bytes, a: Piece, b: Piece) -> bool {
+    match list.compare_bytes(list.slice(marks, a.key_at, a.value_at), list.slice(marks, b.key_at,
+        b.value_at)) {
+        Less => true,
+        Greater => false,
+        Equal => {
+            let x = (a.stamp, a.site, a.counter)
+            let y = (b.stamp, b.site, b.counter)
+            x < y || (x == y && code(a.start) < code(b.start))
+        },
+    }
+}
+
+// The pieces g0..g1 of one key: none is enclosed by a piece with a greater (stamp, site,
+// counter), and pieces of one mark ID share a value and do not overlap. `from` and `to` hold
+// every piece's anchor points. Pieces are visited from the greatest mark down; `peak` keeps,
+// for each rank of start point, the furthest end among the greater marks seen so far.
+fn group_ok(marks: Bytes, from: List[u64], to: List[u64], g0: u64, g1: u64) -> bool {
+    let mut starts: List[u64] = list.new()
+    let mut i = g0
+    while i < g1 {
+        list.push(mut starts, from[i])
+        i += 1
+    }
+    sort_words(mut starts)
+    list.dedup(mut starts)
+    let mut peak: List[u64] = list.new()
+    i = 0
+    while i <= list.len(starts) {
+        list.push(mut peak, 0)
+        i += 1
+    }
+    let mut hi = g1
+    while hi > g0 {
+        let last = piece_at(marks, hi - 1)
+        let mut lo = hi - 1
+        while lo > g0 && same_mark(piece_at(marks, lo - 1), last) {
+            lo -= 1
+        }
+        let mut own: List[(u64, u64)] = list.new()
+        i = lo
+        while i < hi {
+            // The furthest end among greater marks that start at or before this piece.
+            let mut x = lower(starts, from[i]) + 1
+            while x > 0 {
+                if peak[x] >= to[i] {
+                    return false
+                }
+                x = x & (x - 1)
+            }
+            if !same_value(marks, piece_at(marks, i), marks, last) {
+                return false
+            }
+            list.push(mut own, (from[i], to[i]))
+            i += 1
+        }
+        list.sort(mut own, fn(a: (u64, u64), b: (u64, u64)) -> Order {
+            if a < b {
+                Less
+            } else if a > b {
+                Greater
+            } else {
+                Equal
+            }
+        })
+        i = 1
+        while i < list.len(own) {
+            let (_s0, e0) = own[i - 1]
+            let (s1, _e1) = own[i]
+            if e0 > s1 {
+                return false
+            }
+            i += 1
+        }
+        i = lo
+        while i < hi {
+            let mut x = lower(starts, from[i]) + 1
+            while x < list.len(peak) {
+                if peak[x] < to[i] {
+                    let _ = list.set(mut peak, x, to[i])
+                }
+                x += x - (x & (x - 1))
+            }
+            i += 1
+        }
+        hi = lo
+    }
+    true
+}
+
+fn same_mark(a: Piece, b: Piece) -> bool {
+    a.site == b.site && a.counter == b.counter && a.stamp == b.stamp
+}
+
+// The first index of ascending `xs` whose value is not below `v`.
+fn lower(xs: List[u64], v: u64) -> u64 {
+    let mut lo: u64 = 0
+    let mut hi = list.len(xs)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if xs[mid] < v {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+fn sort_words(mut xs: List[u64]) {
+    list.sort(mut xs, fn(a: u64, b: u64) -> Order {
+        if a < b {
+            Less
+        } else if a > b {
+            Greater
+        } else {
+            Equal
+        }
+    })
+}
+
+fn copy_of(b: Bytes) -> Bytes {
+    let mut out: Bytes = list.new()
+    list.append(mut out, b)
+    out
+}
+
+// ---- Verification ------------------------------------------------------------------------
+pub fn verify(t: Text) -> bool {
     if list.len(t.runs) % RUN != 0 || list.len(t.index) % IDX != 0 || list.len(t.sums) % SUM != 0 {
         return false
     }
@@ -566,7 +1597,7 @@ pub fn verify(t: Text) -> bool {
         if y.flags & SETTLED == 0 {
             match y.left {
                 Some(l) => match find(t, l) {
-                    Some((lr, lk)) => if key(lr, lk) >= key(r, 0) {
+                    Some((lr, lk)) => if slot(lr, lk) >= slot(r, 0) {
                         return false
                     },
                     None => return false,
@@ -575,7 +1606,7 @@ pub fn verify(t: Text) -> bool {
             }
             match y.right {
                 Some(rid) => match find(t, rid) {
-                    Some((rr, rk)) => if key(rr, rk) <= key(r, y.ids - 1) {
+                    Some((rr, rk)) => if slot(rr, rk) <= slot(r, y.ids - 1) {
                         return false
                     },
                     None => return false,
@@ -585,7 +1616,7 @@ pub fn verify(t: Text) -> bool {
         }
         r += 1
     }
-    true
+    marks_ok(t)
 }
 
 // An origin word pair is an ID, or the absent marker (reserved site, counter zero).
@@ -598,14 +1629,14 @@ fn origin_ok(runs: Bytes, at: u64) -> bool {
 // The Fugue order rule over the elements strictly between the origins (README "Order").
 fn place(t: Text, site: u32, left: Option[Id], right: Option[Id]) -> (u64, u64) {
     let nr = run_count(t)
-    let stop = key(nr, 0)
+    let stop = slot(nr, 0)
     let mut r: u64 = 0
     let mut k: u64 = 0
     let mut lk: u64 = 0
     match left {
         Some(l) => {
             let (lr, lo) = option.unwrap(find(t, l))
-            lk = key(lr, lo)
+            lk = slot(lr, lo)
             if lo + 1 < run_at(t.runs, lr).ids {
                 r = lr
                 k = lo + 1
@@ -619,16 +1650,16 @@ fn place(t: Text, site: u32, left: Option[Id], right: Option[Id]) -> (u64, u64) 
     match right {
         Some(rid) => {
             let (rr, ro) = option.unwrap(find(t, rid))
-            end = key(rr, ro)
+            end = slot(rr, ro)
         },
         None => {},
     }
     let mine = right_parent(t, left, right, stop)
     let mut dest = (r, k)
     let mut scanning = false
-    while key(r, k) < end {
+    while slot(r, k) < end {
         let y = run_at(t.runs, r)
-        let ol = key_of(t, elem_left(y, k))
+        let ol = slot_of(t, elem_left(y, k))
         if ol < lk {
             break
         }
@@ -641,7 +1672,7 @@ fn place(t: Text, site: u32, left: Option[Id], right: Option[Id]) -> (u64, u64) 
         }
         // Later elements of this run have the previous element as left origin, which lies
         // after the left origin: they neither stop the scan nor change `scanning`.
-        if end < key(r + 1, 0) {
+        if end < slot(r + 1, 0) {
             k = end % ROW
         } else {
             r += 1
@@ -663,7 +1694,7 @@ fn right_parent(t: Text, left: Option[Id], right: Option[Id], stop: u64) -> u64 
             Some((r, k)) => {
                 let y = run_at(t.runs, r)
                 if y.flags & SETTLED == 0 && same(elem_left(y, k), left) {
-                    key(r, k)
+                    slot(r, k)
                 } else {
                     stop
                 }
@@ -672,15 +1703,15 @@ fn right_parent(t: Text, left: Option[Id], right: Option[Id], stop: u64) -> u64 
     }
 }
 
-fn key(r: u64, k: u64) -> u64 {
+fn slot(r: u64, k: u64) -> u64 {
     (r + 1) * ROW + k
 }
 
-fn key_of(t: Text, x: Option[Id]) -> u64 {
+fn slot_of(t: Text, x: Option[Id]) -> u64 {
     match x {
         None => 0,
         Some(i) => match find(t, i) {
-            Some((r, k)) => key(r, k),
+            Some((r, k)) => slot(r, k),
             None => 0,
         },
     }

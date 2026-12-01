@@ -9,7 +9,8 @@ pub type Refusal: codec = Stale(u64) | Missing(crdt.Id) | Ahead(u32) | Malformed
 pub type Outcome: codec = Authored | Applied(List[crdt.Edit]) | Refused(Refusal)
 
 pub type Step: codec = Typing(replica: u32, at: u64, text: String) | Erasing(replica: u32, at: u64,
-    count: u64) | Delivery(replica: u32, op: u32) | Restamped(replica: u32, op: u32) | Stretched(
+    count: u64) | Marking(replica: u32, from: u64, to: u64, key: String, value: Option[Bytes],
+    expand: u32) | Delivery(replica: u32, op: u32) | Restamped(replica: u32, op: u32) | Stretched(
     replica: u32, op: u32)
 
 pub type Trace: codec {
@@ -21,7 +22,8 @@ pub type Trace: codec {
 pub type Replay: codec {
     outcomes: List[Outcome],
     log: List[crdt.Op],
-    texts: List[crdt.Text]
+    texts: List[crdt.Text],
+    spans: List[List[crdt.Span]]
 }
 
 // One element of a `Text`, read from its encoded `runs` column.
@@ -82,6 +84,20 @@ pub fn run(tr: Trace) -> Replay {
                     Error(e) => list.push(mut outcomes, Refused(edit_refusal(e))),
                 }
             },
+            Marking(replica: r, from: from, to: to, key: key, value: value, expand: e) => {
+                let ri: u64 = int.widen(r)
+                let mut ops: List[crdt.Op] = list.new()
+                match crdt.mark(mut texts[ri], mut authors[ri], mut ops, from, to, key, value,
+                    expansion(e)) {
+                    Ok(()) => {
+                        for op in ops {
+                            list.push(mut log, dup(op))
+                        }
+                        list.push(mut outcomes, Authored)
+                    },
+                    Error(e2) => list.push(mut outcomes, Refused(edit_refusal(e2))),
+                }
+            },
             Delivery(replica: r, op: k) => {
                 let o = deliver(mut texts[widen(r)], log[widen(k)])
                 list.push(mut outcomes, take o)
@@ -96,7 +112,26 @@ pub fn run(tr: Trace) -> Replay {
             },
         }
     }
-    Replay(outcomes, log, texts)
+    let mut spans: List[List[crdt.Span]] = list.new()
+    for t in texts {
+        let mut found: List[crdt.Span] = list.new()
+        crdt.spans(t, mut found)
+        list.push(mut spans, take found)
+    }
+    Replay(outcomes, log, texts, spans)
+}
+
+// `Expand` by number: 0 `None`, 1 `Before`, 2 `After`, anything else `Both`.
+pub fn expansion(e: u32) -> crdt.Expand {
+    if e == 0 {
+        None
+    } else if e == 1 {
+        Before
+    } else if e == 2 {
+        After
+    } else {
+        Both
+    }
 }
 
 fn deliver(mut t: crdt.Text, op: crdt.Op) -> Outcome {
@@ -124,27 +159,44 @@ fn widen(x: u32) -> u64 {
 }
 
 pub fn dup(op: crdt.Op) -> crdt.Op {
-    match op {
-        Insert(x) => Insert(crdt.Insert(epoch: x.epoch, id: x.id, left: x.left, right: x.right,
-            text: string.from(x.text))),
-        Delete(x) => {
-            let mut spans: List[crdt.IdSpan] = list.new()
-            list.extend(mut spans, x.spans)
-            Delete(crdt.Delete(epoch: x.epoch, spans))
-        },
-    }
+    in_epoch(op, 0)
 }
 
 // The op as if authored in the next epoch.
 pub fn restamp(op: crdt.Op) -> crdt.Op {
+    in_epoch(op, 1)
+}
+
+// A copy of the op with its epoch moved on by `later`.
+fn in_epoch(op: crdt.Op, later: u64) -> crdt.Op {
     match op {
-        Insert(x) => Insert(crdt.Insert(epoch: x.epoch + 1, id: x.id, left: x.left, right: x.right,
-            text: string.from(x.text))),
+        Insert(x) => Insert(crdt.Insert(epoch: x.epoch + later, id: x.id, left: x.left,
+            right: x.right, text: string.from(x.text))),
         Delete(x) => {
             let mut spans: List[crdt.IdSpan] = list.new()
             list.extend(mut spans, x.spans)
-            Delete(crdt.Delete(epoch: x.epoch + 1, spans))
+            Delete(crdt.Delete(epoch: x.epoch + later, spans))
         },
+        Mark(x) => Mark(crdt.Mark(
+            epoch: x.epoch + later,
+            id: x.id,
+            stamp: x.stamp,
+            key: string.from(x.key),
+            value: value_copy(x.value),
+            start: x.start,
+            end: x.end,
+        )),
+    }
+}
+
+pub fn value_copy(v: Option[Bytes]) -> Option[Bytes] {
+    match v {
+        Some(b) => {
+            let mut out: Bytes = list.new()
+            list.append(mut out, b)
+            Some(out)
+        },
+        None => None,
     }
 }
 
@@ -156,7 +208,24 @@ pub fn stretch(op: crdt.Op) -> crdt.Op {
             string.push(mut s, "x")
             Insert(crdt.Insert(epoch: x.epoch, id: x.id, left: x.left, right: x.right, text: s))
         },
-        Delete(_) => dup(op),
+        _ => dup(op),
+    }
+}
+
+// The text with its clock replaced, through the documented column layout.
+pub fn with_clock(t: crdt.Text, clock: u32) -> Option[crdt.Text] {
+    let cc: std.codec.Codec[Columns] = std.codec.of()
+    let tc: std.codec.Codec[crdt.Text] = std.codec.of()
+    match std.codec.decode(cc, encoded(t)) {
+        Ok(c) => {
+            let Columns(epoch, runs, text, index, sums, marks, ..) = c
+            match std.codec.decode(tc, encoded(Columns(epoch, clock, runs, text, index, sums,
+                marks))) {
+                Ok(out) => Some(out),
+                Error(_) => None,
+            }
+        },
+        Error(_) => None,
     }
 }
 

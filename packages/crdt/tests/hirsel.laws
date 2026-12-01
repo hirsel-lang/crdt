@@ -1,7 +1,12 @@
 hirsel.laws 1
-local/crdt_laws@1/converge/figure_4_left_child_of_a_descendant_right_origin src=dfd6c4c3228b1809 sig=5aa3f7cf96e50ddd run=a3d01b96a26b426e bug=- oracle=- rows=pending
-local/crdt_laws@1/converge/figure_5_shopping_lists_do_not_interleave src=273e53fa18e9751a sig=5aa3f7cf96e50ddd run=a3d01b96a26b426e bug=- oracle=- rows=pending
-local/crdt_laws@1/converge/figure_6_backward_insert_stays_after_its_left_origin src=938693222c60bb93 sig=5aa3f7cf96e50ddd run=a3d01b96a26b426e bug=- oracle=- rows=pending
-local/crdt_laws@1/converge/figure_7_concurrent_right_children_order_by_id src=0a92c1e9f49c9fe2 sig=5aa3f7cf96e50ddd run=a3d01b96a26b426e bug=- oracle=- rows=pending
-local/crdt_laws@1/converge/figure_7_site_3_separates_fugue_from_fuguemax src=ce2d15ecbe7beb27 sig=5aa3f7cf96e50ddd run=a3d01b96a26b426e bug=- oracle=- rows=pending
-local/crdt_laws@1/converge/generated_traces_converge_to_the_fugue_model src=e48398121ab4db9a sig=7e32f2b154473688 run=a3d01b96a26b426e bug=- oracle=- rows=pending
+local/crdt_laws@1/converge/an_earlier_mark_that_reaches_further_still_wins_there src=0b899acac2900143 sig=5deb69a2a75f9367 run=a3d01b96a26b426e bug=- oracle=- rows=pending
+local/crdt_laws@1/converge/figure_4_left_child_of_a_descendant_right_origin src=d5db3e5f1cbd9b0e sig=6f90239f277c6686 run=a3d01b96a26b426e bug=- oracle=- rows=pending
+local/crdt_laws@1/converge/figure_5_shopping_lists_do_not_interleave src=6782ecdb14a9d91a sig=6f90239f277c6686 run=a3d01b96a26b426e bug=- oracle=- rows=pending
+local/crdt_laws@1/converge/figure_6_backward_insert_stays_after_its_left_origin src=7ac4e6c2616cac96 sig=6f90239f277c6686 run=a3d01b96a26b426e bug=- oracle=- rows=pending
+local/crdt_laws@1/converge/figure_7_concurrent_right_children_order_by_id src=4ad507f9cff5e4c7 sig=6f90239f277c6686 run=a3d01b96a26b426e bug=- oracle=- rows=pending
+local/crdt_laws@1/converge/figure_7_site_3_separates_fugue_from_fuguemax src=44cc7a6d248318b6 sig=6f90239f277c6686 run=a3d01b96a26b426e bug=- oracle=- rows=pending
+local/crdt_laws@1/converge/generated_traces_converge_to_the_fugue_model src=5553986f2b26428e sig=c3b980a5a9d11c76 run=a3d01b96a26b426e bug=- oracle=- rows=pending
+local/crdt_laws@1/converge/mark_refuses_when_the_clock_is_exhausted src=cf498de942d3e23d sig=2a3c8bda86858262 run=a3d01b96a26b426e bug=- oracle=- rows=pending
+local/crdt_laws@1/converge/text_typed_at_the_deleted_end_of_a_link_stays_outside src=114f7251cdfbe1ae sig=5deb69a2a75f9367 run=a3d01b96a26b426e bug=- oracle=- rows=pending
+local/crdt_laws@1/converge/text_typed_at_the_deleted_end_of_growing_bold_goes_inside src=5ddb468d8de4853a sig=5deb69a2a75f9367 run=a3d01b96a26b426e bug=- oracle=- rows=pending
+local/crdt_laws@1/converge/text_typed_at_the_deleted_start_of_a_growing_mark_goes_inside src=538e1c8a444ce7cb sig=5deb69a2a75f9367 run=a3d01b96a26b426e bug=- oracle=- rows=pending

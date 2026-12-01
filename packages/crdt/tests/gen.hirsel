@@ -1,9 +1,12 @@
 // The `converge` generator, and the model's run of a trace.
 //
-// A case has 2 to 4 authoring replicas that type (strings with non-BMP scalars), erase and
-// exchange ops at random, so concurrent inserts into one gap occur. It probes `apply` with
-// redeliveries, ops from another epoch, ops ahead of their dependencies and inserts that
-// claim one ID more than they were authored with. Then every authoring replica receives
+// A case has 2 to 4 authoring replicas that type (strings with non-BMP scalars), erase, mark
+// (all four `Expand` values, three values and the clearing `None`, two keys) and exchange ops
+// at random, so concurrent inserts into one gap, deletes of concurrently marked text and
+// overlapping concurrent marks occur. Typing and erasing often aim at a mark's edge. It
+// probes `apply` with redeliveries, ops from another epoch, ops ahead of their dependencies
+// (a mark ahead of its author's marks included) and inserts that claim one ID more than they
+// were authored with. Then every authoring replica receives
 // the whole log, and fresh replicas receive it in random causal orders and in every
 // site-priority order.
 pub type Expect {
@@ -128,6 +131,21 @@ fn perform(mut w: World, take s: trace.Step) {
                 list.push(mut w.outcomes, Authored)
             }
         },
+        Marking(replica: r32, from: from, to: to, key: key, value: value, expand: e) => {
+            let r: u64 = int.widen(r32)
+            if from > to || to > list.len(model.live(w.models[r])) {
+                list.push(mut w.outcomes, Refused(Range))
+            } else {
+                if from < to {
+                    let op = model.mark_text(mut w.models[r], r32 + 1, w.counters[r], from, to, key,
+                        value, trace.expansion(e))
+                    let c: u64 = int.widen(w.counters[r])
+                    let _ = list.set(mut w.counters, r, int.narrow(c + 1))
+                    record(mut w, r, take op)
+                }
+                list.push(mut w.outcomes, Authored)
+            }
+        },
         Delivery(replica: r32, op: k32) => {
             let r: u64 = int.widen(r32)
             let k: u64 = int.widen(k32)
@@ -173,6 +191,8 @@ fn copy_step(s: trace.Step) -> trace.Step {
     match s {
         Typing(replica: r, at: at, text: x) => Typing(replica: r, at, text: string.from(x)),
         Erasing(replica: r, at: at, count: n) => Erasing(replica: r, at, count: n),
+        Marking(replica: r, from: from, to: to, key: key, value: value, expand: e) => Marking(
+            replica: r, from, to, key: string.from(key), value: trace.value_copy(value), expand: e),
         Delivery(replica: r, op: k) => Delivery(replica: r, op: k),
         Restamped(replica: r, op: k) => Restamped(replica: r, op: k),
         Stretched(replica: r, op: k) => Stretched(replica: r, op: k),
@@ -185,15 +205,17 @@ pub fn generate(seed: u64) -> Case {
     let sites = 2 + std.rand.below(mut g, 3)
     let at_epoch = 1 + std.rand.below(mut g, 1000)
     let mut w = world(at_epoch, sites)
-    let rounds = 10 + std.rand.below(mut g, 50)
+    let rounds = 15 + std.rand.below(mut g, 65)
     let mut i: u64 = 0
     while i < rounds {
         let r = std.rand.below(mut g, sites)
         let roll = std.rand.below(mut g, 100)
-        if roll < 40 {
+        if roll < 30 {
             typing(mut w, mut g, r)
-        } else if roll < 55 {
+        } else if roll < 42 {
             erasing(mut w, mut g, r)
+        } else if roll < 58 {
+            marking(mut w, mut g, r)
         } else if roll < 85 {
             let _ = deliver_random(mut w, mut g, r)
         } else if roll < 90 {
@@ -239,7 +261,13 @@ pub fn generate(seed: u64) -> Case {
 
 fn typing(mut w: World, mut g: std.rand.Pcg, r: u64) {
     let total = list.len(model.live(w.models[r]))
-    let at = std.rand.below(mut g, total + 1)
+    let mut at = std.rand.below(mut g, total + 1)
+    // Often at the edge of a mark, where its `Expand` decides, and where a deleted edge has
+    // left anchors on the gap's tombstones.
+    let edges = model.edges(w.models[r])
+    if list.len(edges) > 0 && std.rand.below(mut g, 5) < 2 {
+        at = edges[std.rand.below(mut g, list.len(edges))]
+    }
     let mut n = 1 + std.rand.below(mut g, 4)
     if std.rand.below(mut g, 10) == 0 {
         n = 1 + std.rand.below(mut g, 12)
@@ -258,7 +286,17 @@ fn erasing(mut w: World, mut g: std.rand.Pcg, r: u64) {
     if total == 0 {
         return
     }
-    let at = std.rand.below(mut g, total)
+    let mut at = std.rand.below(mut g, total)
+    // Often the scalar on one side of a mark edge, so the edge comes to rest on a tombstone.
+    let edges = model.edges(w.models[r])
+    if list.len(edges) > 0 && std.rand.below(mut g, 5) < 2 {
+        let e = edges[std.rand.below(mut g, list.len(edges))]
+        at = if e > 0 && (e == total || std.rand.below(mut g, 2) == 0) {
+            e - 1
+        } else {
+            e
+        }
+    }
     let most = if total - at < 4 {
         total - at
     } else {
@@ -268,12 +306,64 @@ fn erasing(mut w: World, mut g: std.rand.Pcg, r: u64) {
     perform(mut w, Erasing(replica: int.narrow(r), at, count: n))
 }
 
+// A mark over a random range, or over the range of a mark the replica holds, so that marks
+// of one key with different `Expand` share an edge. Two keys, three values and the clearing
+// `None`.
+fn marking(mut w: World, mut g: std.rand.Pcg, r: u64) {
+    let total = list.len(model.live(w.models[r]))
+    if total == 0 {
+        return
+    }
+    let mut from = std.rand.below(mut g, total)
+    let mut to = from + 1 + std.rand.below(mut g, if total - from < 6 {
+        total - from
+    } else {
+        6
+    })
+    let mut key = if std.rand.below(mut g, 2) == 0 {
+        "b"
+    } else {
+        "link"
+    }
+    let held = list.len(w.models[r].marks)
+    if held > 0 && std.rand.below(mut g, 3) == 0 {
+        let h = w.models[r].marks[std.rand.below(mut g, held)]
+        let a = option.unwrap(model.resolve(w.models[r], h.start))
+        let b = option.unwrap(model.resolve(w.models[r], h.end))
+        if a < b {
+            from = a
+            to = b
+            key = if h.key == "b" {
+                "b"
+            } else {
+                "link"
+            }
+        }
+    }
+    let pick = std.rand.below(mut g, 4)
+    let mut value: Option[Bytes] = None
+    if pick > 0 {
+        let mut v: Bytes = list.new()
+        if pick > 1 {
+            list.push(mut v, 1)
+        }
+        if pick > 2 {
+            list.push(mut v, 2)
+        }
+        value = Some(v)
+    }
+    let e: u32 = int.narrow(std.rand.below(mut g, 4))
+    perform(mut w, Marking(replica: int.narrow(r), from, to, key: string.from(key), value,
+        expand: e))
+}
+
 fn deliver(mut w: World, r: u64, k: u64) {
     perform(mut w, Delivery(replica: int.narrow(r), op: int.narrow(k)))
 }
 
-// Not yet held, with its origins and deleted IDs present. One site's ops need no order of
-// their own (DESIGN §2.2).
+// Not yet held, with its origins, deleted IDs and anchor IDs present, and for a mark with
+// every mark its author had applied: its stamp is at most one above the clock. One site's
+// inserts need no order of their own (DESIGN §2.2).
 fn deliverable(w: World, r: u64, k: u64) -> bool {
     !w.have[r][k] && deps_present(w.models[r], w.log[k])
 }
@@ -295,6 +385,8 @@ fn deps_present(m: model.Model, op: crdt.Op) -> bool {
             }
             true
         },
+        Mark(x) => present(m, model.named(x.start)) && present(m, model.named(x.end)) && (x.stamp <=
+            m.clock || x.stamp - m.clock == 1),
     }
 }
 
@@ -395,7 +487,7 @@ fn probe_stretch(mut w: World, mut g: std.rand.Pcg, r: u64) {
     while k < list.len(w.log) {
         let inserted = match w.log[k] {
             Insert(_) => true,
-            Delete(_) => false,
+            _ => false,
         }
         if w.have[r][k] && inserted {
             list.push(mut done, k)

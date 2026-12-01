@@ -6,6 +6,10 @@
 // left origin (the root when there is none). The list is the depth-first traversal: left
 // children by ascending ID, the node, then right children by ascending ID. Deleted elements
 // stay in the tree and are skipped when reading.
+//
+// Marks are kept as a plain list of every mark applied. Nothing is ever removed from it: the
+// value of a key on an element is found by trying every mark against that element in the
+// order of anchor points (DESIGN §5.1).
 // `parent` is 0 for the root, otherwise the parent's node index + 1.
 pub type Node {
     site: u32,
@@ -18,9 +22,21 @@ pub type Node {
     right: Option[crdt.Id],
 }
 
+pub type Held {
+    site: u32,
+    counter: u32,
+    stamp: u32,
+    key: String,
+    value: Option[Bytes],
+    start: crdt.Anchor,
+    end: crdt.Anchor,
+}
+
 pub type Model {
     epoch: u64,
-    nodes: List[Node]
+    nodes: List[Node],
+    marks: List[Held],
+    clock: u32
 }
 
 const NO_SITE: u32 = 0xFFFF_FFFF
@@ -28,27 +44,76 @@ const NO_SITE: u32 = 0xFFFF_FFFF
 const LAST_COUNTER: u64 = 0xFFFF_FFFF
 
 pub fn new(at_epoch: u64) -> Model {
-    Model(epoch: at_epoch, nodes: list.new())
+    Model(epoch: at_epoch, nodes: list.new(), marks: list.new(), clock: 0)
 }
 
 // ---- Local edits (DESIGN §2: origins chosen at the author) ------------------------------
 // Inserts `text` before visible index `at` as `site`, using counters from `counter`.
+// The visible gap at `at` holds the tombstones between the live elements on either side.
+// The text takes one of the places among them: the one on the wrong side of the fewest fixed
+// anchors, then of the fewest other anchors, then the leftmost, found by trying every place
+// against every anchor. Only marks that no greater mark of their key encloses count.
 pub fn type_text(mut m: Model, site: u32, counter: u32, at: u64, text: String) -> crdt.Op {
     let seq = order(m)
+    let vis = live(m)
+    let lo = if at == 0 {
+        0u64
+    } else {
+        position(seq, vis[at - 1]) + 1
+    }
+    let hi = if at == list.len(vis) {
+        list.len(seq)
+    } else {
+        position(seq, vis[at])
+    }
+    let rank = ranks(m)
+    let counted = unenclosed(m, rank)
+    let mut spot = lo
+    let mut least: Option[(u64, u64)] = None
+    let mut p = lo
+    while p <= hi {
+        let mut fixed: u64 = 0
+        let mut other: u64 = 0
+        let mut i: u64 = 0
+        while i < list.len(m.marks) {
+            if counted[i] {
+                // A start of kind `Before` and an end of kind `After` do not expand.
+                match wrong_side(m, rank, m.marks[i].start, lo, hi, p) {
+                    Some(before) => if before {
+                        fixed += 1
+                    } else {
+                        other += 1
+                    },
+                    None => {},
+                }
+                match wrong_side(m, rank, m.marks[i].end, lo, hi, p) {
+                    Some(before) => if before {
+                        other += 1
+                    } else {
+                        fixed += 1
+                    },
+                    None => {},
+                }
+            }
+            i += 1
+        }
+        let better = match least {
+            Some(l) => (fixed, other) < l,
+            None => true,
+        }
+        if better {
+            least = Some((fixed, other))
+            spot = p
+        }
+        p += 1
+    }
     let mut left: Option[crdt.Id] = None
     let mut right: Option[crdt.Id] = None
-    if at == 0 {
-        if list.len(seq) > 0 {
-            right = Some(id_at(m, seq[0]))
-        }
-    } else {
-        let vis = live(m)
-        let l = vis[at - 1]
-        left = Some(id_at(m, l))
-        let p = position(seq, l)
-        if p + 1 < list.len(seq) {
-            right = Some(id_at(m, seq[p + 1]))
-        }
+    if spot > 0 {
+        left = Some(id_at(m, seq[spot - 1]))
+    }
+    if spot < list.len(seq) {
+        right = Some(id_at(m, seq[spot]))
     }
     let chars = scalars(text)
     let mut j: u64 = 0
@@ -63,6 +128,69 @@ pub fn type_text(mut m: Model, site: u32, counter: u32, at: u64, text: String) -
     }
     Insert(crdt.Insert(epoch: m.epoch, id: crdt.Id(site, counter), left, right, text: string.from(
         text)))
+}
+
+// For an anchor on a tombstone of the gap seq[lo..hi], with text placed directly before
+// seq[p]: whether the text is on the side the anchor does not ask for, as Some(the anchor is
+// a `Before`). `After(x)` asks for text right of x and `Before(x)` for text left of x.
+fn wrong_side(m: Model, rank: List[u64], a: crdt.Anchor, lo: u64, hi: u64, p: u64) -> Option[bool] {
+    match a {
+        Before(x) => match find(m, x) {
+            Some(k) => if rank[k] >= lo && rank[k] < hi && p > rank[k] {
+                Some(true)
+            } else {
+                None
+            },
+            None => None,
+        },
+        After(x) => match find(m, x) {
+            Some(k) => if rank[k] >= lo && rank[k] < hi && p <= rank[k] {
+                Some(false)
+            } else {
+                None
+            },
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+// Marks `[from, to)` of the visible text. An edge that expands rests on the neighbouring
+// element of the full sequence, tombstones included, or on the start or end of the text.
+pub fn mark_text(mut m: Model, site: u32, counter: u32, from: u64, to: u64, key: String,
+    value: Option[Bytes], expand: crdt.Expand) -> crdt.Op {
+    let seq = order(m)
+    let vis = live(m)
+    let p0 = position(seq, vis[from])
+    let p1 = position(seq, vis[to - 1])
+    let (grows_start, grows_end) = match expand {
+        None => (false, false),
+        Before => (true, false),
+        After => (false, true),
+        Both => (true, true),
+    }
+    let mut start: crdt.Anchor = Before(id_at(m, seq[p0]))
+    if grows_start {
+        start = if p0 == 0 {
+            Start
+        } else {
+            After(id_at(m, seq[p0 - 1]))
+        }
+    }
+    let mut end: crdt.Anchor = After(id_at(m, seq[p1]))
+    if grows_end {
+        end = if p1 + 1 == list.len(seq) {
+            End
+        } else {
+            Before(id_at(m, seq[p1 + 1]))
+        }
+    }
+    let stamp = m.clock + 1
+    m.clock = stamp
+    list.push(mut m.marks, Held(site, counter, stamp, key: string.from(key),
+        value: trace.value_copy(value), start, end))
+    Mark(crdt.Mark(epoch: m.epoch, id: crdt.Id(site, counter), stamp, key: string.from(key),
+        value: trace.value_copy(value), start, end))
 }
 
 // Deletes `count` visible elements at `at`; the op lists their IDs in document order,
@@ -85,6 +213,7 @@ pub fn apply(mut m: Model, op: crdt.Op) -> Result[List[crdt.Edit], trace.Refusal
     match op {
         Insert(x) => apply_insert(mut m, x),
         Delete(x) => apply_delete(mut m, x),
+        Mark(x) => apply_mark(mut m, x),
     }
 }
 
@@ -230,6 +359,289 @@ fn apply_delete(mut m: Model, x: crdt.Delete) -> Result[List[crdt.Edit], trace.R
         }
     }
     Ok(edits)
+}
+
+fn apply_mark(mut m: Model, x: crdt.Mark) -> Result[List[crdt.Edit], trace.Refusal] {
+    if x.epoch != m.epoch {
+        return Error(Stale(m.epoch))
+    }
+    let c: u64 = int.widen(x.id.counter)
+    if x.id.site == NO_SITE || c == LAST_COUNTER || x.stamp == 0 {
+        return Error(Malformed)
+    }
+    if reserved(named(x.start)) || reserved(named(x.end)) {
+        return Error(Malformed)
+    }
+    for h in m.marks {
+        if h.site == x.id.site && h.counter == x.id.counter {
+            // Delivered before, or another mark under the same ID.
+            if h.stamp == x.stamp && h.key == x.key && same_value(h.value, x.value) && same_anchor(
+                h.start, x.start) && same_anchor(h.end, x.end) {
+                return Ok(list.new())
+            }
+            return Error(Malformed)
+        }
+    }
+    let rank = ranks(m)
+    let mut from: u64 = 0
+    match point(m, rank, x.start) {
+        Some(p) => {
+            from = p
+        },
+        None => return Error(Missing(option.unwrap(named(x.start)))),
+    }
+    let mut to: u64 = 0
+    match point(m, rank, x.end) {
+        Some(p) => {
+            to = p
+        },
+        None => return Error(Missing(option.unwrap(named(x.end)))),
+    }
+    if from >= to {
+        return Error(Malformed)
+    }
+    if x.stamp > m.clock && x.stamp - m.clock > 1 {
+        return Error(Ahead(m.clock))
+    }
+    // The visible change: every live element whose value of the key differs afterwards, as
+    // maximal ranges.
+    let vis = live(m)
+    let mut was: List[Option[u64]] = list.new()
+    for k in vis {
+        list.push(mut was, winner(m, rank, x.key, k))
+    }
+    list.push(mut m.marks, Held(site: x.id.site, counter: x.id.counter, stamp: x.stamp,
+        key: string.from(x.key), value: trace.value_copy(x.value), start: x.start, end: x.end))
+    if x.stamp > m.clock {
+        m.clock = x.stamp
+    }
+    let mut edits: List[crdt.Edit] = list.new()
+    let mut i: u64 = 0
+    let mut at16: u64 = 0
+    let mut open: Option[(u64, u64)] = None
+    while i < list.len(vis) {
+        let now = winner(m, rank, x.key, vis[i])
+        if !same_value(value_of(m, was[i]), value_of(m, now)) {
+            if open == None {
+                open = Some((i, at16))
+            }
+        } else {
+            match open {
+                Some((f, f16)) => list.push(mut edits, Marked(from: f, to: i, from16: f16,
+                    to16: at16, key: string.from(x.key))),
+                None => {},
+            }
+            open = None
+        }
+        at16 += units(m.nodes[vis[i]].ch)
+        i += 1
+    }
+    match open {
+        Some((f, f16)) => list.push(mut edits, Marked(from: f, to: i, from16: f16, to16: at16,
+            key: string.from(x.key))),
+        None => {},
+    }
+    Ok(edits)
+}
+
+// ---- Marks, by brute force ---------------------------------------------------------------
+// Each node's place in list order.
+pub fn ranks(m: Model) -> List[u64] {
+    let mut out: List[u64] = list.new()
+    for _n in m.nodes {
+        list.push(mut out, 0)
+    }
+    let mut at: u64 = 0
+    for k in order(m) {
+        let _ = list.set(mut out, k, at)
+        at += 1
+    }
+    out
+}
+
+// An anchor point as a number: `Start`, then `Before(x)` and `After(x)` of each element in
+// list order, then `End`. None when the element is absent.
+pub fn point(m: Model, rank: List[u64], a: crdt.Anchor) -> Option[u64] {
+    match a {
+        Start => Some(0),
+        End => Some(2 * list.len(rank) + 3),
+        Before(x) => match find(m, x) {
+            Some(k) => Some(2 * rank[k] + 1),
+            None => None,
+        },
+        After(x) => match find(m, x) {
+            Some(k) => Some(2 * rank[k] + 2),
+            None => None,
+        },
+    }
+}
+
+// The mark covers node k: its start is at or before `Before(k)` and `After(k)` is at or
+// before its end.
+fn covers(m: Model, rank: List[u64], h: Held, k: u64) -> bool {
+    option.unwrap(point(m, rank, h.start)) <= 2 * rank[k] + 1 && 2 * rank[k] + 2 <= option.unwrap(
+        point(m, rank, h.end))
+}
+
+// The covering mark of the key with the greatest (stamp, site, counter).
+fn winner(m: Model, rank: List[u64], key: String, k: u64) -> Option[u64] {
+    let mut best: Option[u64] = None
+    let mut i: u64 = 0
+    while i < list.len(m.marks) {
+        if m.marks[i].key == key && covers(m, rank, m.marks[i], k) {
+            let above = match best {
+                Some(b) => greater(m.marks[i], m.marks[b]),
+                None => true,
+            }
+            if above {
+                best = Some(i)
+            }
+        }
+        i += 1
+    }
+    best
+}
+
+fn greater(a: Held, b: Held) -> bool {
+    (a.stamp, a.site, a.counter) > (b.stamp, b.site, b.counter)
+}
+
+// The value a winning mark gives; a clearing mark and no mark both give none.
+fn value_of(m: Model, w: Option[u64]) -> Option[Bytes] {
+    match w {
+        Some(i) => trace.value_copy(m.marks[i].value),
+        None => None,
+    }
+}
+
+// For each mark, whether no greater mark of its key encloses it. Used only to say which
+// anchors a local insert reads; reading values never uses it.
+fn unenclosed(m: Model, rank: List[u64]) -> List[bool] {
+    let mut out: List[bool] = list.new()
+    for a in m.marks {
+        let mut free = true
+        for b in m.marks {
+            if b.key == a.key && greater(b, a) && option.unwrap(point(m, rank, b.start)) <=
+                option.unwrap(point(m, rank, a.start)) && option.unwrap(point(m, rank, a.end)) <=
+                option.unwrap(point(m, rank, b.end)) {
+                free = false
+            }
+        }
+        list.push(mut out, free)
+    }
+    out
+}
+
+// For each key, the maximal visible ranges on which one value wins, ordered by `from` and
+// then by key.
+pub fn painted(m: Model) -> List[crdt.Span] {
+    let rank = ranks(m)
+    let vis = live(m)
+    let mut keys: List[String] = list.new()
+    for h in m.marks {
+        let mut seen = false
+        for k in keys {
+            if k == h.key {
+                seen = true
+            }
+        }
+        if !seen {
+            list.push(mut keys, string.from(h.key))
+        }
+    }
+    let mut out: List[crdt.Span] = list.new()
+    for key in keys {
+        let mut i: u64 = 0
+        while i < list.len(vis) {
+            match value_of(m, winner(m, rank, key, vis[i])) {
+                Some(v) => {
+                    let mut j = i + 1
+                    while j < list.len(vis) && gives(value_of(m, winner(m, rank, key, vis[j])), v) {
+                        j += 1
+                    }
+                    place_span(mut out, crdt.Span(from: i, to: j, key: string.from(key), value: v))
+                    i = j
+                },
+                None => {
+                    i += 1
+                },
+            }
+        }
+    }
+    out
+}
+
+fn place_span(mut out: List[crdt.Span], take s: crdt.Span) {
+    let mut at: u64 = 0
+    while at < list.len(out) && (out[at].from < s.from || (out[at].from == s.from &&
+        list.compare_bytes(string.as_bytes(out[at].key), string.as_bytes(s.key)) == Less)) {
+        at += 1
+    }
+    list.insert(mut out, at, take s)
+}
+
+// The visible gap of an anchor: the live elements wholly before its point.
+pub fn resolve(m: Model, a: crdt.Anchor) -> Option[u64] {
+    let rank = ranks(m)
+    match point(m, rank, a) {
+        Some(p) => {
+            let mut n: u64 = 0
+            let mut k: u64 = 0
+            while k < list.len(m.nodes) {
+                if !m.nodes[k].dead && 2 * rank[k] + 2 <= p {
+                    n += 1
+                }
+                k += 1
+            }
+            Some(n)
+        },
+        None => None,
+    }
+}
+
+// The visible gap of every mark's start and end.
+pub fn edges(m: Model) -> List[u64] {
+    let mut out: List[u64] = list.new()
+    for h in m.marks {
+        list.push(mut out, option.unwrap(resolve(m, h.start)))
+        list.push(mut out, option.unwrap(resolve(m, h.end)))
+    }
+    out
+}
+
+pub fn named(a: crdt.Anchor) -> Option[crdt.Id] {
+    match a {
+        Before(x) => Some(x),
+        After(x) => Some(x),
+        _ => None,
+    }
+}
+
+fn same_anchor(a: crdt.Anchor, b: crdt.Anchor) -> bool {
+    match (a, b) {
+        (Start, Start) => true,
+        (End, End) => true,
+        (Before(x), Before(y)) => x.site == y.site && x.counter == y.counter,
+        (After(x), After(y)) => x.site == y.site && x.counter == y.counter,
+        _ => false,
+    }
+}
+
+pub fn same_value(a: Option[Bytes], b: Option[Bytes]) -> bool {
+    match b {
+        Some(y) => gives(a, y),
+        None => match a {
+            Some(_) => false,
+            None => true,
+        },
+    }
+}
+
+fn gives(a: Option[Bytes], v: Bytes) -> bool {
+    match a {
+        Some(x) => list.compare_bytes(x, v) == Equal,
+        None => false,
+    }
 }
 
 // ---- The tree ----------------------------------------------------------------------------
