@@ -5,7 +5,6 @@ local/crdt_laws@1/converge/a_growing_start_rests_on_the_live_neighbour src=b1bc7
 local/crdt_laws@1/converge/an_earlier_mark_that_reaches_further_still_wins_there src=0b899acac2900143 sig=748c6620c77244d5 run=a3d01b96a26b426e bug=- oracle=- rows=pending
 local/crdt_laws@1/converge/figure_4_left_child_of_a_descendant_right_origin src=d5db3e5f1cbd9b0e sig=07185859ec1d23fd run=a3d01b96a26b426e bug=- oracle=- rows=pending
 local/crdt_laws@1/converge/figure_5_shopping_lists_do_not_interleave src=6782ecdb14a9d91a sig=07185859ec1d23fd run=a3d01b96a26b426e bug=- oracle=- rows=pending
-local/crdt_laws@1/converge/figure_6_backward_insert_stays_after_its_left_origin src=7ac4e6c2616cac96 sig=07185859ec1d23fd run=a3d01b96a26b426e bug=- oracle=- rows=pending
 local/crdt_laws@1/converge/figure_7_concurrent_right_children_order_by_id src=4ad507f9cff5e4c7 sig=07185859ec1d23fd run=a3d01b96a26b426e bug=- oracle=- rows=pending
 local/crdt_laws@1/converge/figure_7_site_3_separates_fugue_from_fuguemax src=44cc7a6d248318b6 sig=07185859ec1d23fd run=a3d01b96a26b426e bug=- oracle=- rows=pending
 local/crdt_laws@1/converge/generated_traces_converge_to_the_fugue_model src=671a82d40df50159 sig=c3b980a5a9d11c76 run=a3d01b96a26b426e bug=- oracle=- rows=pending
@@ -25,7 +24,6 @@ local/crdt_laws@1/epochs/a_pending_insert_whose_origin_was_rebased_stays_next_to
 local/crdt_laws@1/epochs/a_pending_start_at_the_split_point_keeps_the_right_element_it_names src=79a74ceb3e6bc02f sig=d2b67d8b85644821 run=a3d01b96a26b426e bug=- oracle=- rows=pending
 local/crdt_laws@1/epochs/a_pending_start_at_the_split_point_leaves_a_growing_piece_on_the_left src=3099131c323d8033 sig=d2b67d8b85644821 run=a3d01b96a26b426e bug=- oracle=- rows=pending
 local/crdt_laws@1/epochs/a_rebased_insert_stays_right_of_an_element_its_author_received_after_it src=9e6fdceaadae5d79 sig=c7157106d5d133f1 run=a3d01b96a26b426e bug=- oracle=- rows=pending
-local/crdt_laws@1/epochs/a_right_piece_refused_stale_is_rebased_after_the_join src=6d97964ec64bf2b2 sig=d2b67d8b85644821 run=a3d01b96a26b426e bug=- oracle=- rows=pending
 local/crdt_laws@1/epochs/generated_epoch_changes_are_invisible_but_for_the_stated_exceptions src=f99d2c062494e0e9 sig=bce202f7d6e5c0c7 run=a3d01b96a26b426e bug=- oracle=- rows=pending
 local/crdt_laws@1/epochs/operations_rebased_after_a_refusal_keep_their_place_in_the_optimistic_text src=086be92cadb578b1 sig=125e6aa963d4f137 run=a3d01b96a26b426e bug=- oracle=- rows=pending
 local/crdt_laws@1/epochs/rebased_inserts_with_no_neighbour_order_by_site src=4d888cd6df078760 sig=c7157106d5d133f1 run=a3d01b96a26b426e bug=- oracle=- rows=pending

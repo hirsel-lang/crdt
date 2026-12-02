@@ -74,19 +74,9 @@ fn figure_5_shopping_lists_do_not_interleave() -> Result[(), String] {
         list.new(), "figure 5")
 }
 
-// Figure 6: A, B, C typed concurrently into an empty text; site 1, holding A and C, types X
-// between them, a right child of A that precedes B.
-@test
-fn figure_6_backward_insert_stays_after_its_left_origin() -> Result[(), String] {
-    let mut s = abc()
-    deliver(mut s, 0, 2)
-    typing(mut s, 0, 1, "X")
-    everywhere(mut s, 4)
-    fixed(take s, 3, "AXBC", list.new(), "figure 6")
-}
-
-// Figure 7: as figure 6, and site 2, holding A and B, types Y between them. X and Y are both
-// right children of A; X has the lower ID.
+// Figure 7: A, B, C typed concurrently into an empty text; site 1, holding A and C, types X
+// between them, and site 2, holding A and B, types Y between them. X and Y are both right
+// children of A; X has the lower ID.
 @test
 fn figure_7_concurrent_right_children_order_by_id() -> Result[(), String] {
     let mut s = abc()

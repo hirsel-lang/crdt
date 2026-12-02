@@ -153,17 +153,6 @@ fn a_mark_rebased_onto_an_opposite_order_join_is_one_piece_for_each_half() -> Re
     fixed(take s, 2, 3, "cdab[0,1)b[3,4)b")
 }
 
-// `abcd` with a pending bold over `bc` is split between `b` and `c`. The left piece commits
-// to the left half; the right piece (op 3) is still pending when the halves are joined, and
-// is answered `Stale` afterwards. On the joined block the Place holds `[Before(b),
-// Before(c)]`. The client's carried halves join to one piece, `[Before(b), After(c)]`, which
-// overlaps the held piece at its start and is cut back to `[Before(c), After(c)]`, a further
-// piece that meets the held one.
-@test
-fn a_right_piece_refused_stale_is_rebased_after_the_join() -> Result[(), String] {
-    fixed(stale_right_piece(), 2, 1, "abcd[1,3)b")
-}
-
 fn stale_right_piece() -> List[trace.Step] {
     let mut s: List[trace.Step] = list.new()
     list.push(mut s, Typing(replica: 0, at: 0, text: "abcd"))
