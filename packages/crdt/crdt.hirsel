@@ -63,9 +63,10 @@ pub type Author {
     counter: u32
 }
 
-pub type Edit: codec + send = Inserted(at: u64, at16: u64, text: String) | Deleted(at: u64,
-    at16: u64, count: u64, count16: u64) | Marked(from: u64, to: u64, from16: u64, to16: u64,
-    key: String)
+pub type Edit: codec + send =
+    Inserted(at: u64, at16: u64, text: String)
+    | Deleted(at: u64, at16: u64, count: u64, count16: u64)
+    | Marked(from: u64, to: u64, from16: u64, to16: u64, key: String)
 
 pub type Span: codec + send {
     from: u64,
@@ -270,7 +271,7 @@ pub fn delete(mut t: Text, mut out: List[Op], at: u64, count: u64) -> Result[(),
     while remaining > 0 {
         let (r, k, _c) = seek(t, at)
         let y = run_at(t.runs, r)
-        let m = least(y.ids - k, remaining)
+        let m = order.min(y.ids - k, remaining)
         push_span(mut gone, y.site, y.counter + k, m)
         let _ = kill(mut t, r, k, k + m)
         remaining -= m
@@ -341,7 +342,7 @@ pub fn mark(mut t: Text, mut a: Author, mut out: List[Op], from: u64, to: u64, k
         stamp: t.clock + 1,
         key: string.from(key),
         value: match value {
-            Some(v) => Some(copy_of(v)),
+            Some(v) => Some(clone(v)),
             None => None,
         },
         start,
@@ -440,7 +441,7 @@ fn same_insert(t: Text, op: Insert, n: u64) -> bool {
                 if !same(elem_left(y, k), expect) || !same(y.right, op.right) {
                     return false
                 }
-                let m = least(y.ids - k, end - c)
+                let m = order.min(y.ids - k, end - c)
                 c += m
                 expect = Some(make_id(op.id.site, c - 1))
             },
@@ -469,7 +470,7 @@ fn apply_delete(mut t: Text, mut out: List[Edit], op: Delete) -> Result[(), Appl
             match find(t, make_id(s.id.site, c)) {
                 None => return Error(Missing(make_id(s.id.site, c))),
                 Some((r, k)) => {
-                    c += least(run_at(t.runs, r).ids - k, end - c)
+                    c += order.min(run_at(t.runs, r).ids - k, end - c)
                 },
             }
         }
@@ -481,7 +482,7 @@ fn apply_delete(mut t: Text, mut out: List[Edit], op: Delete) -> Result[(), Appl
         while c < end {
             let (r, k) = option.unwrap(find(t, make_id(s.id.site, c)))
             let y = run_at(t.runs, r)
-            let m = least(y.ids - k, end - c)
+            let m = order.min(y.ids - k, end - c)
             if y.flags & DEAD == 0 {
                 let (at, at16, n16) = kill(mut t, r, k, k + m)
                 push_deleted(mut out, base, at, at16, m, n16)
@@ -638,7 +639,7 @@ pub fn spans(t: Text, mut out: List[Span]) {
             Some(s) => string.push(mut key, s),
             None => {},
         }
-        list.push(mut out, Span(from, to, key, value: copy_of(list.slice(t.marks, p.value_at,
+        list.push(mut out, Span(from, to, key, value: clone(list.slice(t.marks, p.value_at,
             p.end_at))))
         i += 1
     }
@@ -658,7 +659,7 @@ pub fn ids(t: Text, mut out: List[IdSpan], from: u64, to: u64) -> bool {
     while remaining > 0 {
         let y = run_at(t.runs, r)
         if y.flags & DEAD == 0 {
-            let m = least(y.ids - k, remaining)
+            let m = order.min(y.ids - k, remaining)
             push_span(mut out, y.site, y.counter + k, m)
             remaining -= m
         }
@@ -913,7 +914,7 @@ fn gap_place(t: Text, r0: u64, r1: u64) -> u64 {
         ask(t, mut asks, r0, r1, p.end, false)
         i += 1
     }
-    sort_words(mut asks)
+    list.sort_ordered(mut asks)
     // The first place is left of every tombstone: wrong for each `After`, right for each
     // `Before`. Passing a tombstone turns its anchors over.
     let mut fixed: u64 = 0
@@ -1184,18 +1185,7 @@ fn same_value(x: Bytes, a: Piece, y: Bytes, b: Piece) -> bool {
 
 // A held piece with the mark's stamp, key, value and anchors.
 fn same_piece(marks: Bytes, p: Piece, op: Mark) -> bool {
-    if p.stamp != op.stamp || code(p.start) != code(op.start) || code(p.end) != code(op.end) {
-        return false
-    }
-    if list.compare_bytes(string.as_bytes(op.key), list.slice(marks, p.key_at, p.value_at)) !=
-        Equal {
-        return false
-    }
-    match op.value {
-        Some(v) => p.valued && list.compare_bytes(v, list.slice(marks, p.value_at, p.end_at)) ==
-            Equal,
-        None => !p.valued,
-    }
+    code(p.start) == code(op.start) && code(p.end) == code(op.end) && same_content(marks, p, op)
 }
 
 // A held piece with the mark's stamp, key and value.
@@ -1272,7 +1262,7 @@ fn group_spans(t: Text, marks: Bytes, g0: u64, g1: u64) -> List[(u64, u64, u64)]
     }
     let mut bounds: List[u64] = list.new()
     list.extend(mut bounds, edges)
-    sort_words(mut bounds)
+    list.sort_ordered(mut bounds)
     list.dedup(mut bounds)
     let m = list.len(bounds)
     let mut owner: List[u64] = list.new()
@@ -1352,7 +1342,7 @@ fn changes(t: Text, mut out: List[Edit], old: Bytes, was: List[(u64, u64, u64)],
         list.push(mut bounds, b)
         i += 1
     }
-    sort_words(mut bounds)
+    list.sort_ordered(mut bounds)
     list.dedup(mut bounds)
     i = 0
     let mut j: u64 = 0
@@ -1521,7 +1511,7 @@ fn group_ok(marks: Bytes, from: List[u64], to: List[u64], g0: u64, g1: u64) -> b
         list.push(mut starts, from[i])
         i += 1
     }
-    sort_words(mut starts)
+    list.sort_ordered(mut starts)
     list.dedup(mut starts)
     let mut peak: List[u64] = list.new()
     i = 0
@@ -1598,35 +1588,10 @@ fn same_mark(a: Piece, b: Piece) -> bool {
 
 // The first index of ascending `xs` whose value is not below `v`.
 fn lower(xs: List[u64], v: u64) -> u64 {
-    let mut lo: u64 = 0
-    let mut hi = list.len(xs)
-    while lo < hi {
-        let mid = (lo + hi) / 2
-        if xs[mid] < v {
-            lo = mid + 1
-        } else {
-            hi = mid
-        }
+    match list.binary_search(xs, v) {
+        Ok(at) => at,
+        Error(at) => at,
     }
-    lo
-}
-
-fn sort_words(mut xs: List[u64]) {
-    list.sort(mut xs, fn(a: u64, b: u64) -> Order {
-        if a < b {
-            Less
-        } else if a > b {
-            Greater
-        } else {
-            Equal
-        }
-    })
-}
-
-fn copy_of(b: Bytes) -> Bytes {
-    let mut out: Bytes = list.new()
-    list.append(mut out, b)
-    out
 }
 
 // ---- Epoch operations --------------------------------------------------------------------
@@ -1737,7 +1702,7 @@ pub fn split(mut t: Text, at: Anchor, left_epoch: u64, right_epoch: u64) -> Resu
     }
     let c = before(t, r)
     let mut octets = c.octets
-    let mut lruns = copy_of(list.slice(t.runs, 0, r * RUN))
+    let mut lruns: Bytes = clone(list.slice(t.runs, 0, r * RUN))
     let mut rruns: Bytes = list.new()
     let mut next = r
     if r < nr && k > 0 {
@@ -1764,7 +1729,7 @@ pub fn split(mut t: Text, at: Anchor, left_epoch: u64, right_epoch: u64) -> Resu
         epoch: right_epoch,
         clock: t.clock,
         runs: settled(rruns),
-        text: copy_of(list.slice(t.text, octets, list.len(t.text))),
+        text: clone(list.slice(t.text, octets, list.len(t.text))),
         index: list.new(),
         sums: list.new(),
         marks: list.new(),
@@ -1871,7 +1836,7 @@ pub fn join(mut t: Text, take right: Text, at_epoch: u64) -> Result[(), Structur
         }
         j += 1
     }
-    let mut runs = copy_of(t.runs)
+    let mut runs: Bytes = clone(t.runs)
     list.append(mut runs, right.runs)
     t.runs = settled(runs)
     list.append(mut t.text, right.text)
@@ -1990,7 +1955,7 @@ fn rebase_mark(mut t: Text, mut out: List[Op], from: Text, x: Mark, c: u32) {
     while i < n {
         let p = piece_at(from.marks, i)
         if p.site == x.id.site && p.counter == x.id.counter {
-            let stamp: u32 = int.narrow(least(widen(p.stamp), widen(c) + 1))
+            let stamp: u32 = int.narrow(order.min(widen(p.stamp), widen(c) + 1))
             let start = carried(t, from, p.start)
             let end = carried(t, from, p.end)
             rebase_piece(mut t, mut out, x, stamp, start, end)
@@ -2157,7 +2122,7 @@ fn mark_copy(x: Mark, at_epoch: u64, stamp: u32, start: Anchor, end: Anchor) -> 
         stamp,
         key: string.from(x.key),
         value: match x.value {
-            Some(v) => Some(copy_of(v)),
+            Some(v) => Some(clone(v)),
             None => None,
         },
         start,
@@ -2377,7 +2342,7 @@ fn shadowed(raw: Bytes, kept: List[Piece], from: List[u64], to: List[u64]) -> Li
             list.push(mut starts, from[i])
             i += 1
         }
-        sort_words(mut starts)
+        list.sort_ordered(mut starts)
         list.dedup(mut starts)
         let mut peak: List[u64] = list.new()
         i = 0
@@ -3044,14 +3009,6 @@ fn same(a: Option[Id], b: Option[Id]) -> bool {
         (Some(x), Some(y)) => x.site == y.site && x.counter == y.counter,
         (None, None) => true,
         _ => false,
-    }
-}
-
-fn least(a: u64, b: u64) -> u64 {
-    if a < b {
-        a
-    } else {
-        b
     }
 }
 
