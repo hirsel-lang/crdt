@@ -1,6 +1,7 @@
 pkg_v1.Package(
     name: "local/crdt_bench",
     version: "1.0.0",
+    min_hirsel: "0.4.4",
     description: Some("The DESIGN §6.2 spike of hirsel.ai/crdt: its documents, the timed calls as compute exports, and the native arm."),
     charge: ChargeV1,
     sources: [

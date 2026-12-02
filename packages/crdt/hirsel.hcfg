@@ -1,6 +1,7 @@
 pkg_v1.Package(
     name: "hirsel.ai/crdt",
     version: "1.0.0",
+    min_hirsel: "0.4.4",
     description: Some("A Fugue text CRDT kernel over flat little-endian columns."),
     charge: ChargeV1,
     sources: [("crdt.hirsel", "crdt")],

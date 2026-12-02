@@ -177,7 +177,7 @@ type Layout {
 pub fn encoded(t: crdt.Text) -> Bytes {
     let k: std.codec.Codec[crdt.Text] = std.codec.of()
     let mut b: Bytes = list.new()
-    match std.codec.encode(k, t, mut b) {
+    match std.codec.encode(k, mut b, t) {
         Ok(()) => b,
         Error(_) => fail("Text does not encode"),
     }
@@ -228,8 +228,9 @@ type State {
 }
 
 fn traces(files: Dir, out: Stdout) -> Result[(), WriteError] waits {
-    let src = match std.file.read_string(files, "traces.txt") {
-        Ok(s) => s,
+    let mut src = string.new()
+    match std.file.read_string(files, mut src, "traces.txt") {
+        Ok(()) => {},
         Error(_) => fail("cannot read traces.txt"),
     }
     for tr in parse(src) {
@@ -334,7 +335,8 @@ fn unhex(s: String) -> String {
     if s == "-" {
         return string.new()
     }
-    let Some(b) = std.hex.decode(string.as_bytes(s)) else {
+    let mut b: Bytes = list.new()
+    if !std.hex.decode(mut b, string.as_bytes(s)) {
         fail("bad hex in traces.txt")
     }
     match string.from_utf8(take b) {

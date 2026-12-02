@@ -3,11 +3,24 @@
 //
 // Replica i authors as site i + 1 with counters from 0. Every op a local edit produces is
 // appended to the trace's op log; delivery steps name an op by its log index.
-pub type Refusal: codec = Stale(u64) | Missing(crdt.Id) | Ahead(u32) | Malformed | Range | Counter
-    | Stamp | Surrogate | Epoch | Overlap(crdt.Id)
+pub type Refusal: codec =
+    Stale(u64)
+    | Missing(crdt.Id)
+    | Ahead(u32)
+    | Malformed
+    | Range
+    | Counter
+    | Stamp
+    | Surrogate
+    | Epoch
+    | Overlap(crdt.Id)
 
 // `Structured` is an epoch step that succeeded; `Moved(n)` a rebase that appended n ops.
-pub type Outcome: codec = Authored | Applied(List[crdt.Edit]) | Refused(Refusal) | Structured
+pub type Outcome: codec =
+    Authored
+    | Applied(List[crdt.Edit])
+    | Refused(Refusal)
+    | Structured
     | Moved(u32)
 
 // The epoch steps (DESIGN §5.3, §5.4):
@@ -17,12 +30,18 @@ pub type Outcome: codec = Authored | Applied(List[crdt.Edit]) | Refused(Refusal)
 // - `Joining` joins a copy of replica `right` onto the replica.
 // - `Rebasing` rebases the pending log ops `ops`, placed as they stand in replica `from`, onto
 //   the replica; each op it appends joins the log.
-pub type Step: codec = Typing(replica: u32, at: u64, text: String) | Erasing(replica: u32, at: u64,
-    count: u64) | Marking(replica: u32, from: u64, to: u64, key: String, value: Option[Bytes],
-    expand: u32) | Delivery(replica: u32, op: u32) | Restamped(replica: u32, op: u32) | Stretched(
-    replica: u32, op: u32) | Forking(replica: u32) | Compacting(replica: u32, epoch: u64)
-    | Splitting(replica: u32, at: u64, expand: u32, epoch: u64, right_epoch: u64) | Joining(
-    replica: u32, right: u32, epoch: u64) | Rebasing(replica: u32, from: u32, ops: List[u32])
+pub type Step: codec =
+    Typing(replica: u32, at: u64, text: String)
+    | Erasing(replica: u32, at: u64, count: u64)
+    | Marking(replica: u32, from: u64, to: u64, key: String, value: Option[Bytes], expand: u32)
+    | Delivery(replica: u32, op: u32)
+    | Restamped(replica: u32, op: u32)
+    | Stretched(replica: u32, op: u32)
+    | Forking(replica: u32)
+    | Compacting(replica: u32, epoch: u64)
+    | Splitting(replica: u32, at: u64, expand: u32, epoch: u64, right_epoch: u64)
+    | Joining(replica: u32, right: u32, epoch: u64)
+    | Rebasing(replica: u32, from: u32, ops: List[u32])
 
 pub type Trace: codec {
     epoch: u64,
@@ -459,7 +478,7 @@ pub fn elements(t: crdt.Text) -> List[Elem] {
     let mut out: List[Elem] = list.new()
     let mut b: Bytes = list.new()
     let tc: std.codec.Codec[crdt.Text] = std.codec.of()
-    let _ = std.codec.encode(tc, t, mut b)
+    let _ = std.codec.encode(tc, mut b, t)
     let cc: std.codec.Codec[Columns] = std.codec.of()
     match std.codec.decode(cc, b) {
         Ok(c) => {
@@ -486,6 +505,6 @@ pub fn elements(t: crdt.Text) -> List[Elem] {
 pub fn encoded[T: codec](x: T) -> Bytes {
     let mut b: Bytes = list.new()
     let c: std.codec.Codec[T] = std.codec.of()
-    let _ = std.codec.encode(c, x, mut b)
+    let _ = std.codec.encode(c, mut b, x)
     b
 }

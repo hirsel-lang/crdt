@@ -12,9 +12,9 @@ fn vector(out: Stdout, law: String, seed: u64, tr: Bytes) -> Result[(), WriteErr
     string.push(mut line, "\",\"seed\":")
     string.push_u64(mut line, seed)
     string.push(mut line, ",\"trace\":\"")
-    string.push(mut line, std.hex.encode(tr))
+    std.hex.encode(mut line, tr)
     string.push(mut line, "\",\"replay\":\"")
-    string.push(mut line, std.hex.encode(replay.replay(tr)))
+    std.hex.encode(mut line, replay.replay(tr))
     string.push(mut line, "\"}\n")
     stdout.write(out, line)
 }
