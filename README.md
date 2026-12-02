@@ -479,21 +479,28 @@ a copy of its bytes, with no per-record work.
 
 ### The §6.2 spike
 
-`bench/` (`local/crdt_bench`, not part of the package) times one keystroke and one remote
-`apply` on D-blocks, D-one and D-wide:
+`bench/` (`local/crdt_bench`, outside the library) measures one keystroke and one remote
+`apply` on D-blocks and D-cap in the native program and in Chrome for Testing through the
+generated binding's `rawInto`. D-one and D-wide are native-only scaling measurements.
 
-- natively, in `bench/main.hirsel`;
-- in Chrome for Testing, through the generated binding's `rawInto`, in `bench/page.mjs`, driven
-  by `bench/browser.mjs`.
+D-cap exercises one text with 5,000 short ASCII runs and one with four settled multibyte
+runs. Each random-index fixture reserves 128 bytes for one edit. The typing fixtures also
+reserve the UTF-8 bytes for 10,000 consecutive keystrokes. Both arms check the encoded
+`Text` after every sample against the 320 KiB benchmark limit.
 
-It also replays the editing traces (`bench/traces.mjs`) to report `R` and encoded bytes per
-scalar. The numbers, the machine, the profiles and the decision rule's outcome are in
+The native program also replays the editing traces (`bench/traces.mjs`) to report runs
+and encoded bytes per live scalar. Commands and measurements are in
 [`bench/RESULTS.md`](bench/RESULTS.md).
 
 ## Laws
 
 `converge`, `epochs` and `parity` live in `packages/crdt/tests`, the package `local/crdt_laws`.
 `loro-oracle` lives in `oracle/`.
+
+The incremental-sums law verifies both replicas against a full recomputation immediately
+after local and remote edits. Its 16 seeded edit sequences grow and shrink across
+64-run checkpoints and exercise mixed UTF-8 widths. The wasm parity runner runs the
+same sequences.
 
 ### `converge`
 
@@ -713,7 +720,7 @@ is counted under every difference it shows.
 hirsel test packages/crdt/tests --locked --rerun
 hirsel run packages/crdt/tests --locked --grant Stdout > vectors.jsonl
 hirsel sdk ts packages/crdt/tests --locked --target wasm32-unknown-unknown \
-  --entry local/crdt_laws@1/replay/replay --output sdk
+  --entry local/crdt_laws@1/replay/replay --entry local/crdt_laws@1/sums/check --output sdk
 node tools/parity.mjs sdk vectors.jsonl
 
 tools/fetch-traces.sh traces

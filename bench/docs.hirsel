@@ -122,3 +122,80 @@ pub fn wide() -> crdt.Text {
     let mut g = std.rand.new(0x51DE, 1)
     replay(mut g, SCALARS, SCALARS / 4, 1, true)
 }
+
+// D-cap is a benchmark budget. The library accepts the host's independently chosen policy.
+pub const CAP: u64 = 320 * 1024
+
+// A keystroke can split a run into two and insert a third. Leave two 56-byte run/index
+// pairs, one 12-byte checkpoint and up to four text bytes free for that first edit.
+const EDIT_HEADROOM: u64 = 2 * 56 + 12 + 4
+
+pub fn cap(multibyte: bool, typing_octets: u64) -> crdt.Text {
+    let runs: u64 = if multibyte {
+        4
+    } else {
+        5000
+    }
+    let overhead = 32 + 56 * runs + 12 * ((runs + 63) / 64)
+    let text_bytes = CAP - EDIT_HEADROOM - typing_octets - overhead
+    let mut t = crdt.new(0)
+    let mut a = crdt.Author(site: 1, counter: 0)
+    let mut b = crdt.Author(site: 2, counter: 0)
+    let mut g = std.rand.new(0xCA9, 1)
+    let mut i: u64 = 0
+    while i < runs {
+        let octets = text_bytes / runs + if i < text_bytes % runs {
+            1
+        } else {
+            0
+        }
+        let mut s = string.new()
+        if multibyte {
+            let repeats = octets / 9
+            let remainder = octets % 9
+            string.push_repeat(mut s, "é中😀", if remainder == 1 {
+                repeats - 1
+            } else {
+                repeats
+            })
+            // Express the remainder with 2- and 3-byte scalars. A remainder of one
+            // borrows one pattern, leaving ten bytes.
+            if remainder == 1 {
+                string.push_repeat(mut s, "é", 5)
+            } else {
+                let mut rest = remainder
+                if rest % 2 == 1 {
+                    string.push(mut s, "中")
+                    rest -= 3
+                }
+                string.push_repeat(mut s, "é", rest / 2)
+            }
+        } else {
+            let pool = string.as_bytes(ASCII)
+            let mut j: u64 = 0
+            while j < octets {
+                let ch = pool[std.rand.below(mut g, list.len(pool))]
+                string.push_char(mut s, option.unwrap(char.from_u32(int.widen(ch))))
+                j += 1
+            }
+        }
+        let at = crdt.len(t)
+        if i % 2 == 0 {
+            type_at(mut t, mut a, at, s)
+        } else {
+            type_at(mut t, mut b, at, s)
+        }
+        i += 1
+    }
+    if multibyte {
+        let Ok(()) = crdt.compact(mut t, 1) else {
+            fail("D-cap compaction refused")
+        }
+    }
+    let codec: std.codec.Codec[crdt.Text] = std.codec.of()
+    let Ok(size) = std.codec.encoded_len(codec, t) else {
+        fail("D-cap text does not encode")
+    }
+    assert(size == CAP - EDIT_HEADROOM - typing_octets)
+    take t
+}

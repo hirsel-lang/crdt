@@ -7,6 +7,7 @@ pkg_v1.Package(
     sources: [
         ("model.hirsel", "model"),
         ("trace.hirsel", "trace"),
+        ("sums.hirsel", "sums"),
         ("gen.hirsel", "gen"),
         ("parity/replay.hirsel", "replay"),
         ("main.hirsel", "main"),

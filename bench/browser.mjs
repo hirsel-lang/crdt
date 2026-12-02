@@ -1,10 +1,10 @@
 // Runs bench/page.mjs in the host's Chrome for Testing and prints its JSON lines.
 //
-//   node bench/browser.mjs SDK_DIR DOCS_DIR CHROME_DIR [PROFILE_DIR]
+//   node bench/browser.mjs SDK_DIR DOCS_DIR CHROME_DIR [PROFILE_DIR] [--d-cap]
 //
 // SDK_DIR is `hirsel sdk ts bench --target wasm32-unknown-unknown --entry
-// local/crdt_bench@1/calls/keystroke --entry local/crdt_bench@1/calls/remote --entry
-// local/crdt_bench@1/calls/pass` on a toolchain with `rawInto` (after v0.4.2-pre); DOCS_DIR holds
+// local/crdt_bench@1/calls/keystroke --entry local/crdt_bench@1/calls/remote`.
+// DOCS_DIR holds
 // the documents the native arm wrote; CHROME_DIR holds `chrome` and `chromedriver`. The page
 // is served from 127.0.0.1 with COOP and COEP, so it is cross-origin isolated and
 // `performance.now()` has its finest resolution.
@@ -15,9 +15,11 @@ import { join, resolve, dirname, extname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 
-const [sdk, docs, chromeDir, profileArg] = process.argv.slice(2);
+const [sdk, docs, chromeDir, ...options] = process.argv.slice(2);
+const profileArg = options.find(x => x !== '--d-cap');
+const capOnly = options.includes('--d-cap');
 if (!sdk || !docs || !chromeDir) {
-  console.error('usage: node bench/browser.mjs SDK_DIR DOCS_DIR CHROME_DIR [PROFILE_DIR]');
+  console.error('usage: node bench/browser.mjs SDK_DIR DOCS_DIR CHROME_DIR [PROFILE_DIR] [--d-cap]');
   process.exit(2);
 }
 const here = dirname(fileURLToPath(import.meta.url));
@@ -53,7 +55,7 @@ const server = createServer((req, res) => {
   }
 });
 await new Promise(r => server.listen(0, '127.0.0.1', r));
-const origin = `http://127.0.0.1:${server.address().port}/`;
+const origin = `http://127.0.0.1:${server.address().port}/${capOnly ? "?mode=d-cap" : ""}`;
 
 const driverPort = 9515 + Math.floor(Math.random() * 1000);
 const driver = spawn(join(chromeDir, 'chromedriver'), [`--port=${driverPort}`], { stdio: 'ignore' });

@@ -576,3 +576,15 @@ fn fail(name: String, what: String) -> String {
     string.push(mut out, what)
     out
 }
+
+@test
+fn incremental_sums_match_full_recomputation_after_edits() -> Result[(), String] {
+    let mut seed: u64 = 0
+    while seed < 16 {
+        if !sums.check(seed) {
+            return Error(label("incremental sums seed ", seed))
+        }
+        seed += 1
+    }
+    Ok(())
+}

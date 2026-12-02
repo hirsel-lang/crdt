@@ -159,3 +159,51 @@ than every real trace.
 
   Whether to chunk, and how, depends on the block cap, which is Q1 and the core's ABI. That is
   a design call for the spec owner.
+
+## S2b capacity run
+
+Hirsel `cbd2113e9d06eea98bcbdc820895dbcaf799c010` on turbo2-sam (AMD Ryzen 9 5950X).
+Kiln RE built the release toolchain. The native arm used LLVM release code. The browser arm
+used Chrome for Testing 158.0.8127.88 on shielded CPUs 16–19. The first browser attempt was
+interrupted. The table uses the one completed browser run.
+
+```sh
+./.buck2/bin/buck2 build --target-platforms //tools/buck2:release //:hirsel-toolchain-base
+hirsel run bench --release --locked --set build.root_limit=1073741824 \
+  --dir OUT --grant Clock --grant Stdout -- d-cap
+hirsel sdk ts bench --locked --target wasm32-unknown-unknown \
+  --entry local/crdt_bench@1/calls/keystroke --entry local/crdt_bench@1/calls/remote --output SDK
+node bench/browser.mjs SDK OUT ~/.local/share/hirsel-browser/current PROFILE --d-cap
+```
+
+The two random-index fixtures each encode to 327,552 bytes. The ASCII fixture has
+5,000 runs and 46,572 scalars. The wide fixture has four settled runs and 109,096 scalars.
+The typing fixtures start at 317,552 and 307,552 bytes, respectively, and use the reserved
+space for 10,000 consecutive keystrokes.
+
+Each cell reports median / p99 in milliseconds over 10,000 samples. The p99 targets are
+0.5 ms native, 1 ms inside the guest, and 2 ms for the whole browser call.
+
+| Document | Call | Position | Native | Browser guest | Browser whole |
+|---|---|---|---:|---:|---:|
+| D-cap-ascii | keystroke | random | 0.024 / 0.094 | 0.535 / 0.740 | 0.820 / 1.030 |
+| D-cap-ascii | keystroke | typing | 0.008 / 0.019 | 0.450 / 0.770 | 0.730 / 1.055 |
+| D-cap-ascii | apply | random | 0.016 / 0.076 | 0.525 / 0.715 | 0.805 / 1.010 |
+| D-cap-ascii | apply | typing | 0.006 / 0.008 | 0.130 / 0.180 | 0.405 / 0.455 |
+| D-cap-wide | keystroke | random | 0.041 / 0.078 | **1.025 / 1.985** | **1.310 / 2.275** |
+| D-cap-wide | keystroke | typing | 0.009 / 0.021 | 0.405 / 0.725 | 0.675 / 1.000 |
+| D-cap-wide | apply | random | 0.034 / 0.126 | **1.025 / 1.985** | **1.305 / 2.275** |
+| D-cap-wide | apply | typing | 0.005 / 0.010 | 0.085 / 0.165 | 0.350 / 0.430 |
+
+| Document | Native peak encoded bytes | Browser peak encoded bytes | Guest heap upper bound (bytes) |
+|---|---:|---:|---:|
+| D-cap-ascii | 327,665 | 327,665 | 983,040 |
+| D-cap-wide | 327,666 | 327,666 | 983,040 |
+
+Both fixtures stayed below 327,680 encoded bytes on both arms. Guest heap bounds come
+from byte-budget bisection on one random keystroke per fixture, to within 4 KiB.
+Wide random edits missed both browser latency targets, marked in bold above.
+
+The seeded edit law matched the full recomputation on Cranelift, LLVM, and wasm32.
+Cranelift and LLVM each passed all 35 laws. Wasm32 also matched all 256 native parity
+traces byte for byte.

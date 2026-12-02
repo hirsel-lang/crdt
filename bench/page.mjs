@@ -12,6 +12,7 @@
 // `hc_run` is timed by wrapping `WebAssembly.Instance`, so the generated binding is used
 // unchanged.
 const SAMPLES = 10000;
+const D_CAP = 320 * 1024;
 const LIMITS = { bytes: 1n << 31n, steps: 1n << 44n };
 const LOCAL = 100, REMOTE = 101;
 
@@ -121,7 +122,13 @@ async function cell(doc, call, pos, run) {
 
 // One document, four cells. `pick(i)` gives the base `Text` of sample i (a random block for
 // D-blocks); typing cells keep one replica (one per block for D-blocks) and a cursor in it.
-async function measure(b, doc, bases, ch, next) {
+async function measure(b, doc, bases, ch, next, typingBases = bases, cap) {
+  let peak = 0;
+  const withinCap = r => {
+    if (cap === undefined) return;
+    if (r.len > cap) throw new Error(`${doc} exceeded ${cap} encoded bytes: ${r.len}`);
+    peak = Math.max(peak, r.len);
+  };
   const big = Math.max(...bases.map(x => x.length));
   const work = replica(new Uint8Array(big)), other = replica(new Uint8Array(big));
   const len = bases.map(scalars);
@@ -130,37 +137,38 @@ async function measure(b, doc, bases, ch, next) {
   await cell(doc, 'keystroke', 'random', () => {
     const [k, at] = pickRandom();
     reset(work, bases[k]);
-    return keystroke(b, work, LOCAL, counter++, at, ch);
+    const t = keystroke(b, work, LOCAL, counter++, at, ch);
+    withinCap(work);
+    return t;
   });
   await cell(doc, 'apply', 'random', () => {
     const [k, at] = pickRandom();
     reset(other, bases[k]);
     const { op } = keystroke(b, other, REMOTE, counter++, at, ch);
     reset(work, bases[k]);
-    return remote(b, work, op);
+    const t = remote(b, work, op);
+    withinCap(work);
+    return t;
   });
   for (const call of ['keystroke', 'apply']) {
-    const mine = bases.map(x => replica(x)), theirs = bases.map(x => replica(x));
-    const cursor = len.map(n => next(n + 1));
-    const counters = bases.map(() => 0);
+    const mine = typingBases.map(replica), theirs = typingBases.map(replica);
+    const cursor = typingBases.map(x => next(scalars(x) + 1));
+    const counters = typingBases.map(() => 0);
     await cell(doc, call, 'typing', () => {
       const k = next(bases.length);
       const at = cursor[k]++;
-      if (call === 'keystroke') return keystroke(b, mine[k], LOCAL, counters[k]++, at, ch);
-      const { op } = keystroke(b, theirs[k], REMOTE, counters[k]++, at, ch);
-      return remote(b, mine[k], op);
+      let t;
+      if (call === 'keystroke') {
+        t = keystroke(b, mine[k], LOCAL, counters[k]++, at, ch);
+      } else {
+        const { op } = keystroke(b, theirs[k], REMOTE, counters[k]++, at, ch);
+        t = remote(b, mine[k], op);
+      }
+      withinCap(mine[k]);
+      return t;
     });
   }
-}
-
-// pass(take t: Text) -> Text: the in-guest floor of decoding and encoding the value.
-async function floor(b, doc, base) {
-  const r = replica(base);
-  await cell(doc, 'pass', 'none', () => {
-    const t0 = performance.now();
-    check(b.rawInto.calls.pass(r.buf, r.buf.subarray(0, r.len), LIMITS), 'pass');
-    return { whole: performance.now() - t0, guest: guestMs };
-  });
+  if (cap !== undefined) await log({ kind: 'capacity', doc, base_bytes: big, peak_bytes: peak, cap_bytes: cap });
 }
 
 // The smallest `bytes` budget under which one keystroke on `base` returns: the guest's peak
@@ -184,17 +192,22 @@ try {
   const { load } = await import('./sdk/index.js');
   const b = await load(await fetch('./sdk/compute.wasm'));
   const get = async name => new Uint8Array(await (await fetch(`./docs/${name}`)).arrayBuffer());
-  const blocks = split(await get('blocks.bin')), one = await get('one.bin'), wide = await get('wide.bin');
-  await log({ kind: 'env', userAgent: navigator.userAgent, crossOriginIsolated, hardwareConcurrency: navigator.hardwareConcurrency, blocks: blocks.length });
+  await log({ kind: 'env', userAgent: navigator.userAgent, crossOriginIsolated, hardwareConcurrency: navigator.hardwareConcurrency });
   const next = rng(0x5A2);
-  const x = enc.encode('x'), e = enc.encode('é');
-  await measure(b, 'D-blocks', blocks, x, next);
-  await measure(b, 'D-one', [one], x, next);
-  await measure(b, 'D-wide', [wide], e, next);
-  await floor(b, 'D-one', one);
-  await floor(b, 'D-wide', wide);
-  const at = next(scalars(one) + 1);
-  await log({ kind: 'heap', doc: 'D-one', call: 'keystroke', at, peak_bytes: heapPeak(b, one, at, x), encoded_bytes: one.length });
+  const x = enc.encode('x');
+  if (new URL(location.href).searchParams.get('mode') !== 'd-cap') {
+    await measure(b, 'D-blocks', split(await get('blocks.bin')), x, next);
+  }
+  for (const [doc, ch] of [['D-cap-ascii', x], ['D-cap-wide', enc.encode('é')]]) {
+    const base = await get(`${doc}.bin`);
+    const typing = await get(`${doc}-typing.bin`);
+    if (base.length !== D_CAP - 128 || typing.length !== base.length - SAMPLES * ch.length) {
+      throw new Error(`${doc} fixture sizes are wrong: ${base.length}, ${typing.length}`);
+    }
+    await measure(b, doc, [base], ch, next, [typing], D_CAP);
+    const at = next(scalars(base) + 1);
+    await log({ kind: 'heap', doc, call: 'keystroke', at, peak_bytes: heapPeak(b, base, at, ch), encoded_bytes: base.length });
+  }
   await post('/done', {});
 } catch (err) {
   await post('/done', { error: String(err && err.stack || err) });

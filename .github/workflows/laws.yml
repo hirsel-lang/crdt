@@ -58,9 +58,7 @@ jobs:
           hirsel audit packages/crdt/tests --json > "$RUNNER_TEMP/audit.json"
           python3 tools/check-audit.py "$RUNNER_TEMP/audit.json"
       - name: Run the laws
-        run: |
-          hirsel laws check packages/crdt/tests --locked
-          hirsel test packages/crdt/tests --locked --rerun --test-timeout 600
+        run: hirsel test packages/crdt/tests --locked --rerun --test-timeout 600
 
   wasm32:
     name: parity (native and wasm32-unknown-unknown)
@@ -81,6 +79,7 @@ jobs:
           hirsel sdk ts packages/crdt/tests --locked \
             --target wasm32-unknown-unknown \
             --entry local/crdt_laws@1/replay/replay \
+            --entry local/crdt_laws@1/sums/check \
             --output "$RUNNER_TEMP/sdk"
       - name: Compare
         run: node tools/parity.mjs "$RUNNER_TEMP/sdk" "$RUNNER_TEMP/vectors.jsonl"

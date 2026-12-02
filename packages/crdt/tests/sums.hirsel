@@ -1,0 +1,73 @@
+// The verification pass recomputes every prefix from run zero. Exercise both edit entry
+// points and verify immediately, before the next edit could overwrite a bad checkpoint.
+pub fn check(seed: u64) -> bool {
+    let mut g = std.rand.new(0x5A65, seed)
+    let mut local = crdt.new(0)
+    let mut remote = crdt.new(0)
+    let mut a = crdt.Author(site: 1, counter: 0)
+    let mut b = crdt.Author(site: 2, counter: 0)
+    let mut i: u64 = 0
+    while i < 288 {
+        let n = crdt.len(local)
+        let mut ops: List[crdt.Op] = list.new()
+        if i < 128 {
+            // Alternating sites makes every append a distinct run, including at the
+            // 64-run boundary. Each run has room for a later split.
+            if i % 2 == 0 {
+                let Ok(()) = crdt.insert(mut local, mut a, mut ops, n, "a😀é") else {
+                    return false
+                }
+            } else {
+                let Ok(()) = crdt.insert(mut local, mut b, mut ops, n, "中bc") else {
+                    return false
+                }
+            }
+        } else if i < 130 {
+            // Split the last run to create checkpoint 128, then merge its tombstones
+            // to remove that checkpoint again.
+            let at: u64 = 127 * 3 + if i == 128 {
+                1u64
+            } else {
+                0u64
+            }
+            let Ok(()) = crdt.delete(mut local, mut ops, at, n - at) else {
+                return false
+            }
+        } else if n > 0 && std.rand.below(mut g, 3) == 0 {
+            let at = std.rand.below(mut g, n)
+            let burst = std.rand.below(mut g, 7) + 1
+            let count = if burst < n - at {
+                burst
+            } else {
+                n - at
+            }
+            let Ok(()) = crdt.delete(mut local, mut ops, at, count) else {
+                return false
+            }
+        } else {
+            let at = std.rand.below(mut g, n + 1)
+            let ch = if std.rand.below(mut g, 2) == 0 {
+                "x"
+            } else {
+                "😀é"
+            }
+            let Ok(()) = crdt.insert(mut local, mut a, mut ops, at, ch) else {
+                return false
+            }
+        }
+        let mut edits: List[crdt.Edit] = list.new()
+        for op in ops {
+            let Ok(()) = crdt.apply(mut remote, mut edits, op) else {
+                return false
+            }
+            if !crdt.verify(remote) {
+                return false
+            }
+        }
+        if !crdt.verify(local) || trace.encoded(local) != trace.encoded(remote) {
+            return false
+        }
+        i += 1
+    }
+    true
+}

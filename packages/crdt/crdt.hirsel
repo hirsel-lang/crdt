@@ -2150,10 +2150,18 @@ fn settled(runs: Bytes) -> Bytes {
 fn reindex(mut t: Text) {
     let nr = run_count(t)
     let mut keys: List[(u32, u64, u64, u64)] = list.new()
+    let mut sums: Bytes = list.new()
+    let mut c = Cum(scalars: 0, units: 0, octets: 0)
     let mut r: u64 = 0
     while r < nr {
+        if r % BLOCK == 0 {
+            push_word(mut sums, c.scalars)
+            push_word(mut sums, c.units)
+            push_word(mut sums, c.octets)
+        }
         let y = run_at(t.runs, r)
         list.push(mut keys, (y.site, y.counter, y.ids, r))
+        c = plus(c, y)
         r += 1
     }
     list.sort(mut keys, fn(a: (u32, u64, u64, u64), b: (u32, u64, u64, u64)) -> Order {
@@ -2174,8 +2182,7 @@ fn reindex(mut t: Text) {
         push_word(mut index, ord)
     }
     t.index = index
-    t.sums = list.new()
-    rebuild_sums(mut t, 0)
+    t.sums = take sums
 }
 
 // The `marks` column for the pieces of `raw`, a column in any order whose anchors name
@@ -2726,6 +2733,7 @@ fn normalize(fresh: Bytes) -> Bytes {
 
 // Replaces runs lo..hi with `fresh` and brings `index` and `sums` up to date.
 fn replace(mut t: Text, lo: u64, hi: u64, fresh: Bytes) {
+    rebuild_sums(mut t, lo, hi, fresh)
     let mut r = lo
     while r < hi {
         let y = run_at(t.runs, r)
@@ -2759,30 +2767,74 @@ fn replace(mut t: Text, lo: u64, hi: u64, fresh: Bytes) {
         splice(mut t.index, i * IDX, 0, rec)
         j += 1
     }
-    rebuild_sums(mut t, lo / BLOCK)
 }
 
-fn rebuild_sums(mut t: Text, from_block: u64) {
-    let nr = run_count(t)
-    let mut b = from_block
-    if b > 0 && b * SUM >= list.len(t.sums) {
+// Before splicing runs, translate each affected checkpoint from its old prefix. A suffix
+// checkpoint moves by the splice's change in run count, so it only crosses the few runs
+// added or removed by the splice. Work backwards so a new last checkpoint can still read
+// the old last checkpoint.
+fn rebuild_sums(mut t: Text, lo: u64, hi: u64, fresh: Bytes) {
+    let old_nr = run_count(t)
+    let new_hi = lo + list.len(fresh) / RUN
+    let new_nr = old_nr - hi + new_hi
+    let old_blocks = list.len(t.sums) / SUM
+    let new_blocks = (new_nr + BLOCK - 1) / BLOCK
+    let first = lo / BLOCK + 1
+    if new_blocks > old_blocks {
+        list.fill(mut t.sums, (new_blocks - old_blocks) * SUM, 0)
+    } else {
+        list.truncate(mut t.sums, new_blocks * SUM)
+    }
+    if new_blocks <= first {
+        return
+    }
+    let prefix = before(t, lo)
+    let old_end = sum_runs(t.runs, lo, hi, prefix)
+    let new_end = sum_runs(fresh, 0, new_hi - lo, prefix)
+    let mut b = new_blocks
+    while b > first {
         b -= 1
-    }
-    let mut c = Cum(scalars: 0, units: 0, octets: 0)
-    if b * SUM < list.len(t.sums) {
-        c = sum_at(t, b)
-    }
-    list.truncate(mut t.sums, b * SUM)
-    let mut r = b * BLOCK
-    while r < nr {
-        if r % BLOCK == 0 {
-            push_word(mut t.sums, c.scalars)
-            push_word(mut t.sums, c.units)
-            push_word(mut t.sums, c.octets)
+        let r = b * BLOCK
+        let c = if r < new_hi {
+            sum_runs(fresh, 0, r - lo, prefix)
+        } else {
+            let at = hi + r - new_hi
+            let old = if b >= old_blocks {
+                before(t, at)
+            } else {
+                let base = sum_at(t, b)
+                if at >= r {
+                    sum_runs(t.runs, r, at, base)
+                } else {
+                    minus(base, sum_runs(t.runs, at, r, Cum(scalars: 0, units: 0, octets: 0)))
+                }
+            }
+            Cum(scalars: old.scalars - old_end.scalars + new_end.scalars, units: old.units -
+                old_end.units + new_end.units, octets: old.octets - old_end.octets + new_end.octets)
         }
-        c = plus(c, run_at(t.runs, r))
-        r += 1
+        put_word(mut t.sums, b * SUM, c.scalars)
+        put_word(mut t.sums, b * SUM + 4, c.units)
+        put_word(mut t.sums, b * SUM + 8, c.octets)
     }
+}
+
+fn sum_runs(runs: Bytes, lo: u64, hi: u64, base: Cum) -> Cum {
+    let mut c = base
+    let mut at = lo * RUN
+    while at < hi * RUN {
+        let flags: u32 = list.word_le(runs, at + 20)
+        if flags & DEAD == 0 {
+            c.scalars += word(runs, at + 8)
+        }
+        c.units += word(runs, at + 12)
+        c.octets += word(runs, at + 16)
+        at += RUN
+    }
+    c
+}
+
+fn minus(a: Cum, b: Cum) -> Cum {
+    Cum(scalars: a.scalars - b.scalars, units: a.units - b.units, octets: a.octets - b.octets)
 }
 
 // Replaces `remove` octets at `at` with `add`.
@@ -2869,13 +2921,7 @@ fn before(t: Text, r: u64) -> Cum {
     if b >= nb {
         b = nb - 1
     }
-    let mut c = sum_at(t, b)
-    let mut i = b * BLOCK
-    while i < r {
-        c = plus(c, run_at(t.runs, i))
-        i += 1
-    }
-    c
+    sum_runs(t.runs, b * BLOCK, r, sum_at(t, b))
 }
 
 // The run and offset holding live scalar `at` (< len), and the totals before that run.

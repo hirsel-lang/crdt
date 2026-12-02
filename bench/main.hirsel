@@ -1,6 +1,6 @@
 // The §6.2 spike, native arm, and the trace statistics. One run:
 //
-//   1. builds D-blocks, D-one and D-wide (bench/docs.hirsel) and writes each encoded `Text`
+//   1. builds D-blocks, D-cap, D-one and D-wide (bench/docs.hirsel) and writes each encoded `Text`
 //      to DIR (blocks.bin holds the 20,000 blocks back to back) for the browser arm;
 //   2. times 10,000 keystrokes and 10,000 remote applies per document, at a random index and
 //      at a typing position, in this process;
@@ -15,7 +15,11 @@
 // authored by site REMOTE on a second replica, untimed.
 const SAMPLES: u64 = 10000
 
-pub fn main(files: Dir, c: Clock, out: Stdout) -> Result[(), WriteError] waits {
+pub fn main(files: Dir, c: Clock, out: Stdout, argv: Args) -> Result[(), WriteError] waits {
+    if args.len(argv) == 1 && option.unwrap(args.get(argv, 0)) == "d-cap" {
+        return cap_cells(files, c, out)
+    }
+    cap_cells(files, c, out)?
     let t0 = host.mono_ns(c)
     let mut blocks: List[crdt.Text] = list.with_capacity(docs.BLOCKS)
     let mut i: u64 = 0
@@ -44,12 +48,64 @@ pub fn main(files: Dir, c: Clock, out: Stdout) -> Result[(), WriteError] waits {
     cell_line(out, "D-blocks", "keystroke", "typing", blocks_typing(blocks, mut g, c, false))?
     cell_line(out, "D-blocks", "apply", "typing", blocks_typing(blocks, mut g, c, true))?
     for (name, d, ch) in[("D-one", one, "x"), ("D-wide", wide, "é")] {
-        cell_line(out, name, "keystroke", "random", random(d, ch, mut g, c, false))?
-        cell_line(out, name, "apply", "random", random(d, ch, mut g, c, true))?
-        cell_line(out, name, "keystroke", "typing", typing(d, ch, mut g, c, false))?
-        cell_line(out, name, "apply", "typing", typing(d, ch, mut g, c, true))?
+        document_cells(out, name, d, d, ch, mut g, c, false)?
     }
     traces(files, out)
+}
+
+fn cap_cells(files: Dir, c: Clock, out: Stdout) -> Result[(), WriteError] waits {
+    let mut g = std.rand.new(0x5A, 2)
+    for (name, wide, ch) in[("D-cap-ascii", false, "x"), ("D-cap-wide", true, "é")] {
+        let start = host.mono_ns(c)
+        let base = docs.cap(wide, 0)
+        let typing_base = docs.cap(wide, SAMPLES * string.byte_len(ch))
+        let build = host.mono_ns(c) - start
+        assert(crdt.verify(base) && crdt.verify(typing_base))
+        let mut path = string.from(name)
+        string.push(mut path, ".bin")
+        write(files, path, encoded(base))
+        let mut typing_path = string.from(name)
+        string.push(mut typing_path, "-typing.bin")
+        write(files, typing_path, encoded(typing_base))
+        doc_line(out, name, base, build)?
+        document_cells(out, name, base, typing_base, ch, mut g, c, true)?
+    }
+    Ok(())
+}
+
+fn document_cells(out: Stdout, name: String, base: crdt.Text, typing_base: crdt.Text, ch: String,
+    mut g: std.rand.Pcg, c: Clock, cap: bool) -> Result[(), WriteError] waits {
+    for remote in[false, true] {
+        let call = if remote {
+            "apply"
+        } else {
+            "keystroke"
+        }
+        let r = random(base, ch, mut g, c, remote, cap)
+        let t = typing(typing_base, ch, mut g, c, remote, cap)
+        let peak = if r.peak > t.peak {
+            r.peak
+        } else {
+            t.peak
+        }
+        let Samples(ns: random_ns, peak: _) = take r
+        let Samples(ns: typing_ns, peak: _) = take t
+        cell_line(out, name, call, "random", take random_ns)?
+        cell_line(out, name, call, "typing", take typing_ns)?
+        if cap {
+            let mut line = string.from("{\"kind\":\"capacity\",\"arm\":\"native\",\"doc\":\"")
+            string.push(mut line, name)
+            string.push(mut line, "\",\"call\":\"")
+            string.push(mut line, call)
+            string.push(mut line, "\",\"peak_bytes\":")
+            string.push_u64(mut line, peak)
+            string.push(mut line, ",\"cap_bytes\":")
+            string.push_u64(mut line, docs.CAP)
+            string.push(mut line, "}\n")
+            stdout.write(out, line)?
+        }
+    }
+    Ok(())
 }
 
 // ---- Samples ---------------------------------------------------------------------------
@@ -85,9 +141,16 @@ fn sample(mut x: crdt.Text, mut y: crdt.Text, at: u64, ch: String, counter: u32,
     }
 }
 
-fn random(d: crdt.Text, ch: String, mut g: std.rand.Pcg, c: Clock, remote: bool) -> List[u64] {
+type Samples {
+    ns: List[u64],
+    peak: u64
+}
+
+fn random(d: crdt.Text, ch: String, mut g: std.rand.Pcg, c: Clock, remote: bool, cap: bool) ->
+    Samples {
     let mut ns: List[u64] = list.with_capacity(SAMPLES)
     let mut counter: u32 = 0
+    let mut peak: u64 = 0
     while list.len(ns) < SAMPLES {
         let mut x: crdt.Text = clone(d)
         let mut y: crdt.Text = if remote {
@@ -97,13 +160,20 @@ fn random(d: crdt.Text, ch: String, mut g: std.rand.Pcg, c: Clock, remote: bool)
         }
         let at = std.rand.below(mut g, crdt.len(d) + 1)
         let k = sample(mut x, mut y, at, ch, counter, c, remote)
+        if cap {
+            let size = check_cap(x)
+            if size > peak {
+                peak = size
+            }
+        }
         list.push(mut ns, k.ns)
         counter = k.counter
     }
-    ns
+    Samples(ns: take ns, peak)
 }
 
-fn typing(d: crdt.Text, ch: String, mut g: std.rand.Pcg, c: Clock, remote: bool) -> List[u64] {
+fn typing(d: crdt.Text, ch: String, mut g: std.rand.Pcg, c: Clock, remote: bool, cap: bool) ->
+    Samples {
     let mut ns: List[u64] = list.with_capacity(SAMPLES)
     let mut x: crdt.Text = clone(d)
     let mut y: crdt.Text = if remote {
@@ -113,13 +183,29 @@ fn typing(d: crdt.Text, ch: String, mut g: std.rand.Pcg, c: Clock, remote: bool)
     }
     let mut at = std.rand.below(mut g, crdt.len(d) + 1)
     let mut counter: u32 = 0
+    let mut peak: u64 = 0
     while list.len(ns) < SAMPLES {
         let k = sample(mut x, mut y, at, ch, counter, c, remote)
+        if cap {
+            let size = check_cap(x)
+            if size > peak {
+                peak = size
+            }
+        }
         list.push(mut ns, k.ns)
         counter = k.counter
         at += 1
     }
-    ns
+    Samples(ns: take ns, peak)
+}
+
+fn check_cap(t: crdt.Text) -> u64 {
+    let codec: std.codec.Codec[crdt.Text] = std.codec.of()
+    let Ok(size) = std.codec.encoded_len(codec, t) else {
+        fail("D-cap result does not encode")
+    }
+    assert(size <= docs.CAP)
+    size
 }
 
 fn blocks_random(bs: List[crdt.Text], mut g: std.rand.Pcg, c: Clock, remote: bool) -> List[u64] {
