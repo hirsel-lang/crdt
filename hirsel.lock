@@ -1,31 +1,37 @@
-# hirsel.lock: written by hirsel; do not edit.
-version = 2
-
-[[package]]
-id = "hirsel.ai/crdt@1"
-version = "1.0.0"
-source = "member:packages/crdt"
-edges = ["std@1"]
-
-[[package]]
-id = "local/crdt_bench@1"
-version = "1.0.0"
-source = "member:bench"
-edges = ["hirsel.ai/crdt@1", "std@1"]
-
-[[package]]
-id = "local/crdt_laws@1"
-version = "1.0.0"
-source = "member:packages/crdt/tests"
-edges = ["hirsel.ai/crdt@1", "std@1"]
-
-[[package]]
-id = "local/crdt_oracle@1"
-version = "1.0.0"
-source = "member:oracle/kernel"
-edges = ["hirsel.ai/crdt@1", "local/crdt_laws@1", "std@1"]
-
-[[package]]
-id = "std@1"
-source = "toolchain"
-edges = []
+// hirsel.lock: written by hirsel; do not edit.
+pkg_v1.Lock(
+    packages: [
+        ("hirsel.ai/crdt@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "packages/crdt",
+            ),
+            edges: ["std@1"],
+        )),
+        ("local/crdt_bench@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "bench",
+            ),
+            edges: ["hirsel.ai/crdt@1", "std@1"],
+        )),
+        ("local/crdt_laws@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "packages/crdt/tests",
+            ),
+            edges: ["hirsel.ai/crdt@1", "std@1"],
+        )),
+        ("local/crdt_oracle@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "oracle/kernel",
+            ),
+            edges: ["hirsel.ai/crdt@1", "local/crdt_laws@1", "std@1"],
+        )),
+        ("std@1", LockRow(
+            kind: Toolchain,
+            edges: [],
+        )),
+    ],
+)

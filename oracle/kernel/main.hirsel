@@ -283,9 +283,9 @@ fn refusal(name: String, why: String) -> String {
 }
 
 fn read_job(s: String, mut c: std.json.Cursor) -> Result[Job, std.json.Error] {
-    std.json.record_of(s, mut c, Job(name: string.new(), replicas: 0, full: list.new(),
-        steps: list.new()), fn(key: String, input: String, mut v: std.json.Cursor, mut j: Job) ->
-        Result[(), std.json.Error] {
+    std.json.record_of(s, mut c,
+        Job(name: string.new(), replicas: 0, full: list.new(), steps: list.new()), fn(key: String,
+        input: String, mut v: std.json.Cursor, mut j: Job) -> Result[(), std.json.Error] {
         if key == "name" {
             j.name = json_text(input, mut v)?
         } else if key == "replicas" {

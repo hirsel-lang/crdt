@@ -126,8 +126,8 @@ pub fn type_text(mut m: Model, site: u32, counter: u32, at: u64, text: String) -
         attach(mut m, site, int.narrow(first + j), chars[j], l2, right)
         j += 1
     }
-    Insert(crdt.Insert(epoch: m.epoch, id: crdt.Id(site, counter), left, right, text: string.from(
-        text)))
+    Insert(crdt.Insert(epoch: m.epoch, id: crdt.Id(site, counter), left, right,
+        text: string.from(text)))
 }
 
 // For an anchor on a tombstone of the gap seq[lo..hi], with text placed directly before
@@ -440,8 +440,8 @@ fn apply_mark(mut m: Model, x: crdt.Mark) -> Result[List[crdt.Edit], trace.Refus
             }
         } else {
             match open {
-                Some((f, f16)) => list.push(mut edits, Marked(from: f, to: i, from16: f16,
-                    to16: at16, key: string.from(x.key))),
+                Some((f, f16)) => list.push(mut edits,
+                    Marked(from: f, to: i, from16: f16, to16: at16, key: string.from(x.key))),
                 None => {},
             }
             open = None
@@ -450,8 +450,8 @@ fn apply_mark(mut m: Model, x: crdt.Mark) -> Result[List[crdt.Edit], trace.Refus
         i += 1
     }
     match open {
-        Some((f, f16)) => list.push(mut edits, Marked(from: f, to: i, from16: f16, to16: at16,
-            key: string.from(x.key))),
+        Some((f, f16)) => list.push(mut edits,
+            Marked(from: f, to: i, from16: f16, to16: at16, key: string.from(x.key))),
         None => {},
     }
     Ok(edits)
@@ -810,8 +810,8 @@ pub fn content(m: Model) -> String {
 pub fn elements(m: Model) -> List[trace.Elem] {
     let mut out: List[trace.Elem] = list.new()
     for k in order(m) {
-        list.push(mut out, trace.Elem(site: m.nodes[k].site, counter: m.nodes[k].counter,
-            dead: m.nodes[k].dead))
+        list.push(mut out,
+            trace.Elem(site: m.nodes[k].site, counter: m.nodes[k].counter, dead: m.nodes[k].dead))
     }
     out
 }

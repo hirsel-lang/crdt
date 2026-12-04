@@ -274,8 +274,8 @@ pub fn generate(seed: u64) -> Case {
     }
     let replicas: u32 = int.narrow(list.len(w.models))
     let World(outcomes, log, models, steps, ..) = w
-    Case(trace: trace.Trace(epoch: at_epoch, replicas, steps), expect: Expect(outcomes, log,
-        models))
+    Case(trace: trace.Trace(epoch: at_epoch, replicas, steps),
+        expect: Expect(outcomes, log, models))
 }
 
 fn typing(mut w: World, mut g: std.rand.Pcg, r: u64) {
@@ -378,8 +378,8 @@ fn marking(mut w: World, mut g: std.rand.Pcg, r: u64) {
         value = Some(v)
     }
     let e: u32 = int.narrow(std.rand.below(mut g, 4))
-    perform(mut w, Marking(replica: int.narrow(r), from, to, key: string.from(key), value,
-        expand: e))
+    perform(mut w,
+        Marking(replica: int.narrow(r), from, to, key: string.from(key), value, expand: e))
 }
 
 fn deliver(mut w: World, r: u64, k: u64) {
@@ -520,8 +520,8 @@ fn probe_stretch(mut w: World, mut g: std.rand.Pcg, r: u64) {
         k += 1
     }
     if list.len(done) > 0 {
-        perform(mut w, Stretched(replica: int.narrow(r), op: int.narrow(done[std.rand.below(mut g,
-            list.len(done))])))
+        perform(mut w, Stretched(replica: int.narrow(r),
+            op: int.narrow(done[std.rand.below(mut g, list.len(done))])))
     }
 }
 
@@ -755,8 +755,8 @@ pub fn epochs(seed: u64) -> Epochs {
         while q < list.len(s.w.log) {
             list.push(mut mine, q)
             match s.w.log[q] {
-                Insert(x) => list.push(mut typed, Typed(id: x.id, count: narrow(list.len(
-                    model.scalars(x.text))))),
+                Insert(x) => list.push(mut typed,
+                    Typed(id: x.id, count: narrow(list.len(model.scalars(x.text))))),
                 _ => {},
             }
             q += 1
@@ -836,8 +836,8 @@ pub fn epochs(seed: u64) -> Epochs {
     let mut clients: List[Client] = list.new()
     ci = 0
     while ci < nc {
-        list.push(mut clients, Client(replica: narrow(sites + 1 + ci), slot: slots[ci],
-            last: narrow(s.cb[ci][0])))
+        list.push(mut clients,
+            Client(replica: narrow(sites + 1 + ci), slot: slots[ci], last: narrow(s.cb[ci][0])))
         ci += 1
     }
     let last = narrow(s.blocks[0])
@@ -1103,16 +1103,16 @@ fn splitting(mut s: Stage, mut g: std.rand.Pcg) {
     while c < list.len(s.cb) {
         if s.sent[c] {
             let r = s.cb[c][0]
-            raw(mut s, Splitting(replica: narrow(r), at: index, expand: x, epoch: e,
-                right_epoch: e + 1))
+            raw(mut s,
+                Splitting(replica: narrow(r), at: index, expand: x, epoch: e, right_epoch: e + 1))
             let half = list.len(s.st.texts) - 1
             list.push(mut s.cb[c], half)
         } else {
             // The Place's anchor, named on the carried text.
             let car = cars[c]
             let (ci, cx) = cut_of(s.st.texts[car], at)
-            raw(mut s, Splitting(replica: narrow(car), at: ci, expand: cx, epoch: e,
-                right_epoch: e + 1))
+            raw(mut s,
+                Splitting(replica: narrow(car), at: ci, expand: cx, epoch: e, right_epoch: e + 1))
             let half = list.len(s.st.texts) - 1
             let ops = copy_of(s.pl[c][0])
             let (t0, left_ops) = replay(mut s, b, car, ops)
@@ -1263,8 +1263,8 @@ fn submit(mut s: Stage, mut g: std.rand.Pcg, group: List[u64]) {
     for c in group {
         list.push(mut sites, narrow(s.sites + 1 + c + 1))
     }
-    list.push(mut s.commits, Commit(done: list.len(s.w.steps), blocks, layout: flat, sites,
-        swapped: s.swapped))
+    list.push(mut s.commits,
+        Commit(done: list.len(s.w.steps), blocks, layout: flat, sites, swapped: s.swapped))
     // The group's scalars are committed text from here on: each joins the layout after the
     // committed element its block holds before it.
     let mut lay: List[List[crdt.Id]] = list.new()
@@ -1338,8 +1338,8 @@ pub fn junction(seed: u64) -> Junction {
     }
     let toward: u32 = narrow(std.rand.below(mut g, 4))
     let half = narrow(list.len(w.models))
-    perform(mut w, Splitting(replica: 0, at, expand: toward, epoch: at_epoch + 1,
-        right_epoch: at_epoch + 2))
+    perform(mut w,
+        Splitting(replica: 0, at, expand: toward, epoch: at_epoch + 1, right_epoch: at_epoch + 2))
     perform(mut w, Joining(replica: 0, right: half, epoch: at_epoch + 3))
     perform(mut w, Typing(replica: 0, at, text: piece(std.rand.below(mut g, PIECES))))
     // The run starts with the history's replicas; the split makes replica `half`.
@@ -1493,8 +1493,8 @@ pub fn dropped(seed: u64) -> Dropped {
     let mut ks: List[u32] = list.new()
     for q in rest {
         match w.log[q] {
-            Insert(x) => list.push(mut typed, Typed(id: x.id, count: narrow(list.len(model.scalars(
-                x.text))))),
+            Insert(x) => list.push(mut typed,
+                Typed(id: x.id, count: narrow(list.len(model.scalars(x.text))))),
             _ => {},
         }
         list.push(mut ks, narrow(q))

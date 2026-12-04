@@ -463,8 +463,8 @@ pub fn with_clock(t: crdt.Text, clock: u32) -> Option[crdt.Text] {
     match std.codec.decode(cc, encoded(t)) {
         Ok(c) => {
             let Columns(epoch, runs, text, index, sums, marks, ..) = c
-            match std.codec.decode(tc, encoded(Columns(epoch, clock, runs, text, index, sums,
-                marks))) {
+            match std.codec.decode(tc,
+                encoded(Columns(epoch, clock, runs, text, index, sums, marks))) {
                 Ok(out) => Some(out),
                 Error(_) => None,
             }

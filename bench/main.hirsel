@@ -47,7 +47,7 @@ pub fn main(files: Dir, c: Clock, out: Stdout, argv: Args) -> Result[(), WriteEr
     cell_line(out, "D-blocks", "apply", "random", blocks_random(blocks, mut g, c, true))?
     cell_line(out, "D-blocks", "keystroke", "typing", blocks_typing(blocks, mut g, c, false))?
     cell_line(out, "D-blocks", "apply", "typing", blocks_typing(blocks, mut g, c, true))?
-    for (name, d, ch) in[("D-one", one, "x"), ("D-wide", wide, "é")] {
+    for (name, d, ch) in [("D-one", one, "x"), ("D-wide", wide, "é")] {
         document_cells(out, name, d, d, ch, mut g, c, false)?
     }
     traces(files, out)
@@ -55,7 +55,7 @@ pub fn main(files: Dir, c: Clock, out: Stdout, argv: Args) -> Result[(), WriteEr
 
 fn cap_cells(files: Dir, c: Clock, out: Stdout) -> Result[(), WriteError] waits {
     let mut g = std.rand.new(0x5A, 2)
-    for (name, wide, ch) in[("D-cap-ascii", false, "x"), ("D-cap-wide", true, "é")] {
+    for (name, wide, ch) in [("D-cap-ascii", false, "x"), ("D-cap-wide", true, "é")] {
         let start = host.mono_ns(c)
         let base = docs.cap(wide, 0)
         let typing_base = docs.cap(wide, SAMPLES * string.byte_len(ch))
@@ -75,7 +75,7 @@ fn cap_cells(files: Dir, c: Clock, out: Stdout) -> Result[(), WriteError] waits 
 
 fn document_cells(out: Stdout, name: String, base: crdt.Text, typing_base: crdt.Text, ch: String,
     mut g: std.rand.Pcg, c: Clock, cap: bool) -> Result[(), WriteError] waits {
-    for remote in[false, true] {
+    for remote in [false, true] {
         let call = if remote {
             "apply"
         } else {
@@ -371,15 +371,15 @@ fn parse(src: String) -> List[Trace] {
             }
             let n = list.len(all)
             let mut tr = list.set(mut all, n - 1, empty_trace())
-            list.push(mut tr.txns, Txn(agent: num(f[1]), parents: take parents,
-                patches: list.new()))
+            list.push(mut tr.txns,
+                Txn(agent: num(f[1]), parents: take parents, patches: list.new()))
             let _ = list.set(mut all, n - 1, take tr)
         } else if k == "p" {
             let n = list.len(all)
             let mut tr = list.set(mut all, n - 1, empty_trace())
             let m = list.len(tr.txns)
-            let mut tx = list.set(mut tr.txns, m - 1, Txn(agent: 0, parents: list.new(),
-                patches: list.new()))
+            let mut tx = list.set(mut tr.txns, m - 1,
+                Txn(agent: 0, parents: list.new(), patches: list.new()))
             list.push(mut tx.patches, Patch(pos: num(f[1]), del: num(f[2]), ins: unhex(f[3])))
             let _ = list.set(mut tr.txns, m - 1, take tx)
             let _ = list.set(mut all, n - 1, take tr)

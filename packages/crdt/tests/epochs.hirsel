@@ -1175,8 +1175,8 @@ fn kept(c: gen.Dropped) -> Result[(), String] {
         next += 1
     }
     if next < list.len(got) {
-        return Error(out_of_place("an element the optimistic text lacks or that was lost",
-            got[next]))
+        return Error(
+            out_of_place("an element the optimistic text lacks or that was lost", got[next]))
     }
     Ok(())
 }
@@ -1228,8 +1228,8 @@ fn text_typed_at_a_junction_reads_the_marks_it_would_without_the_split_and_join(
         let mut k = n - 3
         while k < n {
             match rp.outcomes[k] {
-                Refused(_) => return Error(seeded(seed,
-                    "(f) the split, join or typing was refused")),
+                Refused(_) => return Error(
+                    seeded(seed, "(f) the split, join or typing was refused")),
                 _ => {},
             }
             k += 1
@@ -1244,8 +1244,8 @@ fn text_typed_at_a_junction_reads_the_marks_it_would_without_the_split_and_join(
         }
         if list.compare_bytes(trace.encoded(rp.spans[0]), trace.encoded(model.painted(
             c.models[0]))) != Equal {
-            return Error(seeded(seed,
-                "(f) text typed at the junction reads other marks than the model"))
+            return Error(
+                seeded(seed, "(f) text typed at the junction reads other marks than the model"))
         }
         seed += 1
     }

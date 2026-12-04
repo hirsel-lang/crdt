@@ -639,8 +639,8 @@ pub fn spans(t: Text, mut out: List[Span]) {
             Some(s) => string.push(mut key, s),
             None => {},
         }
-        list.push(mut out, Span(from, to, key, value: clone(list.slice(t.marks, p.value_at,
-            p.end_at))))
+        list.push(mut out,
+            Span(from, to, key, value: clone(list.slice(t.marks, p.value_at, p.end_at))))
         i += 1
     }
 }
@@ -1027,8 +1027,8 @@ fn with_mark(t: Text, gone: List[bool], op: Mark) -> Bytes {
             placed = true
         }
         if !gone[i] {
-            add_piece(mut b, p, list.slice(t.marks, p.key_at, p.value_at), list.slice(t.marks,
-                p.value_at, p.end_at))
+            add_piece(mut b, p, list.slice(t.marks, p.key_at, p.value_at),
+                list.slice(t.marks, p.value_at, p.end_at))
         }
         i += 1
     }
@@ -1173,14 +1173,14 @@ fn holds_mark(t: Text, site: u32, counter: u32) -> bool {
 }
 
 fn same_key(marks: Bytes, a: Piece, b: Piece) -> bool {
-    list.compare_bytes(list.slice(marks, a.key_at, a.value_at), list.slice(marks, b.key_at,
-        b.value_at)) == Equal
+    list.compare_bytes(list.slice(marks, a.key_at, a.value_at),
+        list.slice(marks, b.key_at, b.value_at)) == Equal
 }
 
 // Both absent, or both present with the same bytes.
 fn same_value(x: Bytes, a: Piece, y: Bytes, b: Piece) -> bool {
-    a.valued == b.valued && list.compare_bytes(list.slice(x, a.value_at, a.end_at), list.slice(y,
-        b.value_at, b.end_at)) == Equal
+    a.valued == b.valued && list.compare_bytes(list.slice(x, a.value_at, a.end_at),
+        list.slice(y, b.value_at, b.end_at)) == Equal
 }
 
 // A held piece with the mark's stamp, key, value and anchors.
@@ -1190,8 +1190,8 @@ fn same_piece(marks: Bytes, p: Piece, op: Mark) -> bool {
 
 // A held piece with the mark's stamp, key and value.
 fn same_content(marks: Bytes, p: Piece, op: Mark) -> bool {
-    if p.stamp != op.stamp || list.compare_bytes(string.as_bytes(op.key), list.slice(marks,
-        p.key_at, p.value_at)) != Equal {
+    if p.stamp != op.stamp || list.compare_bytes(string.as_bytes(op.key),
+        list.slice(marks, p.key_at, p.value_at)) != Equal {
         return false
     }
     match op.value {
@@ -1293,8 +1293,8 @@ fn group_spans(t: Text, marks: Bytes, g0: u64, g1: u64) -> List[(u64, u64, u64)]
             let mut joined = false
             if k > 0 {
                 let (f0, t0, w0) = out[k - 1]
-                if t0 == bounds[x] && same_value(marks, piece_at(marks, w0), marks, piece_at(marks,
-                    w)) {
+                if t0 == bounds[x] && same_value(marks, piece_at(marks, w0), marks,
+                    piece_at(marks, w)) {
                     let _ = list.set(mut out, k - 1, (f0, bounds[x + 1], w0))
                     joined = true
                 }
@@ -1488,8 +1488,8 @@ fn anchor_ok(marks: Bytes, at: u64) -> bool {
 
 // Strictly ascending (key, stamp, site, counter, start, end).
 fn in_order(marks: Bytes, a: Piece, b: Piece) -> bool {
-    match list.compare_bytes(list.slice(marks, a.key_at, a.value_at), list.slice(marks, b.key_at,
-        b.value_at)) {
+    match list.compare_bytes(list.slice(marks, a.key_at, a.value_at),
+        list.slice(marks, b.key_at, b.value_at)) {
         Less => true,
         Greater => false,
         Equal => {
@@ -1612,8 +1612,8 @@ pub fn compact(mut t: Text, at_epoch: u64) -> Result[(), StructureError] {
         // `End`, stays as a closed edge; no other piece may come out with that shape.
         if !closed(p) || (from_start && code(p.end) == code(Start)) || (to_end && code(p.start) ==
             code(End)) {
-            add_piece(mut raw, p, list.slice(t.marks, p.key_at, p.value_at), list.slice(t.marks,
-                p.value_at, p.end_at))
+            add_piece(mut raw, p, list.slice(t.marks, p.key_at, p.value_at),
+                list.slice(t.marks, p.value_at, p.end_at))
         }
         i += 1
     }
@@ -1687,16 +1687,16 @@ pub fn split(mut t: Text, at: Anchor, left_epoch: u64, right_epoch: u64) -> Resu
             if ends_right {
                 q.end = End
             }
-            add_piece(mut lp, q, list.slice(t.marks, p.key_at, p.value_at), list.slice(t.marks,
-                p.value_at, p.end_at))
+            add_piece(mut lp, q, list.slice(t.marks, p.key_at, p.value_at),
+                list.slice(t.marks, p.value_at, p.end_at))
         }
         if ends_right {
             let mut q = piece_at(t.marks, i)
             if starts_left {
                 q.start = Start
             }
-            add_piece(mut rp, q, list.slice(t.marks, p.key_at, p.value_at), list.slice(t.marks,
-                p.value_at, p.end_at))
+            add_piece(mut rp, q, list.slice(t.marks, p.key_at, p.value_at),
+                list.slice(t.marks, p.value_at, p.end_at))
         }
         i += 1
     }
@@ -1791,9 +1791,10 @@ pub fn join(mut t: Text, take right: Text, at_epoch: u64) -> Result[(), Structur
             let mut joined = false
             while s < list.len(starts) && !joined {
                 let q = piece_at(right.marks, starts[s])
-                if !taken[s] && same_mark(p, q) && list.compare_bytes(list.slice(t.marks, p.key_at,
-                    p.value_at), list.slice(right.marks, q.key_at, q.value_at)) == Equal &&
-                    same_value(t.marks, p, right.marks, q) {
+                if !taken[s] && same_mark(p, q) && list.compare_bytes(
+                    list.slice(t.marks, p.key_at, p.value_at),
+                    list.slice(right.marks, q.key_at, q.value_at)) == Equal && same_value(t.marks,
+                    p, right.marks, q) {
                     let _ = list.set(mut taken, s, true)
                     p.end = if code(q.end) == code(Start) {
                         tl
@@ -1811,8 +1812,8 @@ pub fn join(mut t: Text, take right: Text, at_epoch: u64) -> Result[(), Structur
         if code(p.start) == code(End) {
             p.start = hd
         }
-        add_piece(mut raw, p, list.slice(t.marks, p.key_at, p.value_at), list.slice(t.marks,
-            p.value_at, p.end_at))
+        add_piece(mut raw, p, list.slice(t.marks, p.key_at, p.value_at),
+            list.slice(t.marks, p.value_at, p.end_at))
         i += 1
     }
     let mut s: u64 = 0
@@ -1831,8 +1832,8 @@ pub fn join(mut t: Text, take right: Text, at_epoch: u64) -> Result[(), Structur
             if code(q.end) == code(Start) {
                 q.end = tl
             }
-            add_piece(mut raw, q, list.slice(right.marks, q.key_at, q.value_at), list.slice(
-                right.marks, q.value_at, q.end_at))
+            add_piece(mut raw, q, list.slice(right.marks, q.key_at, q.value_at),
+                list.slice(right.marks, q.value_at, q.end_at))
         }
         j += 1
     }
@@ -1885,8 +1886,8 @@ fn rebase_insert(mut t: Text, mut out: List[Op], from: Text, x: Insert) {
                     let y = make_id(x.id.site, c + n)
                     match find(from, y) {
                         Some((r1, k1)) => {
-                            if find(t, y) != None || slot(r1, k1) < last || !same(held_left(t, from,
-                                r1, k1), left) {
+                            if find(t, y) != None || slot(r1, k1) < last || !same(
+                                held_left(t, from, r1, k1), left) {
                                 break
                             }
                             last = slot(r1, k1)
@@ -2297,8 +2298,8 @@ fn canonical(t: Text, raw: Bytes, meeting: bool, shadow: bool) -> Bytes {
     while i < list.len(kept) {
         if !shadow || !gone[i] {
             let p = kept[i]
-            add_piece(mut b, p, list.slice(raw, p.key_at, p.value_at), list.slice(raw, p.value_at,
-                p.end_at))
+            add_piece(mut b, p, list.slice(raw, p.key_at, p.value_at),
+                list.slice(raw, p.value_at, p.end_at))
         }
         i += 1
     }
@@ -2306,8 +2307,8 @@ fn canonical(t: Text, raw: Bytes, meeting: bool, shadow: bool) -> Bytes {
 }
 
 fn piece_order(raw: Bytes, a: Piece, b: Piece) -> Order {
-    match list.compare_bytes(list.slice(raw, a.key_at, a.value_at), list.slice(raw, b.key_at,
-        b.value_at)) {
+    match list.compare_bytes(list.slice(raw, a.key_at, a.value_at),
+        list.slice(raw, b.key_at, b.value_at)) {
         Less => Less,
         Greater => Greater,
         Equal => {
