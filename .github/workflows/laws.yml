@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   laws:
-    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@e22b60b17c9d9f87b8e65a702a1e545fd1431be2
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@4c1aaa178ef5ca2d752575631d38dc0d44d7dcda
     with:
       paths: |-
         packages/crdt
@@ -40,7 +40,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-github@e22b60b17c9d9f87b8e65a702a1e545fd1431be2
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-github@4c1aaa178ef5ca2d752575631d38dc0d44d7dcda
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -64,7 +64,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-github@e22b60b17c9d9f87b8e65a702a1e545fd1431be2
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-github@4c1aaa178ef5ca2d752575631d38dc0d44d7dcda
       - uses: actions/cache@v4
         with:
           path: |
