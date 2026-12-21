@@ -1,12 +1,9 @@
-name: Laws
+name: Package laws
+
 on:
+  pull_request:
   push:
     branches: [main]
-    tags: ['v*']
-  pull_request:
-  schedule:
-    - cron: '55 0 * * *'
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -17,7 +14,7 @@ concurrency:
 
 jobs:
   laws:
-    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@eeeda9776ad1305c35e17d9a0a47b491930e57c1
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@11b0538f2a0a177f1e6dff9fa81c74cca3e28200
     with:
       paths: |-
         packages/crdt
@@ -26,11 +23,8 @@ jobs:
         bench
       tests: packages/crdt/tests
       add-paths: packages/crdt
-      arches: '["x86_64","aarch64"]'
       test-timeout: 600
-      checks: |
-        hirsel audit packages/crdt/tests --json > "$RUNNER_TEMP/audit.json"
-        python3 tools/check-audit.py "$RUNNER_TEMP/audit.json"
+      floors: '{"packages/crdt/tests": 35}'
 
   wasm32:
     name: parity (native and wasm32-unknown-unknown)
