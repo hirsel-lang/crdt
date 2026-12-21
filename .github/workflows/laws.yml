@@ -92,3 +92,30 @@ jobs:
             ${{ runner.temp }}/work/loro.json
             ${{ runner.temp }}/work/kernel.jsonl
           if-no-files-found: ignore
+
+  consumer:
+    name: packed consumer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: source
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: hirsel-lang/testing
+          ref: a03116dd644d646ed760ecc7628c8138886d3944
+          path: ci-testing
+          persist-credentials: false
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@a64703b894fa2256282d081223bb9d1bc986735d
+      - name: Pack, stage, build, run and audit the consumer
+        run: |
+          hirsel run ci-testing/tools/consumer --frozen --dir . -- init source/examples/consumer
+          hirsel pack source/packages/crdt --frozen -o consumer/crdt.hpkg > consumer/CRDT.pack
+          hirsel run ci-testing/tools/consumer --frozen --dir consumer -- stage CRDT
+          hirsel lock consumer
+          hirsel build consumer --frozen -o check-consumer
+          ./check-consumer
+          hirsel audit consumer --frozen --json > consumer/audit.json
+          hirsel run ci-testing/tools/consumer --frozen --dir consumer -- audit crdt

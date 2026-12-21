@@ -1,0 +1,35 @@
+// A consumer of the packed crdt archive: two replicas insert at the same place at once,
+// exchange their operations and must read the same text.
+fn exchange(mut t: crdt.Text, ops: List[crdt.Op]) -> Result[(), Exit] {
+    let mut edits: List[crdt.Edit] = list.new()
+    for op in ops {
+        crdt.apply(mut t, mut edits, op) ?=> |_| Exit(status: 1)
+    }
+    Ok(())
+}
+
+fn text(t: crdt.Text) -> Result[String, Exit] {
+    let mut s = string.new()
+    if !crdt.read(t, mut s, 0, crdt.len(t)) {
+        return Error(Exit(status: 1))
+    }
+    Ok(s)
+}
+
+pub fn main() -> Result[(), Exit] {
+    let mut left = crdt.new(0)
+    let mut right = crdt.new(0)
+    let mut a = crdt.Author(site: 1, counter: 0)
+    let mut b = crdt.Author(site: 2, counter: 0)
+    let mut from_left: List[crdt.Op] = list.new()
+    let mut from_right: List[crdt.Op] = list.new()
+    crdt.insert(mut left, mut a, mut from_left, 0, "ab") ?=> |_| Exit(status: 1)
+    crdt.insert(mut right, mut b, mut from_right, 0, "xy") ?=> |_| Exit(status: 1)
+    exchange(mut left, from_right)?
+    exchange(mut right, from_left)?
+    let (l, r) = (text(left)?, text(right)?)
+    if l != r || crdt.len(left) != 4 || !crdt.verify(left) || !crdt.verify(right) {
+        return Error(Exit(status: 2))
+    }
+    Ok(())
+}
