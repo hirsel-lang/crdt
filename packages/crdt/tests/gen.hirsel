@@ -137,8 +137,16 @@ fn perform(mut w: World, take s: trace.Step) {
                 list.push(mut w.outcomes, Refused(Range))
             } else {
                 if from < to {
-                    let op = model.mark_text(mut w.models[r], r32 + 1, w.counters[r], from, to, key,
-                        value, trace.expansion(e))
+                    let op = model.mark_text(
+                        mut w.models[r],
+                        r32 + 1,
+                        w.counters[r],
+                        from,
+                        to,
+                        key,
+                        value,
+                        trace.expansion(e),
+                    )
                     let c: u64 = int.widen(w.counters[r])
                     let _ = list.set(mut w.counters, r, int.narrow(c + 1))
                     record(mut w, r, take op)
@@ -200,15 +208,33 @@ pub fn copy_step(s: trace.Step) -> trace.Step {
     match s {
         Typing(replica: r, at: at, text: x) => Typing(replica: r, at, text: string.from(x)),
         Erasing(replica: r, at: at, count: n) => Erasing(replica: r, at, count: n),
-        Marking(replica: r, from: from, to: to, key: key, value: value, expand: e) => Marking(
-            replica: r, from, to, key: string.from(key), value: trace.value_copy(value), expand: e),
+        Marking(
+            replica: r,
+            from: from,
+            to: to,
+            key: key,
+            value: value,
+            expand: e,
+        ) => Marking(
+            replica: r,
+            from,
+            to,
+            key: string.from(key),
+            value: trace.value_copy(value),
+            expand: e,
+        ),
         Delivery(replica: r, op: k) => Delivery(replica: r, op: k),
         Restamped(replica: r, op: k) => Restamped(replica: r, op: k),
         Stretched(replica: r, op: k) => Stretched(replica: r, op: k),
         Forking(replica: r) => Forking(replica: r),
         Compacting(replica: r, epoch: e) => Compacting(replica: r, epoch: e),
-        Splitting(replica: r, at: at, expand: x, epoch: e, right_epoch: e2) => Splitting(replica: r,
-            at, expand: x, epoch: e, right_epoch: e2),
+        Splitting(
+            replica: r,
+            at: at,
+            expand: x,
+            epoch: e,
+            right_epoch: e2,
+        ) => Splitting(replica: r, at, expand: x, epoch: e, right_epoch: e2),
         Joining(replica: r, right: r2, epoch: e) => Joining(replica: r, right: r2, epoch: e),
         Rebasing(replica: r, from: r0, ops: ks) => {
             let mut qs: List[u32] = list.new()
@@ -274,8 +300,10 @@ pub fn generate(seed: u64) -> Case {
     }
     let replicas: u32 = int.narrow(list.len(w.models))
     let World(outcomes, log, models, steps, ..) = w
-    Case(trace: trace.Trace(epoch: at_epoch, replicas, steps),
-        expect: Expect(outcomes, log, models))
+    Case(
+        trace: trace.Trace(epoch: at_epoch, replicas, steps),
+        expect: Expect(outcomes, log, models),
+    )
 }
 
 fn typing(mut w: World, mut g: std.rand.Pcg, r: u64) {
@@ -340,11 +368,16 @@ fn marking(mut w: World, mut g: std.rand.Pcg, r: u64) {
         return
     }
     let mut from = std.rand.below(mut g, total)
-    let mut to = from + 1 + std.rand.below(mut g, if total - from < 6 {
-        total - from
-    } else {
-        6
-    })
+    let mut to = from
+        + 1
+        + std.rand.below(
+            mut g,
+            if total - from < 6 {
+                total - from
+            } else {
+                6
+            },
+        )
     let mut key = if std.rand.below(mut g, 2) == 0 {
         "b"
     } else {
@@ -378,8 +411,10 @@ fn marking(mut w: World, mut g: std.rand.Pcg, r: u64) {
         value = Some(v)
     }
     let e: u32 = int.narrow(std.rand.below(mut g, 4))
-    perform(mut w,
-        Marking(replica: int.narrow(r), from, to, key: string.from(key), value, expand: e))
+    perform(
+        mut w,
+        Marking(replica: int.narrow(r), from, to, key: string.from(key), value, expand: e),
+    )
 }
 
 fn deliver(mut w: World, r: u64, k: u64) {
@@ -410,8 +445,11 @@ fn deps_present(m: model.Model, op: crdt.Op) -> bool {
             }
             true
         },
-        Mark(x) => present(m, model.named(x.start)) && present(m, model.named(x.end)) && (x.stamp <=
-            m.clock || x.stamp - m.clock == 1),
+        Mark(
+            x,
+        ) => present(m, model.named(x.start))
+            && present(m, model.named(x.end))
+            && (x.stamp <= m.clock || x.stamp - m.clock == 1),
     }
 }
 
@@ -520,8 +558,13 @@ fn probe_stretch(mut w: World, mut g: std.rand.Pcg, r: u64) {
         k += 1
     }
     if list.len(done) > 0 {
-        perform(mut w, Stretched(replica: int.narrow(r),
-            op: int.narrow(done[std.rand.below(mut g, list.len(done))])))
+        perform(
+            mut w,
+            Stretched(
+                replica: int.narrow(r),
+                op: int.narrow(done[std.rand.below(mut g, list.len(done))]),
+            ),
+        )
     }
 }
 
@@ -755,8 +798,12 @@ pub fn epochs(seed: u64) -> Epochs {
         while q < list.len(s.w.log) {
             list.push(mut mine, q)
             match s.w.log[q] {
-                Insert(x) => list.push(mut typed,
-                    Typed(id: x.id, count: narrow(list.len(model.scalars(x.text))))),
+                Insert(
+                    x,
+                ) => list.push(
+                    mut typed,
+                    Typed(id: x.id, count: narrow(list.len(model.scalars(x.text)))),
+                ),
                 _ => {},
             }
             q += 1
@@ -836,8 +883,10 @@ pub fn epochs(seed: u64) -> Epochs {
     let mut clients: List[Client] = list.new()
     ci = 0
     while ci < nc {
-        list.push(mut clients,
-            Client(replica: narrow(sites + 1 + ci), slot: slots[ci], last: narrow(s.cb[ci][0])))
+        list.push(
+            mut clients,
+            Client(replica: narrow(sites + 1 + ci), slot: slots[ci], last: narrow(s.cb[ci][0])),
+        )
         ci += 1
     }
     let last = narrow(s.blocks[0])
@@ -876,11 +925,14 @@ fn unit(mut script: List[u64], mut g: std.rand.Pcg) {
     if kind == 2 || kind == 4 {
         list.push(mut script, std.rand.below(mut g, 2))
     }
-    list.push(mut script, if kind > 2 {
-        4
-    } else {
-        3
-    })
+    list.push(
+        mut script,
+        if kind > 2 {
+            4
+        } else {
+            3
+        },
+    )
 }
 
 // The carried text of client `c`'s block `i` (§5.4): a fork of the Place's block with the
@@ -1071,8 +1123,8 @@ fn splitting(mut s: Stage, mut g: std.rand.Pcg) {
         {
             let mut q: u64 = 0
             while q < list.len(s.layout[0]) {
-                if s.layout[0][q].site == held[stop].site && s.layout[0][q].counter ==
-                    held[stop].counter {
+                if s.layout[0][q].site == held[stop].site
+                    && s.layout[0][q].counter == held[stop].counter {
                     cut = q + 1
                 }
                 q += 1
@@ -1103,16 +1155,20 @@ fn splitting(mut s: Stage, mut g: std.rand.Pcg) {
     while c < list.len(s.cb) {
         if s.sent[c] {
             let r = s.cb[c][0]
-            raw(mut s,
-                Splitting(replica: narrow(r), at: index, expand: x, epoch: e, right_epoch: e + 1))
+            raw(
+                mut s,
+                Splitting(replica: narrow(r), at: index, expand: x, epoch: e, right_epoch: e + 1),
+            )
             let half = list.len(s.st.texts) - 1
             list.push(mut s.cb[c], half)
         } else {
             // The Place's anchor, named on the carried text.
             let car = cars[c]
             let (ci, cx) = cut_of(s.st.texts[car], at)
-            raw(mut s,
-                Splitting(replica: narrow(car), at: ci, expand: cx, epoch: e, right_epoch: e + 1))
+            raw(
+                mut s,
+                Splitting(replica: narrow(car), at: ci, expand: cx, epoch: e, right_epoch: e + 1),
+            )
             let half = list.len(s.st.texts) - 1
             let ops = copy_of(s.pl[c][0])
             let (t0, left_ops) = replay(mut s, b, car, ops)
@@ -1263,8 +1319,10 @@ fn submit(mut s: Stage, mut g: std.rand.Pcg, group: List[u64]) {
     for c in group {
         list.push(mut sites, narrow(s.sites + 1 + c + 1))
     }
-    list.push(mut s.commits,
-        Commit(done: list.len(s.w.steps), blocks, layout: flat, sites, swapped: s.swapped))
+    list.push(
+        mut s.commits,
+        Commit(done: list.len(s.w.steps), blocks, layout: flat, sites, swapped: s.swapped),
+    )
     // The group's scalars are committed text from here on: each joins the layout after the
     // committed element its block holds before it.
     let mut lay: List[List[crdt.Id]] = list.new()
@@ -1274,8 +1332,8 @@ fn submit(mut s: Stage, mut g: std.rand.Pcg, group: List[u64]) {
         let mut from: u64 = 0
         for el in trace.elements(s.st.texts[s.blocks[i]]) {
             let mut q: u64 = 0
-            while q < list.len(s.layout[i]) && !(s.layout[i][q].site == el.site &&
-                s.layout[i][q].counter == el.counter) {
+            while q < list.len(s.layout[i])
+                && !(s.layout[i][q].site == el.site && s.layout[i][q].counter == el.counter) {
                 q += 1
             }
             if q < list.len(s.layout[i]) {
@@ -1338,8 +1396,10 @@ pub fn junction(seed: u64) -> Junction {
     }
     let toward: u32 = narrow(std.rand.below(mut g, 4))
     let half = narrow(list.len(w.models))
-    perform(mut w,
-        Splitting(replica: 0, at, expand: toward, epoch: at_epoch + 1, right_epoch: at_epoch + 2))
+    perform(
+        mut w,
+        Splitting(replica: 0, at, expand: toward, epoch: at_epoch + 1, right_epoch: at_epoch + 2),
+    )
     perform(mut w, Joining(replica: 0, right: half, epoch: at_epoch + 3))
     perform(mut w, Typing(replica: 0, at, text: piece(std.rand.below(mut g, PIECES))))
     // The run starts with the history's replicas; the split makes replica `half`.
@@ -1493,8 +1553,12 @@ pub fn dropped(seed: u64) -> Dropped {
     let mut ks: List[u32] = list.new()
     for q in rest {
         match w.log[q] {
-            Insert(x) => list.push(mut typed,
-                Typed(id: x.id, count: narrow(list.len(model.scalars(x.text))))),
+            Insert(
+                x,
+            ) => list.push(
+                mut typed,
+                Typed(id: x.id, count: narrow(list.len(model.scalars(x.text)))),
+            ),
             _ => {},
         }
         list.push(mut ks, narrow(q))
@@ -1515,6 +1579,13 @@ pub fn dropped(seed: u64) -> Dropped {
         m += 1
     }
     let World(models, steps, ..) = w
-    Dropped(trace: trace.Trace(epoch: at_epoch, replicas, steps), from, models, confirmed,
-        optimistic: client, fresh, typed)
+    Dropped(
+        trace: trace.Trace(epoch: at_epoch, replicas, steps),
+        from,
+        models,
+        confirmed,
+        optimistic: client,
+        fresh,
+        typed,
+    )
 }

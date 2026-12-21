@@ -146,8 +146,16 @@ pub fn step(mut st: Run, s: Step) {
         Marking(replica: r, from: from, to: to, key: key, value: value, expand: e) => {
             let ri: u64 = int.widen(r)
             let mut ops: List[crdt.Op] = list.new()
-            match crdt.mark(mut st.texts[ri], mut st.authors[ri], mut ops, from, to, key, value,
-                expansion(e)) {
+            match crdt.mark(
+                mut st.texts[ri],
+                mut st.authors[ri],
+                mut ops,
+                from,
+                to,
+                key,
+                value,
+                expansion(e),
+            ) {
                 Ok(()) => {
                     for op in ops {
                         list.push(mut st.held[ri], list.len(st.log))
@@ -287,8 +295,9 @@ fn probe(t: crdt.Text, log: List[crdt.Op], held: List[u64], at: u64) -> (bool, b
                 if clear && expands(x) && from == Some(at) {
                     edge = true
                 }
-                if from == to && (on_gap(t, x.start, at) || on_gap(t, x.end, at)) && !shadowed(t,
-                    log, held, x) {
+                if from == to
+                    && (on_gap(t, x.start, at) || on_gap(t, x.end, at))
+                    && !shadowed(t, log, held, x) {
                     dead = true
                 }
             },
@@ -336,9 +345,10 @@ fn shadowed(t: crdt.Text, log: List[crdt.Op], held: List[u64], x: crdt.Mark) -> 
     for k in held {
         match log[k] {
             Mark(y) => {
-                if y.key == x.key && (y.stamp, y.id.site, y.id.counter) > (x.stamp, x.id.site,
-                    x.id.counter) && crdt.compare(t, y.start, x.start) != Some(Greater) &&
-                    crdt.compare(t, x.end, y.end) != Some(Greater) {
+                if y.key == x.key
+                    && (y.stamp, y.id.site, y.id.counter) > (x.stamp, x.id.site, x.id.counter)
+                    && crdt.compare(t, y.start, x.start) != Some(Greater)
+                    && crdt.compare(t, x.end, y.end) != Some(Greater) {
                     return true
                 }
             },
@@ -414,14 +424,23 @@ pub fn restamp(op: crdt.Op) -> crdt.Op {
 // A copy of the op with its epoch moved on by `later`.
 fn in_epoch(op: crdt.Op, later: u64) -> crdt.Op {
     match op {
-        Insert(x) => Insert(crdt.Insert(epoch: x.epoch + later, id: x.id, left: x.left,
-            right: x.right, text: string.from(x.text))),
+        Insert(
+            x,
+        ) => Insert(crdt.Insert(
+            epoch: x.epoch + later,
+            id: x.id,
+            left: x.left,
+            right: x.right,
+            text: string.from(x.text),
+        )),
         Delete(x) => {
             let mut spans: List[crdt.IdSpan] = list.new()
             list.extend(mut spans, x.spans)
             Delete(crdt.Delete(epoch: x.epoch + later, spans))
         },
-        Mark(x) => Mark(crdt.Mark(
+        Mark(
+            x,
+        ) => Mark(crdt.Mark(
             epoch: x.epoch + later,
             id: x.id,
             stamp: x.stamp,
@@ -463,8 +482,10 @@ pub fn with_clock(t: crdt.Text, clock: u32) -> Option[crdt.Text] {
     match std.codec.decode(cc, encoded(t)) {
         Ok(c) => {
             let Columns(epoch, runs, text, index, sums, marks, ..) = c
-            match std.codec.decode(tc,
-                encoded(Columns(epoch, clock, runs, text, index, sums, marks))) {
+            match std.codec.decode(
+                tc,
+                encoded(Columns(epoch, clock, runs, text, index, sums, marks)),
+            ) {
                 Ok(out) => Some(out),
                 Error(_) => None,
             }

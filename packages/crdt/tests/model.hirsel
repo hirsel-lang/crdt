@@ -126,8 +126,13 @@ pub fn type_text(mut m: Model, site: u32, counter: u32, at: u64, text: String) -
         attach(mut m, site, int.narrow(first + j), chars[j], l2, right)
         j += 1
     }
-    Insert(crdt.Insert(epoch: m.epoch, id: crdt.Id(site, counter), left, right,
-        text: string.from(text)))
+    Insert(crdt.Insert(
+        epoch: m.epoch,
+        id: crdt.Id(site, counter),
+        left,
+        right,
+        text: string.from(text),
+    ))
 }
 
 // For an anchor on a tombstone of the gap seq[lo..hi], with text placed directly before
@@ -159,8 +164,16 @@ fn wrong_side(m: Model, rank: List[u64], a: crdt.Anchor, lo: u64, hi: u64, p: u6
 // exactly when the key does not at its end, and at its end exactly when the key does not at its
 // start. An edge that expands rests on the neighbouring live element, or on the start or end of
 // the text; an edge that does not rests on the marked element.
-pub fn mark_text(mut m: Model, site: u32, counter: u32, from: u64, to: u64, key: String,
-    value: Option[Bytes], expand: crdt.Expand) -> crdt.Op {
+pub fn mark_text(
+    mut m: Model,
+    site: u32,
+    counter: u32,
+    from: u64,
+    to: u64,
+    key: String,
+    value: Option[Bytes],
+    expand: crdt.Expand,
+) -> crdt.Op {
     let vis = live(m)
     let (key_start, key_end) = match expand {
         None => (false, false),
@@ -200,10 +213,27 @@ pub fn mark_text(mut m: Model, site: u32, counter: u32, from: u64, to: u64, key:
     }
     let stamp = m.clock + 1
     m.clock = stamp
-    list.push(mut m.marks, Held(site, counter, stamp, key: string.from(key),
-        value: trace.value_copy(value), start, end))
-    Mark(crdt.Mark(epoch: m.epoch, id: crdt.Id(site, counter), stamp, key: string.from(key),
-        value: trace.value_copy(value), start, end))
+    list.push(
+        mut m.marks,
+        Held(
+            site,
+            counter,
+            stamp,
+            key: string.from(key),
+            value: trace.value_copy(value),
+            start,
+            end,
+        ),
+    )
+    Mark(crdt.Mark(
+        epoch: m.epoch,
+        id: crdt.Id(site, counter),
+        stamp,
+        key: string.from(key),
+        value: trace.value_copy(value),
+        start,
+        end,
+    ))
 }
 
 // Deletes `count` visible elements at `at`; the op lists their IDs in document order,
@@ -357,8 +387,11 @@ fn apply_delete(mut m: Model, x: crdt.Delete) -> Result[List[crdt.Edit], trace.R
                     }
                     match prev {
                         Some((a0, u0, c0, d0)) => if a0 == at {
-                            let _ = list.set(mut edits, e - 1, Deleted(at: a0, at16: u0, count: c0 +
-                                1, count16: d0 + u))
+                            let _ = list.set(
+                                mut edits,
+                                e - 1,
+                                Deleted(at: a0, at16: u0, count: c0 + 1, count16: d0 + u),
+                            )
                             joined = true
                         },
                         None => {},
@@ -388,8 +421,11 @@ fn apply_mark(mut m: Model, x: crdt.Mark) -> Result[List[crdt.Edit], trace.Refus
     for h in m.marks {
         if h.site == x.id.site && h.counter == x.id.counter {
             // Delivered before, or another mark under the same ID.
-            if h.stamp == x.stamp && h.key == x.key && same_value(h.value, x.value) && same_anchor(
-                h.start, x.start) && same_anchor(h.end, x.end) {
+            if h.stamp == x.stamp
+                && h.key == x.key
+                && same_value(h.value, x.value)
+                && same_anchor(h.start, x.start)
+                && same_anchor(h.end, x.end) {
                 return Ok(list.new())
             }
             return Error(Malformed)
@@ -423,8 +459,18 @@ fn apply_mark(mut m: Model, x: crdt.Mark) -> Result[List[crdt.Edit], trace.Refus
     for k in vis {
         list.push(mut was, winner(m, rank, x.key, k))
     }
-    list.push(mut m.marks, Held(site: x.id.site, counter: x.id.counter, stamp: x.stamp,
-        key: string.from(x.key), value: trace.value_copy(x.value), start: x.start, end: x.end))
+    list.push(
+        mut m.marks,
+        Held(
+            site: x.id.site,
+            counter: x.id.counter,
+            stamp: x.stamp,
+            key: string.from(x.key),
+            value: trace.value_copy(x.value),
+            start: x.start,
+            end: x.end,
+        ),
+    )
     if x.stamp > m.clock {
         m.clock = x.stamp
     }
@@ -440,8 +486,12 @@ fn apply_mark(mut m: Model, x: crdt.Mark) -> Result[List[crdt.Edit], trace.Refus
             }
         } else {
             match open {
-                Some((f, f16)) => list.push(mut edits,
-                    Marked(from: f, to: i, from16: f16, to16: at16, key: string.from(x.key))),
+                Some(
+                    (f, f16),
+                ) => list.push(
+                    mut edits,
+                    Marked(from: f, to: i, from16: f16, to16: at16, key: string.from(x.key)),
+                ),
                 None => {},
             }
             open = None
@@ -450,8 +500,12 @@ fn apply_mark(mut m: Model, x: crdt.Mark) -> Result[List[crdt.Edit], trace.Refus
         i += 1
     }
     match open {
-        Some((f, f16)) => list.push(mut edits,
-            Marked(from: f, to: i, from16: f16, to16: at16, key: string.from(x.key))),
+        Some(
+            (f, f16),
+        ) => list.push(
+            mut edits,
+            Marked(from: f, to: i, from16: f16, to16: at16, key: string.from(x.key)),
+        ),
         None => {},
     }
     Ok(edits)
@@ -492,8 +546,8 @@ pub fn point(m: Model, rank: List[u64], a: crdt.Anchor) -> Option[u64] {
 // The mark covers node k: its start is at or before `Before(k)` and `After(k)` is at or
 // before its end.
 fn covers(m: Model, rank: List[u64], h: Held, k: u64) -> bool {
-    option.unwrap(point(m, rank, h.start)) <= 2 * rank[k] + 1 && 2 * rank[k] + 2 <= option.unwrap(
-        point(m, rank, h.end))
+    option.unwrap(point(m, rank, h.start)) <= 2 * rank[k] + 1
+        && 2 * rank[k] + 2 <= option.unwrap(point(m, rank, h.end))
 }
 
 // The covering mark of the key with the greatest (stamp, site, counter).
@@ -535,8 +589,14 @@ pub fn value_at(m: Model, rank: List[u64], key: String, k: u64) -> Option[Bytes]
 // The value of the key on node k when every mark of a site above `sites` carries the
 // smaller of its stamp and `cap`: how DESIGN §7.4(b) reads the stamp of a mark that was
 // pending when its epoch ended.
-pub fn value_capped(m: Model, rank: List[u64], key: String, k: u64, sites: u32, cap: u32) -> Option[
-    Bytes] {
+pub fn value_capped(
+    m: Model,
+    rank: List[u64],
+    key: String,
+    k: u64,
+    sites: u32,
+    cap: u32,
+) -> Option[Bytes] {
     let mut best: Option[u64] = None
     let mut top: (u32, u32, u32) = (0, 0, 0)
     let mut i: u64 = 0
@@ -570,9 +630,11 @@ fn unenclosed(m: Model, rank: List[u64]) -> List[bool] {
             _ => true,
         }
         for b in m.marks {
-            if inner && b.key == a.key && greater(b, a) && option.unwrap(point(m, rank, b.start)) <=
-                option.unwrap(point(m, rank, a.start)) && option.unwrap(point(m, rank, a.end)) <=
-                option.unwrap(point(m, rank, b.end)) {
+            if inner
+                && b.key == a.key
+                && greater(b, a)
+                && option.unwrap(point(m, rank, b.start)) <= option.unwrap(point(m, rank, a.start))
+                && option.unwrap(point(m, rank, a.end)) <= option.unwrap(point(m, rank, b.end)) {
                 free = false
             }
         }
@@ -622,8 +684,15 @@ pub fn painted(m: Model) -> List[crdt.Span] {
 
 fn place_span(mut out: List[crdt.Span], take s: crdt.Span) {
     let mut at: u64 = 0
-    while at < list.len(out) && (out[at].from < s.from || (out[at].from == s.from &&
-        list.compare_bytes(string.as_bytes(out[at].key), string.as_bytes(s.key)) == Less)) {
+    while at < list.len(out)
+        && (
+            out[at].from < s.from
+                || (
+                    out[at].from == s.from
+                        && list.compare_bytes(string.as_bytes(out[at].key), string.as_bytes(s.key))
+                            == Less
+                )
+        ) {
         at += 1
     }
     list.insert(mut out, at, take s)
@@ -695,8 +764,14 @@ fn gives(a: Option[Bytes], v: Bytes) -> bool {
 
 // ---- The tree ----------------------------------------------------------------------------
 // Algorithm 1's placement, decided from the op's origins at delivery.
-fn attach(mut m: Model, site: u32, counter: u32, ch: char, left: Option[crdt.Id], right: Option[
-    crdt.Id]) {
+fn attach(
+    mut m: Model,
+    site: u32,
+    counter: u32,
+    ch: char,
+    left: Option[crdt.Id],
+    right: Option[crdt.Id],
+) {
     let mut lcode: u64 = 0
     match left {
         Some(l) => {
@@ -810,8 +885,10 @@ pub fn content(m: Model) -> String {
 pub fn elements(m: Model) -> List[trace.Elem] {
     let mut out: List[trace.Elem] = list.new()
     for k in order(m) {
-        list.push(mut out,
-            trace.Elem(site: m.nodes[k].site, counter: m.nodes[k].counter, dead: m.nodes[k].dead))
+        list.push(
+            mut out,
+            trace.Elem(site: m.nodes[k].site, counter: m.nodes[k].counter, dead: m.nodes[k].dead),
+        )
     }
     out
 }
@@ -856,9 +933,12 @@ fn id_at(m: Model, k: u64) -> crdt.Id {
 }
 
 fn position(seq: List[u64], k: u64) -> u64 {
-    option.unwrap(list.position(seq, fn(x: u64) -> bool {
-        x == k
-    }))
+    option.unwrap(list.position(
+        seq,
+        fn(x: u64) -> bool {
+            x == k
+        },
+    ))
 }
 
 pub fn scalars(s: String) -> List[char] {

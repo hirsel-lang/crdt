@@ -36,8 +36,14 @@ pub fn remote(take t: crdt.Text, op: crdt.Op) -> Remote {
 }
 
 // The keystroke both arms time: `insert`, then the UTF-16 position of its `Edit`.
-pub fn type_one(mut t: crdt.Text, mut ops: List[crdt.Op], site: u32, counter: u32, at: u64,
-    ch: String) -> crdt.Edit {
+pub fn type_one(
+    mut t: crdt.Text,
+    mut ops: List[crdt.Op],
+    site: u32,
+    counter: u32,
+    at: u64,
+    ch: String,
+) -> crdt.Edit {
     let mut a = crdt.Author(site, counter)
     match crdt.insert(mut t, mut a, mut ops, at, ch) {
         Ok(()) => {},

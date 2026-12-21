@@ -39,17 +39,21 @@ fn shown(rp: trace.Replay, k: u64) -> String {
     let _ = crdt.read(rp.texts[k], mut out, 0, crdt.len(rp.texts[k]))
     for sp in rp.spans[k] {
         string.push(mut out, "[")
-        string.push_u64(mut out, sp.from)
+        string.push(mut out, "\(sp.from)")
         string.push(mut out, ",")
-        string.push_u64(mut out, sp.to)
+        string.push(mut out, "\(sp.to)")
         string.push(mut out, ")")
         string.push(mut out, sp.key)
     }
     out
 }
 
-fn fixed(take steps: List[trace.Step], replicas: u32, place: u64, want: String) -> Result[(),
-    String] {
+fn fixed(
+    take steps: List[trace.Step],
+    replicas: u32,
+    place: u64,
+    want: String,
+) -> Result[(), String] {
     let rp = trace.run(trace.Trace(epoch: 7, replicas, steps))
     if !crdt.verify(rp.texts[place]) {
         return Error("verify refused the Place's text")
@@ -428,8 +432,15 @@ fn rebased_inserts_with_no_neighbour_order_by_site() -> Result[(), String] {
 // `split` cuts it on the carried text by the element the anchor names, as it cuts a committed
 // mark. `abc` is committed by site 2, whose replica plays the Place; site 1 holds the pending
 // mark. The halves are replicas 1 and 3; the piece that log op `piece` is commits to `block`.
-fn cut_at_an_anchor(from: u64, to: u64, grows: u32, at: u64, toward: u32, block: u32, piece: u32) ->
-    List[trace.Step] {
+fn cut_at_an_anchor(
+    from: u64,
+    to: u64,
+    grows: u32,
+    at: u64,
+    toward: u32,
+    block: u32,
+    piece: u32,
+) -> List[trace.Step] {
     let mut s: List[trace.Step] = list.new()
     list.push(mut s, Typing(replica: 1, at: 0, text: "abc"))
     list.push(mut s, Delivery(replica: 0, op: 0))
@@ -513,7 +524,7 @@ fn generated_epoch_changes_are_invisible_but_for_the_stated_exceptions() -> Resu
 
 fn seeded(seed: u64, what: String) -> String {
     let mut out = string.from("seed ")
-    string.push_u64(mut out, seed)
+    string.push(mut out, "\(seed)")
     string.push(mut out, ": ")
     string.push(mut out, what)
     out
@@ -521,25 +532,25 @@ fn seeded(seed: u64, what: String) -> String {
 
 fn num(mut out: String, tag: String, x: u32) {
     string.push(mut out, tag)
-    string.push_u64(mut out, int.widen(x))
+    string.push(mut out, "\(x)")
 }
 
 // The epoch steps of the case, for a failure's message: history sites, then each step's
 // number and replicas.
 fn script(c: gen.Epochs) -> String {
     let mut out = string.from("sites ")
-    string.push_u64(mut out, int.widen(c.sites))
+    string.push(mut out, "\(c.sites)")
     let mut k = c.from
     while k < list.len(c.trace.steps) {
         string.push(mut out, " ")
-        string.push_u64(mut out, k)
+        string.push(mut out, "\(k)")
         match c.trace.steps[k] {
             Forking(replica: r) => num(mut out, ":fork", r),
             Compacting(replica: r, epoch: _) => num(mut out, ":compact", r),
             Splitting(replica: r, at: a, expand: x, epoch: _, right_epoch: _) => {
                 num(mut out, ":split", r)
                 string.push(mut out, "@")
-                string.push_u64(mut out, a)
+                string.push(mut out, "\(a)")
                 num(mut out, "x", x)
             },
             Joining(replica: r, right: r2, epoch: _) => {
@@ -640,20 +651,29 @@ fn epoch_step(mut st: trace.Run, s: trace.Step) -> Result[(), String] {
             let mut moved: List[crdt.Anchor] = list.new()
             for a in points(st.texts[on]) {
                 list.push(mut was, crdt.resolve(st.texts[on], a))
-                list.push(mut moved, match a {
-                    End => hd,
-                    _ => a,
-                })
+                list.push(
+                    mut moved,
+                    match a {
+                        End => hd,
+                        _ => a,
+                    },
+                )
             }
             for a in points(st.texts[other]) {
-                list.push(mut was, match crdt.resolve(st.texts[other], a) {
-                    Some(i) => Some(n + i),
-                    None => None,
-                })
-                list.push(mut moved, match a {
-                    Start => tl,
-                    _ => a,
-                })
+                list.push(
+                    mut was,
+                    match crdt.resolve(st.texts[other], a) {
+                        Some(i) => Some(n + i),
+                        None => None,
+                    },
+                )
+                list.push(
+                    mut moved,
+                    match a {
+                        Start => tl,
+                        _ => a,
+                    },
+                )
             }
             trace.step(mut st, s)
             let mut i: u64 = 0
@@ -685,9 +705,9 @@ fn epoch_step(mut st: trace.Run, s: trace.Step) -> Result[(), String] {
         Refused(why) => {
             let mut e = refused(s, why)
             string.push(mut e, " at step ")
-            string.push_u64(mut e, list.len(st.outcomes) - 1)
+            string.push(mut e, "\(list.len(st.outcomes) - 1)")
             string.push(mut e, " on replica ")
-            string.push_u64(mut e, on)
+            string.push(mut e, "\(on)")
             return Error(e)
         },
         _ => {},
@@ -702,24 +722,30 @@ fn epoch_step(mut st: trace.Run, s: trace.Step) -> Result[(), String] {
 // refused at, and why.
 fn refused(s: trace.Step, why: trace.Refusal) -> String {
     let mut out = string.from("(d) refused ")
-    string.push(mut out, match why {
-        Stale(_) => "Stale",
-        Missing(_) => "Missing",
-        Ahead(_) => "Ahead",
-        Malformed => "Malformed",
-        Overlap(_) => "Overlap",
-        Epoch => "Epoch",
-        Range => "Range",
-        _ => "otherwise",
-    })
-    string.push(mut out, match s {
-        Compacting(replica: _, epoch: _) => ": compact",
-        Splitting(replica: _, at: _, expand: _, epoch: _, right_epoch: _) => ": split",
-        Joining(replica: _, right: _, epoch: _) => ": join",
-        Rebasing(replica: _, from: _, ops: _) => ": rebase",
-        Delivery(replica: _, op: _) => ": delivery",
-        _ => ": step",
-    })
+    string.push(
+        mut out,
+        match why {
+            Stale(_) => "Stale",
+            Missing(_) => "Missing",
+            Ahead(_) => "Ahead",
+            Malformed => "Malformed",
+            Overlap(_) => "Overlap",
+            Epoch => "Epoch",
+            Range => "Range",
+            _ => "otherwise",
+        },
+    )
+    string.push(
+        mut out,
+        match s {
+            Compacting(replica: _, epoch: _) => ": compact",
+            Splitting(replica: _, at: _, expand: _, epoch: _, right_epoch: _) => ": split",
+            Joining(replica: _, right: _, epoch: _) => ": join",
+            Rebasing(replica: _, from: _, ops: _) => ": rebase",
+            Delivery(replica: _, op: _) => ": delivery",
+            _ => ": step",
+        },
+    )
     out
 }
 
@@ -891,7 +917,8 @@ fn placed(c: gen.Epochs, at: gen.Commit, texts: List[crdt.Text]) -> Result[(), S
                     if turned || !at.swapped {
                         return Error(out_of_place(
                             "(a) left of an element its author's optimistic text has it right of",
-                            x))
+                            x,
+                        ))
                     }
                     turned = true
                 },
@@ -905,7 +932,9 @@ fn placed(c: gen.Epochs, at: gen.Commit, texts: List[crdt.Text]) -> Result[(), S
             }
             if wrapped {
                 return Error(out_of_place(
-                    "(a) out of the order of its author's optimistic text after the swap", x))
+                    "(a) out of the order of its author's optimistic text after the swap",
+                    x,
+                ))
             }
             prev = Some(p)
         }
@@ -945,14 +974,22 @@ fn barrier(c: gen.Epochs, m: model.Model, n: u64, slot: u64, site: u32, under: u
 }
 
 // Whether no barrier lies between the element `x` and node `p` in the model's order.
-fn one_gap(c: gen.Epochs, m: model.Model, rank: List[u64], x: crdt.Id, p: u64, slot: u64, site: u32,
-    under: u32) -> bool {
+fn one_gap(
+    c: gen.Epochs,
+    m: model.Model,
+    rank: List[u64],
+    x: crdt.Id,
+    p: u64,
+    slot: u64,
+    site: u32,
+    under: u32,
+) -> bool {
     let a = rank[option.unwrap(model.find(m, x))]
     let b = rank[p]
     let mut n: u64 = 0
     while n < list.len(m.nodes) {
-        if ((rank[n] > a && rank[n] < b) || (rank[n] > b && rank[n] < a)) && barrier(c, m, n, slot,
-            site, under) {
+        if ((rank[n] > a && rank[n] < b) || (rank[n] > b && rank[n] < a))
+            && barrier(c, m, n, slot, site, under) {
             return false
         }
         n += 1
@@ -1010,13 +1047,16 @@ fn excepted(c: gen.Epochs, m: model.Model, rank: List[u64], p: u64, key: String)
                         let own_earlier = h.site == site && counter < h.counter
                         if at > 0 {
                             edge = true
-                            if h.site != site && slot >= at && one_gap(c, m, rank, x, p, slot, 0,
-                                0) {
+                            if h.site != site
+                                && slot >= at
+                                && one_gap(c, m, rank, x, p, slot, 0, 0) {
                                 return true
                             }
                             let theirs = slot_of(c, h.site)
-                            if !own_earlier && h.site > c.sites && theirs >= at && one_gap(c, m,
-                                rank, x, p, theirs, h.site, h.counter) {
+                            if !own_earlier
+                                && h.site > c.sites
+                                && theirs >= at
+                                && one_gap(c, m, rank, x, p, theirs, h.site, h.counter) {
                                 return true
                             }
                         } else if x.site > c.sites && x.site != site {
@@ -1126,8 +1166,10 @@ fn painted(c: gen.Epochs, t: crdt.Text, live: List[crdt.Id]) -> Result[(), Strin
 // of the confirmed text, which ends byte-equal to the rebased one. The rebased text's
 // elements are the optimistic text's, in its order, without the lost scalars.
 @test
-fn operations_rebased_after_a_refusal_keep_their_place_in_the_optimistic_text() -> Result[(),
-    String] {
+fn operations_rebased_after_a_refusal_keep_their_place_in_the_optimistic_text() -> Result[
+    (),
+    String,
+] {
     let mut seed: u64 = 0
     while seed < CASES {
         match kept(gen.dropped(seed)) {
@@ -1156,8 +1198,8 @@ fn kept(c: gen.Dropped) -> Result[(), String] {
     if !crdt.verify(st.texts[c.confirmed]) {
         return Error("verify refused the rebased text")
     }
-    if list.compare_bytes(trace.encoded(st.texts[c.confirmed]), trace.encoded(st.texts[c.fresh])) !=
-        Equal {
+    if list.compare_bytes(trace.encoded(st.texts[c.confirmed]), trace.encoded(st.texts[c.fresh]))
+        != Equal {
         return Error("the fresh copy differs from the rebased text")
     }
     let got = bel_ids(trace.elements(st.texts[c.confirmed]))
@@ -1175,8 +1217,10 @@ fn kept(c: gen.Dropped) -> Result[(), String] {
         next += 1
     }
     if next < list.len(got) {
-        return Error(
-            out_of_place("an element the optimistic text lacks or that was lost", got[next]))
+        return Error(out_of_place(
+            "an element the optimistic text lacks or that was lost",
+            got[next],
+        ))
     }
     Ok(())
 }
@@ -1218,8 +1262,10 @@ fn a_pending_insert_whose_origin_was_rebased_stays_next_to_it() -> Result[(), St
 // junction. The text and every span are the model's, which typed the same text with no
 // epoch change.
 @test
-fn text_typed_at_a_junction_reads_the_marks_it_would_without_the_split_and_join() -> Result[(),
-    String] {
+fn text_typed_at_a_junction_reads_the_marks_it_would_without_the_split_and_join() -> Result[
+    (),
+    String,
+] {
     let mut seed: u64 = 0
     while seed < CASES {
         let c = gen.junction(seed)
@@ -1228,8 +1274,9 @@ fn text_typed_at_a_junction_reads_the_marks_it_would_without_the_split_and_join(
         let mut k = n - 3
         while k < n {
             match rp.outcomes[k] {
-                Refused(_) => return Error(
-                    seeded(seed, "(f) the split, join or typing was refused")),
+                Refused(
+                    _,
+                ) => return Error(seeded(seed, "(f) the split, join or typing was refused")),
                 _ => {},
             }
             k += 1
@@ -1242,10 +1289,12 @@ fn text_typed_at_a_junction_reads_the_marks_it_would_without_the_split_and_join(
         if got != model.content(c.models[0]) {
             return Error(seeded(seed, "(f) the text is not the model's"))
         }
-        if list.compare_bytes(trace.encoded(rp.spans[0]), trace.encoded(model.painted(
-            c.models[0]))) != Equal {
-            return Error(
-                seeded(seed, "(f) text typed at the junction reads other marks than the model"))
+        if list.compare_bytes(trace.encoded(rp.spans[0]), trace.encoded(model.painted(c.models[0])))
+            != Equal {
+            return Error(seeded(
+                seed,
+                "(f) text typed at the junction reads other marks than the model",
+            ))
         }
         seed += 1
     }
@@ -1291,8 +1340,10 @@ fn two_bolds_from_a_dead_start() -> List[trace.Step] {
 // growing end on the gap's first tombstone, which draws `Z` left of `X`, out of the link and
 // into the bold.
 @test
-fn text_typed_at_a_junction_ignores_a_cut_piece_whose_right_partner_was_shadowed() -> Result[(),
-    String] {
+fn text_typed_at_a_junction_ignores_a_cut_piece_whose_right_partner_was_shadowed() -> Result[
+    (),
+    String,
+] {
     let mut s: List[trace.Step] = list.new()
     list.push(mut s, Typing(replica: 0, at: 0, text: "abXYc"))
     list.push(mut s, Marking(replica: 0, from: 2, to: 5, key: "link", value: one(), expand: 0))
@@ -1314,7 +1365,9 @@ fn text_typed_at_a_junction_ignores_a_cut_piece_whose_right_partner_was_shadowed
 // piece at `After(a)` and `Z` would be bold.
 @test
 fn text_typed_at_a_compacted_junction_is_outside_a_cut_piece_whose_partner_was_shadowed() -> Result[
-    (), String] {
+    (),
+    String,
+] {
     let mut s = two_bolds_from_a_dead_start()
     list.push(mut s, Splitting(replica: 0, at: 1, expand: 2, epoch: 8, right_epoch: 9))
     list.push(mut s, Compacting(replica: 0, epoch: 10))

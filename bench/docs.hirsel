@@ -144,20 +144,25 @@ pub fn cap(multibyte: bool, typing_octets: u64) -> crdt.Text {
     let mut g = std.rand.new(0xCA9, 1)
     let mut i: u64 = 0
     while i < runs {
-        let octets = text_bytes / runs + if i < text_bytes % runs {
-            1
-        } else {
-            0
-        }
+        let octets = text_bytes / runs
+            + if i < text_bytes % runs {
+                1
+            } else {
+                0
+            }
         let mut s = string.new()
         if multibyte {
             let repeats = octets / 9
             let remainder = octets % 9
-            string.push_repeat(mut s, "é中😀", if remainder == 1 {
-                repeats - 1
-            } else {
-                repeats
-            })
+            string.push_repeat(
+                mut s,
+                "é中😀",
+                if remainder == 1 {
+                    repeats - 1
+                } else {
+                    repeats
+                },
+            )
             // Express the remainder with 2- and 3-byte scalars. A remainder of one
             // borrows one pattern, leaving ten bytes.
             if remainder == 1 {

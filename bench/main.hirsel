@@ -73,8 +73,16 @@ fn cap_cells(files: Dir, c: Clock, out: Stdout) -> Result[(), WriteError] waits 
     Ok(())
 }
 
-fn document_cells(out: Stdout, name: String, base: crdt.Text, typing_base: crdt.Text, ch: String,
-    mut g: std.rand.Pcg, c: Clock, cap: bool) -> Result[(), WriteError] waits {
+fn document_cells(
+    out: Stdout,
+    name: String,
+    base: crdt.Text,
+    typing_base: crdt.Text,
+    ch: String,
+    mut g: std.rand.Pcg,
+    c: Clock,
+    cap: bool,
+) -> Result[(), WriteError] waits {
     for remote in [false, true] {
         let call = if remote {
             "apply"
@@ -98,9 +106,9 @@ fn document_cells(out: Stdout, name: String, base: crdt.Text, typing_base: crdt.
             string.push(mut line, "\",\"call\":\"")
             string.push(mut line, call)
             string.push(mut line, "\",\"peak_bytes\":")
-            string.push_u64(mut line, peak)
+            string.push(mut line, "\(peak)")
             string.push(mut line, ",\"cap_bytes\":")
-            string.push_u64(mut line, docs.CAP)
+            string.push(mut line, "\(docs.CAP)")
             string.push(mut line, "}\n")
             stdout.write(out, line)?
         }
@@ -116,8 +124,15 @@ type Clocked {
 
 // One sample on `x` at `at`: a keystroke by LOCAL, or an apply of an op REMOTE authored at
 // `at` on `y`. Only the kernel call (and the keystroke's UTF-16 position) is timed.
-fn sample(mut x: crdt.Text, mut y: crdt.Text, at: u64, ch: String, counter: u32, c: Clock,
-    remote: bool) -> Clocked {
+fn sample(
+    mut x: crdt.Text,
+    mut y: crdt.Text,
+    at: u64,
+    ch: String,
+    counter: u32,
+    c: Clock,
+    remote: bool,
+) -> Clocked {
     let mut ops: List[crdt.Op] = list.with_capacity(1)
     if remote {
         let _ = calls.type_one(mut y, mut ops, docs.REMOTE, counter, at, ch)
@@ -146,8 +161,14 @@ type Samples {
     peak: u64
 }
 
-fn random(d: crdt.Text, ch: String, mut g: std.rand.Pcg, c: Clock, remote: bool, cap: bool) ->
-    Samples {
+fn random(
+    d: crdt.Text,
+    ch: String,
+    mut g: std.rand.Pcg,
+    c: Clock,
+    remote: bool,
+    cap: bool,
+) -> Samples {
     let mut ns: List[u64] = list.with_capacity(SAMPLES)
     let mut counter: u32 = 0
     let mut peak: u64 = 0
@@ -172,8 +193,14 @@ fn random(d: crdt.Text, ch: String, mut g: std.rand.Pcg, c: Clock, remote: bool,
     Samples(ns: take ns, peak)
 }
 
-fn typing(d: crdt.Text, ch: String, mut g: std.rand.Pcg, c: Clock, remote: bool, cap: bool) ->
-    Samples {
+fn typing(
+    d: crdt.Text,
+    ch: String,
+    mut g: std.rand.Pcg,
+    c: Clock,
+    remote: bool,
+    cap: bool,
+) -> Samples {
     let mut ns: List[u64] = list.with_capacity(SAMPLES)
     let mut x: crdt.Text = clone(d)
     let mut y: crdt.Text = if remote {
@@ -327,13 +354,16 @@ fn traces(files: Dir, out: Stdout) -> Result[(), WriteError] waits {
         let mut line = string.from("{\"kind\":\"trace\",\"name\":\"")
         string.push(mut line, tr.name)
         string.push(mut line, "\",\"txns\":")
-        string.push_u64(mut line, list.len(tr.txns))
+        string.push(mut line, "\(list.len(tr.txns))")
         string.push(mut line, ",\"end_content_equal\":")
-        string.push(mut line, if got == tr.end {
-            "true"
-        } else {
-            "false"
-        })
+        string.push(
+            mut line,
+            if got == tr.end {
+                "true"
+            } else {
+                "false"
+            },
+        )
         layout_fields(mut line, l)
         string.push(mut line, "}\n")
         stdout.write(out, line)?
@@ -355,8 +385,15 @@ fn parse(src: String) -> List[Trace] {
         }
         let k = f[0]
         if k == "trace" {
-            list.push(mut all, Trace(name: string.from(f[1]), agents: num(f[2]), txns: list.new(),
-                end: string.new()))
+            list.push(
+                mut all,
+                Trace(
+                    name: string.from(f[1]),
+                    agents: num(f[2]),
+                    txns: list.new(),
+                    end: string.new(),
+                ),
+            )
         } else if k == "txn" {
             let mut parents: List[u64] = list.new()
             if f[2] != "-" {
@@ -371,15 +408,20 @@ fn parse(src: String) -> List[Trace] {
             }
             let n = list.len(all)
             let mut tr = list.set(mut all, n - 1, empty_trace())
-            list.push(mut tr.txns,
-                Txn(agent: num(f[1]), parents: take parents, patches: list.new()))
+            list.push(
+                mut tr.txns,
+                Txn(agent: num(f[1]), parents: take parents, patches: list.new()),
+            )
             let _ = list.set(mut all, n - 1, take tr)
         } else if k == "p" {
             let n = list.len(all)
             let mut tr = list.set(mut all, n - 1, empty_trace())
             let m = list.len(tr.txns)
-            let mut tx = list.set(mut tr.txns, m - 1,
-                Txn(agent: 0, parents: list.new(), patches: list.new()))
+            let mut tx = list.set(
+                mut tr.txns,
+                m - 1,
+                Txn(agent: 0, parents: list.new(), patches: list.new()),
+            )
             list.push(mut tx.patches, Patch(pos: num(f[1]), del: num(f[2]), ins: unhex(f[3])))
             let _ = list.set(mut tr.txns, m - 1, take tx)
             let _ = list.set(mut all, n - 1, take tr)
@@ -525,9 +567,12 @@ fn merge(mut s: State, txns: List[Txn], log: List[List[crdt.Op]], p: u64) {
             list.push(mut stack, q)
         }
     }
-    list.sort(mut missing, fn(a: u64, b: u64) -> Order {
-        std.order.compare(a, b)
-    })
+    list.sort(
+        mut missing,
+        fn(a: u64, b: u64) -> Order {
+            std.order.compare(a, b)
+        },
+    )
     let mut edits: List[crdt.Edit] = list.new()
     for x in missing {
         for op in log[x] {
@@ -549,32 +594,44 @@ fn write(files: Dir, name: String, b: Bytes) waits {
 
 fn layout_fields(mut line: String, l: Layout) {
     string.push(mut line, ",\"scalars\":")
-    string.push_u64(mut line, l.scalars)
+    string.push(mut line, "\(l.scalars)")
     string.push(mut line, ",\"runs\":")
-    string.push_u64(mut line, l.runs)
+    string.push(mut line, "\(l.runs)")
     string.push(mut line, ",\"text_bytes\":")
-    string.push_u64(mut line, l.text)
+    string.push(mut line, "\(l.text)")
     string.push(mut line, ",\"encoded_bytes\":")
-    string.push_u64(mut line, l.encoded)
+    string.push(mut line, "\(l.encoded)")
 }
 
-fn doc_line(out: Stdout, name: String, t: crdt.Text, build_ns: u64) -> Result[(),
-    WriteError] waits {
+fn doc_line(
+    out: Stdout,
+    name: String,
+    t: crdt.Text,
+    build_ns: u64,
+) -> Result[(), WriteError] waits {
     let mut line = string.from("{\"kind\":\"doc\",\"doc\":\"")
     string.push(mut line, name)
     string.push(mut line, "\",\"build_ns\":")
-    string.push_u64(mut line, build_ns)
+    string.push(mut line, "\(build_ns)")
     layout_fields(mut line, layout(t))
     string.push(mut line, "}\n")
     stdout.write(out, line)
 }
 
-fn cell_line(out: Stdout, d: String, call: String, pos: String, take ns: List[u64]) -> Result[(),
-    WriteError] waits {
+fn cell_line(
+    out: Stdout,
+    d: String,
+    call: String,
+    pos: String,
+    take ns: List[u64],
+) -> Result[(), WriteError] waits {
     let mut xs = take ns
-    list.sort(mut xs, fn(a: u64, b: u64) -> Order {
-        std.order.compare(a, b)
-    })
+    list.sort(
+        mut xs,
+        fn(a: u64, b: u64) -> Order {
+            std.order.compare(a, b)
+        },
+    )
     let n = list.len(xs)
     let mut line = string.from("{\"kind\":\"cell\",\"arm\":\"native\",\"doc\":\"")
     string.push(mut line, d)
@@ -583,13 +640,13 @@ fn cell_line(out: Stdout, d: String, call: String, pos: String, take ns: List[u6
     string.push(mut line, "\",\"pos\":\"")
     string.push(mut line, pos)
     string.push(mut line, "\",\"n\":")
-    string.push_u64(mut line, n)
+    string.push(mut line, "\(n)")
     string.push(mut line, ",\"median_ns\":")
-    string.push_u64(mut line, xs[n / 2])
+    string.push(mut line, "\(xs[n / 2])")
     string.push(mut line, ",\"p99_ns\":")
-    string.push_u64(mut line, xs[(n * 99 + 99) / 100 - 1])
+    string.push(mut line, "\(xs[(n * 99 + 99) / 100 - 1])")
     string.push(mut line, ",\"max_ns\":")
-    string.push_u64(mut line, xs[n - 1])
+    string.push(mut line, "\(xs[n - 1])")
     string.push(mut line, "}\n")
     stdout.write(out, line)
 }

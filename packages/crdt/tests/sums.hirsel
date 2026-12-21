@@ -25,11 +25,12 @@ pub fn check(seed: u64) -> bool {
         } else if i < 130 {
             // Split the last run to create checkpoint 128, then merge its tombstones
             // to remove that checkpoint again.
-            let at: u64 = 127 * 3 + if i == 128 {
-                1u64
-            } else {
-                0u64
-            }
+            let at: u64 = 127 * 3
+                + if i == 128 {
+                    1u64
+                } else {
+                    0u64
+                }
             let Ok(()) = crdt.delete(mut local, mut ops, at, n - at) else {
                 return false
             }

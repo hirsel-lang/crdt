@@ -62,16 +62,25 @@ fn figure_5_shopping_lists_do_not_interleave() -> Result[(), String] {
     typing(mut s, 1, 9, "Bakery:\n")
     let mut k: u32 = 1
     while k <= 6 {
-        deliver(mut s, if k <= 3 {
-            1
-        } else {
-            0
-        }, k)
+        deliver(
+            mut s,
+            if k <= 3 {
+                1
+            } else {
+                0
+            },
+            k,
+        )
         deliver(mut s, 2, k)
         k += 1
     }
-    fixed(take s, 3, "Shopping\nFruit:\n· apples\n· bananas\nBakery:\n· bread\n· cake\n",
-        list.new(), "figure 5")
+    fixed(
+        take s,
+        3,
+        "Shopping\nFruit:\n· apples\n· bananas\nBakery:\n· bread\n· cake\n",
+        list.new(),
+        "figure 5",
+    )
 }
 
 // Figure 7: A, B, C typed concurrently into an empty text; site 1, holding A and C, types X
@@ -242,8 +251,9 @@ fn mark_refuses_when_the_clock_is_exhausted() -> Result[(), String] {
                 Error(Stamp) => {},
                 _ => return Error(fail("stamp", "mark did not refuse with Stamp")),
             }
-            if !same_bytes(trace.encoded(held), before) || !same_bytes(trace.encoded(ops), sink) ||
-                a.counter != 2 {
+            if !same_bytes(trace.encoded(held), before)
+                || !same_bytes(trace.encoded(ops), sink)
+                || a.counter != 2 {
                 return Error(fail("stamp", "a refused mark changed the text, sink or author"))
             }
             Ok(())
@@ -269,8 +279,15 @@ fn erasing(mut s: List[trace.Step], r: u32, at: u64, count: u64) {
     list.push(mut s, Erasing(replica: r, at, count))
 }
 
-fn marking(mut s: List[trace.Step], r: u32, from: u64, to: u64, key: String, take v: Option[Bytes],
-    expand: u32) {
+fn marking(
+    mut s: List[trace.Step],
+    r: u32,
+    from: u64,
+    to: u64,
+    key: String,
+    take v: Option[Bytes],
+    expand: u32,
+) {
     list.push(mut s, Marking(replica: r, from, to, key: string.from(key), value: v, expand))
 }
 
@@ -306,8 +323,13 @@ fn everywhere(mut s: List[trace.Step], n: u32) {
     }
 }
 
-fn fixed(take steps: List[trace.Step], replicas: u32, want: String, take spans: List[crdt.Span],
-    name: String) -> Result[(), String] {
+fn fixed(
+    take steps: List[trace.Step],
+    replicas: u32,
+    want: String,
+    take spans: List[crdt.Span],
+    name: String,
+) -> Result[(), String] {
     let tr = trace.Trace(epoch: 7, replicas, steps)
     let e = gen.expect(tr)
     for m in e.models {
@@ -362,8 +384,8 @@ fn check(tr: trace.Trace, e: gen.Expect, name: String) -> Result[(), String] {
             return Error(fail(name, concat("text differs", at)))
         }
         let mut spans: List[crdt.IdSpan] = list.new()
-        if !crdt.ids(t, mut spans, 0, crdt.len(t)) || !same_bytes(trace.encoded(spans),
-            trace.encoded(live_spans(m))) {
+        if !crdt.ids(t, mut spans, 0, crdt.len(t))
+            || !same_bytes(trace.encoded(spans), trace.encoded(live_spans(m))) {
             return Error(fail(name, concat("live ID spans differ", at)))
         }
         check_locate(t, m)?
@@ -428,9 +450,10 @@ fn check_points(t: crdt.Text, m: model.Model) -> Result[(), String] {
         }
         // Against itself, its neighbour and one further point, both ways round.
         let far = (i * 7 + 3) % n
-        if !ordered(t, points[i], points[i], i, i) || (i + 1 < n && !ordered(t, points[i],
-            points[i + 1], i, i + 1)) || !ordered(t, points[i], points[far], i, far) || !ordered(t,
-            points[far], points[i], far, i) {
+        if !ordered(t, points[i], points[i], i, i)
+            || (i + 1 < n && !ordered(t, points[i], points[i + 1], i, i + 1))
+            || !ordered(t, points[i], points[far], i, far)
+            || !ordered(t, points[far], points[i], far, i) {
             return Error(fail("compare", label("wrong at anchor point ", i)))
         }
         i += 1
@@ -464,8 +487,10 @@ fn check_anchor(t: crdt.Text, m: model.Model) -> Result[(), String] {
     while i <= n {
         let mut back: crdt.Anchor = Start
         if i > 0 {
-            back = After(crdt.Id(site: m.nodes[vis[i - 1]].site, counter: m.nodes[vis[i -
-                1]].counter))
+            back = After(crdt.Id(
+                site: m.nodes[vis[i - 1]].site,
+                counter: m.nodes[vis[i - 1]].counter,
+            ))
         }
         let mut fore: crdt.Anchor = End
         if i < n {
@@ -514,8 +539,10 @@ fn check_units(t: crdt.Text, m: model.Model) -> Result[(), String] {
             if w == 2 {
                 match crdt.from16(t, u + 1) {
                     Error(Surrogate) => {},
-                    _ => return Error(fail("from16", label("accepted the inside of a pair at ", u +
-                        1))),
+                    _ => return Error(fail(
+                        "from16",
+                        label("accepted the inside of a pair at ", u + 1),
+                    )),
                 }
             }
             u += w
@@ -560,7 +587,7 @@ fn same_bytes(a: Bytes, b: Bytes) -> bool {
 
 fn label(s: String, n: u64) -> String {
     let mut out = string.from(s)
-    string.push_u64(mut out, n)
+    string.push(mut out, "\(n)")
     out
 }
 
