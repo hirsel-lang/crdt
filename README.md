@@ -739,7 +739,7 @@ is counted under every difference it shows.
 ### Running them
 
 ```sh
-(cd packages/crdt/tests && hirsel test . --frozen --rerun)
+(cd packages/crdt/tests && hirsel test . --all --frozen --rerun)
 (cd packages/crdt/tests && hirsel run . --frozen --grant Stdout) > vectors.jsonl
 (cd packages/crdt/tests && hirsel sdk ts . --frozen --target wasm32-unknown-unknown \
   --entry local/crdt_laws@1/replay/replay --entry local/crdt_laws@1/sums/check --output "$PWD/../../../sdk")
