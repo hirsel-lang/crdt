@@ -37,15 +37,17 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-github@4c1aaa178ef5ca2d752575631d38dc0d44d7dcda
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@27f46e447df4de5ff3bb2d15158bbc16a187ea60
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
       - name: Replay the converge and epochs seeds natively
-        run: hirsel run packages/crdt/tests --locked --grant Stdout > "$RUNNER_TEMP/vectors.jsonl"
+        working-directory: packages/crdt/tests
+        run: hirsel run . --frozen --grant Stdout > "$RUNNER_TEMP/vectors.jsonl"
       - name: Build the replay export for wasm32
+        working-directory: packages/crdt/tests
         run: |
-          hirsel sdk ts packages/crdt/tests --locked \
+          hirsel sdk ts . --frozen \
             --target wasm32-unknown-unknown \
             --entry local/crdt_laws@1/replay/replay \
             --entry local/crdt_laws@1/sums/check \
@@ -61,7 +63,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-github@4c1aaa178ef5ca2d752575631d38dc0d44d7dcda
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@27f46e447df4de5ff3bb2d15158bbc16a187ea60
       - uses: actions/cache@v4
         with:
           path: |
@@ -74,14 +76,15 @@ jobs:
         run: tools/fetch-traces.sh "$RUNNER_TEMP/traces"
       - name: Replay every trace through Loro and write the kernel jobs
         run: oracle/target/release/crdt-oracle prepare "$RUNNER_TEMP/traces" "$RUNNER_TEMP/work"
+      - name: Build the kernel's replay export
+        working-directory: oracle/kernel
+        run: hirsel build . --frozen --set build.root_limit=1073741824 -o kernel-replay
       - name: Replay the jobs, plain and augmented, through the kernel's replay export
+        working-directory: ${{ runner.temp }}/work/jobs
         run: |
           set -euo pipefail
-          cd "$RUNNER_TEMP/work/jobs"
           jobs=(*.json)
-          cd "$GITHUB_WORKSPACE"
-          hirsel run oracle/kernel --locked --set build.root_limit=1073741824 --grant Stdout \
-            --dir "$RUNNER_TEMP/work/jobs" -- "${jobs[@]}" > "$RUNNER_TEMP/work/kernel.jsonl"
+          "$GITHUB_WORKSPACE/oracle/kernel/kernel-replay" "${jobs[@]}" > "$RUNNER_TEMP/work/kernel.jsonl"
       - name: Compare
         run: oracle/target/release/crdt-oracle compare "$RUNNER_TEMP/work" "$RUNNER_TEMP/work/kernel.jsonl"
       - name: Keep the generated traces, Loro's results and the kernel's

@@ -739,17 +739,17 @@ is counted under every difference it shows.
 ### Running them
 
 ```sh
-hirsel test packages/crdt/tests --locked --rerun
-hirsel run packages/crdt/tests --locked --grant Stdout > vectors.jsonl
-hirsel sdk ts packages/crdt/tests --locked --target wasm32-unknown-unknown \
-  --entry local/crdt_laws@1/replay/replay --entry local/crdt_laws@1/sums/check --output sdk
+(cd packages/crdt/tests && hirsel test . --frozen --rerun)
+(cd packages/crdt/tests && hirsel run . --frozen --grant Stdout) > vectors.jsonl
+(cd packages/crdt/tests && hirsel sdk ts . --frozen --target wasm32-unknown-unknown \
+  --entry local/crdt_laws@1/replay/replay --entry local/crdt_laws@1/sums/check --output "$PWD/../../../sdk")
 node tools/parity.mjs sdk vectors.jsonl
 
 tools/fetch-traces.sh traces
 cargo build --release --locked --manifest-path oracle/Cargo.toml
 oracle/target/release/crdt-oracle prepare traces work
-hirsel run oracle/kernel --locked --set build.root_limit=1073741824 --grant Stdout \
-  --dir work/jobs -- $(cd work/jobs && ls) > work/kernel.jsonl
+(cd oracle/kernel && hirsel build . --frozen --set build.root_limit=1073741824 -o kernel-replay)
+(cd work/jobs && ../../oracle/kernel/kernel-replay *.json) > work/kernel.jsonl
 oracle/target/release/crdt-oracle compare work work/kernel.jsonl
 ```
 
