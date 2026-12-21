@@ -11,7 +11,7 @@ One run of each arm, with no re-runs. The kernel measured is main at S3 (`9f453c
   `--target-platforms //tools/buck2:release` (it reports `0.0.0-dev`). Both arms are release
   builds. v0.4.2-pre has no `rawInto` and refuses `crdt.Op` at the SDK boundary, so main was
   needed for the browser arm. Main needs two changes to the bench:
-  - `min_hirsel: "0.4.4"` in each `hirsel.hcfg`;
+  - `min_hirsel: "0.4.4"` in each `hirsel.hdata`;
   - the sink forms of `std.file.read_string` and `std.hex.decode`.
 
   The bench was run from a scratch copy that has both changes. The committed bench targets
