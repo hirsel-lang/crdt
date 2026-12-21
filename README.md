@@ -14,7 +14,7 @@ client carries its uncommitted operations across them.
 ```
 packages/crdt/            the package hirsel.ai/crdt@1, module `crdt`
 packages/crdt/tests/      local/crdt_laws: the model, the trace generators, `converge`,
-                          `epochs`, the `replay` export (parity/) and the parity vector
+                          `epochs`, `hostile`, the `replay` export (parity/) and the parity vector
                           printer (main)
 oracle/                   the loro-oracle law: a Rust tool on upstream Loro, built only in CI
 oracle/kernel/            local/crdt_oracle: runs the oracle's kernel jobs through `replay`
@@ -494,7 +494,7 @@ and encoded bytes per live scalar. Commands and measurements are in
 
 ## Laws
 
-`converge`, `epochs` and `parity` live in `packages/crdt/tests`, the package `local/crdt_laws`.
+`converge`, `epochs`, `hostile` and `parity` live in `packages/crdt/tests`, the package `local/crdt_laws`.
 `loro-oracle` lives in `oracle/`.
 
 The incremental-sums law verifies both replicas against a full recomputation immediately
@@ -516,6 +516,11 @@ Interleaved with these, the generator sends deliveries that must change nothing:
 - ops restamped into another epoch: `Stale`;
 - ops ahead of their dependencies: `Missing`, or `Ahead` for a mark ahead of its author's marks;
 - inserts claiming one ID more than they were authored with: `Malformed`.
+
+Every refused step, a local edit, a delivery or an epoch operation, must leave the text, the
+author and `out` as they were. The harness records a refusal that changed any of them as
+`Torn`, which no model produces, so every law that runs traces fails on it. This alone is red
+against an `apply` that pushes an edit before it refuses `Stale`.
 
 Then every replica receives the whole op set, and so do fresh replicas, in random causal orders
 and in each site-priority order.
@@ -625,6 +630,23 @@ The fixed cases read the Place's text and spans, each derived by hand from DESIG
 
 `epochs` is red against a `rebase` that drops a pending closed edge, checked by hand: the
 pending cut-mark case fails, and no generated seed does, so that case alone catches it.
+
+### `hostile`
+
+`verify` is the gate for a `Text` from an untrusted peer (see [Layout](#layout)).
+
+- A refusal table built from a fixture with two sites, a tombstone and a held mark. Each row
+  changes one field of the documented layout to break one listed condition: the column record
+  sizes, `index` and `sums` against `runs`, invalid or surplus UTF-8, a dead run that keeps its
+  bytes, a wrong `units16`, an absent left origin, swapped runs, a stamp of 0 or above `clock`,
+  a piece count, anchor kind, key or byte area that does not fit. `verify` must refuse each.
+- Every truncation of the fixture's encoding and of seeds 0–7 of `converge`, and every byte
+  flipped by `0x01`, `0x80` and `0xFF`. Each one must fail to decode, be refused by `verify`,
+  or survive `read`, `spans`, `ids`, `anchor`, `resolve`, `compare`, `reanchor` and both index
+  conversions at every index. It must also verify again after local edits and `compact`.
+
+Both are red, and the other laws green, against a `verify` without the left-origin presence
+check or without `marks_ok`. The sweep is red against one without the UTF-8 check.
 
 ### `parity`
 

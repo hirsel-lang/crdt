@@ -1,0 +1,321 @@
+// `verify` on hostile bytes (README "Layout" and the `verify` contract). The derived codec only
+// checks that each column decodes, so `verify` is the one gate for a `Text` from an untrusted
+// peer. Two laws:
+//
+// - Each row of the refusal table breaks one condition the README lists for `verify`, read
+//   straight from the documented column layout, and `verify` must say `false`.
+// - Every truncation and every single-byte flip of a genuine encoding either fails to decode,
+//   is refused by `verify`, or is a `Text` every operation accepts without a fault and that
+//   still verifies after local edits, a delivered op and a compaction.
+const RUN: u64 = 40
+
+const ABSENT: u32 = 0xFFFF_FFFF
+
+// A text with two sites, a tombstone in the middle of a run and one held mark: it has live and
+// dead runs, an unsettled run with both origins and a non-empty `marks` column.
+fn fixture() -> Result[crdt.Text, String] {
+    let mut t = crdt.new(3)
+    let mut a = crdt.Author(site: 1, counter: 0)
+    let mut b = crdt.Author(site: 2, counter: 0)
+    let mut ops: List[crdt.Op] = list.new()
+    let Ok(()) = crdt.insert(mut t, mut a, mut ops, 0, "héllo😀") else {
+        return Error("fixture: first insert refused")
+    }
+    let Ok(()) = crdt.insert(mut t, mut b, mut ops, 2, "XY") else {
+        return Error("fixture: second insert refused")
+    }
+    let Ok(()) = crdt.delete(mut t, mut ops, 5, 2) else {
+        return Error("fixture: delete refused")
+    }
+    let v: Bytes = [7u8]
+    let Ok(()) = crdt.mark(mut t, mut a, mut ops, 1, 4, "b", Some(v), trace.expansion(0)) else {
+        return Error("fixture: mark refused")
+    }
+    if !crdt.verify(t) {
+        return Error("fixture: verify refused a genuine text")
+    }
+    Ok(t)
+}
+
+fn columns(t: crdt.Text) -> Result[trace.Columns, String] {
+    let cc: std.codec.Codec[trace.Columns] = std.codec.of()
+    match std.codec.decode(cc, trace.encoded(t)) {
+        Ok(c) => Ok(c),
+        Error(_) => Error("the documented layout does not decode a genuine text"),
+    }
+}
+
+// The `Text` these columns encode, or `None` when the codec itself refuses them.
+fn text_of(c: trace.Columns) -> Option[crdt.Text] {
+    let tc: std.codec.Codec[crdt.Text] = std.codec.of()
+    match std.codec.decode(tc, trace.encoded(c)) {
+        Ok(t) => Some(t),
+        Error(_) => None,
+    }
+}
+
+// The first run whose flags satisfy `dead` and that has a left origin, by ordinal.
+fn find_run(runs: Bytes, dead: bool, unsettled: bool) -> Option[u64] {
+    let mut r: u64 = 0
+    while r < list.len(runs) / RUN {
+        let flags: u32 = list.word_le(runs, r * RUN + 20)
+        let left: u32 = list.word_le(runs, r * RUN + 24)
+        if (flags % 2 == 1) == dead && (!unsettled || (flags / 2 % 2 == 0 && left != ABSENT)) {
+            return Some(r)
+        }
+        r += 1
+    }
+    None
+}
+
+// The table: each row names the README condition its one change breaks.
+@test
+fn verify_refuses_each_broken_layout_condition() -> Result[(), String] {
+    let t = fixture()?
+    let base = columns(t)?
+    let nr = list.len(base.runs) / RUN
+    let mut rows: List[(String, trace.Columns)] = list.new()
+
+    let mut c = clone(base)
+    list.push(mut c.runs, 0)
+    list.push(mut rows, ("runs is not whole 40-byte records", c))
+
+    let mut c = clone(base)
+    list.truncate(mut c.index, list.len(c.index) - 16)
+    list.push(mut rows, ("index is missing the record of a run", c))
+
+    let mut c = clone(base)
+    let ord: u32 = list.word_le(c.index, 12)
+    list.set_word_le(mut c.index, 12, ord + 1)
+    list.push(mut rows, ("index names the wrong run ordinal", c))
+
+    let mut c = clone(base)
+    list.set_word_le(mut c.sums, 0, 1u32)
+    list.push(mut rows, ("sums does not start at zero scalars", c))
+
+    let mut c = clone(base)
+    list.push(mut c.sums, 0)
+    list.push(mut rows, ("sums is not whole 12-byte records", c))
+
+    let mut c = clone(base)
+    list.set(mut c.text, 1, 0xFF)
+    list.push(mut rows, ("text is not UTF-8", c))
+
+    let mut c = clone(base)
+    list.push(mut c.text, 0x61)
+    list.push(mut rows, ("text is longer than the sum of bytes", c))
+
+    match find_run(base.runs, false, false) {
+        Some(r) => {
+            let mut c = clone(base)
+            let flags: u32 = list.word_le(c.runs, r * RUN + 20)
+            list.set_word_le(mut c.runs, r * RUN + 20, flags + 1)
+            list.push(mut rows, ("a dead run keeps its bytes and units16", c))
+            let mut c = clone(base)
+            let units: u32 = list.word_le(c.runs, r * RUN + 12)
+            list.set_word_le(mut c.runs, r * RUN + 12, units + 1)
+            list.push(mut rows, ("a live run's units16 does not match its UTF-8", c))
+        },
+        None => return Error("fixture has no live run"),
+    }
+    match find_run(base.runs, false, true) {
+        Some(r) => {
+            let mut c = clone(base)
+            list.set_word_le(mut c.runs, r * RUN + 24, 0x7777u32)
+            list.push(mut rows, ("an unsettled run's left origin is not present", c))
+        },
+        None => return Error("fixture has no unsettled run with a left origin"),
+    }
+    if nr < 2 {
+        return Error("fixture has fewer than two runs")
+    }
+    let mut c = clone(base)
+    let mut first: Bytes = list.new()
+    list.append(mut first, list.slice(base.runs, 0, RUN))
+    list.copy_within(mut c.runs, RUN, 0, RUN)
+    list.copy_from_slice(mut c.runs, RUN, first)
+    list.push(mut rows, ("the first two runs are swapped without their index", c))
+
+    let mut c = clone(base)
+    c.clock = 0
+    list.push(mut rows, ("a piece's stamp is above clock", c))
+
+    let mut c = clone(base)
+    let pieces: u32 = list.word_le(c.marks, 0)
+    list.set_word_le(mut c.marks, 0, pieces + 1)
+    list.push(mut rows, ("the marks piece count covers more records than there are", c))
+
+    let mut c = clone(base)
+    list.set_word_le(mut c.marks, 4 + 8, 0u32)
+    list.push(mut rows, ("a piece's stamp is 0", c))
+
+    let mut c = clone(base)
+    list.set_word_le(mut c.marks, 4 + 12, 1u32)
+    list.set_word_le(mut c.marks, 4 + 16, 0x7777u32)
+    list.push(mut rows, ("a piece's start names an element that is not present", c))
+
+    let mut c = clone(base)
+    list.set_word_le(mut c.marks, 4 + 12, 5u32)
+    list.push(mut rows, ("a piece's start has an anchor kind above 3", c))
+
+    let area: u64 = 4 + 52 * int.widen(pieces)
+    let mut c = clone(base)
+    let key_at: u32 = list.word_le(c.marks, 4 + 36)
+    list.set(mut c.marks, area + int.widen(key_at), 0xFF)
+    list.push(mut rows, ("a piece's key is not UTF-8", c))
+
+    let mut c = clone(base)
+    let end_at: u32 = list.word_le(c.marks, 4 + 44)
+    list.set_word_le(mut c.marks, 4 + 44, end_at + 1)
+    list.push(mut rows, ("a piece's area runs past the byte area", c))
+
+    let mut c = clone(base)
+    list.push(mut c.marks, 0)
+    list.push(mut rows, ("the byte area has bytes no piece covers", c))
+
+    for row in rows {
+        let why = row.0
+        match text_of(row.1) {
+            Some(bad) => {
+                if crdt.verify(bad) {
+                    let mut e = string.from("verify accepted a text where ")
+                    string.push(mut e, why)
+                    return Error(e)
+                }
+            },
+            None => {
+                let mut e = string.from("the codec refused the columns for: ")
+                string.push(mut e, why)
+                return Error(e)
+            },
+        }
+    }
+    Ok(())
+}
+
+// Every operation on an accepted text, then `verify` again. A fault here is the bug.
+fn exercise(take t: crdt.Text) -> Result[(), String] {
+    let mut t = t
+    let n = crdt.len(t)
+    let mut s = string.new()
+    if !crdt.read(t, mut s, 0, n) {
+        return Error("read of the whole accepted text failed")
+    }
+    let mut sp: List[crdt.Span] = list.new()
+    crdt.spans(t, mut sp)
+    let mut ids: List[crdt.IdSpan] = list.new()
+    if !crdt.ids(t, mut ids, 0, n) {
+        return Error("ids of the whole accepted text failed")
+    }
+    let mut at: u64 = 0
+    while at <= n {
+        match crdt.anchor(t, at, trace.expansion(3)) {
+            Some(a) => {
+                let _ = crdt.resolve(t, a)
+                let _ = crdt.compare(t, a, crdt.head(t))
+                let _ = crdt.reanchor(t, a)
+            },
+            None => return Error("anchor refused an index inside the accepted text"),
+        }
+        match crdt.to16(t, at) {
+            Some(u) => match crdt.from16(t, u) {
+                Ok(back) => {
+                    if back != at {
+                        return Error("to16 and from16 disagree on the accepted text")
+                    }
+                },
+                Error(_) => return Error("from16 refused what to16 gave on the accepted text"),
+            },
+            None => return Error("to16 refused an index inside the accepted text"),
+        }
+        at += 1
+    }
+    let mut a = crdt.Author(site: 99, counter: 0)
+    let mut ops: List[crdt.Op] = list.new()
+    let _ = crdt.insert(mut t, mut a, mut ops, n, "zé")
+    let _ = crdt.insert(mut t, mut a, mut ops, 0, "q")
+    let _ = crdt.mark(mut t, mut a, mut ops, 0, crdt.len(t), "k", None, trace.expansion(3))
+    let _ = crdt.delete(mut t, mut ops, 0, crdt.len(t))
+    if !crdt.verify(t) {
+        return Error("local edits on an accepted text left one verify refuses")
+    }
+    let mut peer = crdt.new(crdt.epoch(t))
+    for op in ops {
+        let mut edits: List[crdt.Edit] = list.new()
+        let _ = crdt.apply(mut peer, mut edits, op)
+    }
+    let _ = crdt.compact(mut t, crdt.epoch(t) + 1)
+    if !crdt.verify(t) {
+        return Error("compacting an accepted text left one verify refuses")
+    }
+    Ok(())
+}
+
+fn sweep(good: Bytes, what: String) -> Result[(), String] {
+    let tc: std.codec.Codec[crdt.Text] = std.codec.of()
+    let masks: List[u8] = [0x01u8, 0x80u8, 0xFFu8]
+    let mut i: u64 = 0
+    while i <= list.len(good) {
+        let mut cut: Bytes = list.new()
+        list.append(mut cut, list.slice(good, 0, i))
+        match std.codec.decode(tc, cut) {
+            Ok(t) => {
+                if crdt.verify(t) {
+                    label(exercise(take t), what, "truncation", i)?
+                }
+            },
+            Error(_) => {},
+        }
+        if i < list.len(good) {
+            for m in masks {
+                let mut b: Bytes = list.new()
+                list.append(mut b, good)
+                list.set(mut b, i, good[i] ^ m)
+                match std.codec.decode(tc, b) {
+                    Ok(t) => {
+                        if crdt.verify(t) {
+                            label(exercise(take t), what, "flip", i)?
+                        }
+                    },
+                    Error(_) => {},
+                }
+            }
+        }
+        i += 1
+    }
+    Ok(())
+}
+
+fn label(take r: Result[(), String], what: String, kind: String, at: u64) -> Result[(), String] {
+    match r {
+        Ok(()) => Ok(()),
+        Error(e) => {
+            let mut out = string.from(what)
+            string.push(mut out, " ")
+            string.push(mut out, kind)
+            string.push(mut out, " at byte \(at): ")
+            string.push(mut out, e)
+            Error(out)
+        },
+    }
+}
+
+const SEEDS: u64 = 8
+
+@test
+fn verify_gates_every_flipped_or_cut_encoding() -> Result[(), String] {
+    let t = fixture()?
+    sweep(trace.encoded(t), "fixture")?
+    let mut seed: u64 = 0
+    while seed < SEEDS {
+        let case = gen.generate(seed)
+        let rp = trace.run(case.trace)
+        let b = trace.encoded(rp.texts[0])
+        if !crdt.verify(rp.texts[0]) {
+            return Error("verify refused a genuine generated text")
+        }
+        sweep(b, "seed \(seed)")?
+        seed += 1
+    }
+    Ok(())
+}

@@ -24,7 +24,10 @@ jobs:
       tests: packages/crdt/tests
       add-paths: packages/crdt
       test-timeout: 600
-      floors: '{"packages/crdt/tests": 35}'
+      floors: '{"packages/crdt/tests": 37}'
+      required: |
+        local/crdt_laws@1/hostile/verify_refuses_each_broken_layout_condition
+        local/crdt_laws@1/hostile/verify_gates_every_flipped_or_cut_encoding
 
   wasm32:
     name: parity (native and wasm32-unknown-unknown)

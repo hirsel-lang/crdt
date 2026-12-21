@@ -16,12 +16,15 @@ pub type Refusal: codec =
     | Overlap(crdt.Id)
 
 // `Structured` is an epoch step that succeeded; `Moved(n)` a rebase that appended n ops.
+// `Torn` is a refusal that changed the text, its author or its output list. The README
+// promises a refusal leaves all of them as they were, so no model ever expects `Torn`.
 pub type Outcome: codec =
     Authored
     | Applied(List[crdt.Edit])
     | Refused(Refusal)
     | Structured
     | Moved(u32)
+    | Torn
 
 // The epoch steps (DESIGN §5.3, §5.4):
 // - `Forking` appends a copy of the replica's text as a new replica.
@@ -69,7 +72,7 @@ pub type Elem: codec {
 
 // The field layout of `crdt.Text` (README "Layout"); decoding an encoded `Text` with it reads
 // the columns as the format documents them.
-type Columns: codec {
+pub type Columns: codec {
     epoch: u64,
     clock: u32,
     runs: Bytes,
@@ -120,6 +123,7 @@ pub fn step(mut st: Run, s: Step) {
             st.clear_edge = st.clear_edge || edge
             st.dead_mark_anchor = st.dead_mark_anchor || dead
             let mut ops: List[crdt.Op] = list.new()
+            let before = state(st.texts[ri], st.authors[ri])
             match crdt.insert(mut st.texts[ri], mut st.authors[ri], mut ops, at, x) {
                 Ok(()) => {
                     for op in ops {
@@ -127,12 +131,18 @@ pub fn step(mut st: Run, s: Step) {
                     }
                     list.push(mut st.outcomes, Authored)
                 },
-                Error(e) => list.push(mut st.outcomes, Refused(edit_refusal(e))),
+                Error(
+                    e,
+                ) => list.push(
+                    mut st.outcomes,
+                    kept(before, state(st.texts[ri], st.authors[ri]), ops, edit_refusal(e)),
+                ),
             }
         },
         Erasing(replica: r, at: at, count: n) => {
             let ri: u64 = int.widen(r)
             let mut ops: List[crdt.Op] = list.new()
+            let before = state(st.texts[ri], st.authors[ri])
             match crdt.delete(mut st.texts[ri], mut ops, at, n) {
                 Ok(()) => {
                     for op in ops {
@@ -140,12 +150,18 @@ pub fn step(mut st: Run, s: Step) {
                     }
                     list.push(mut st.outcomes, Authored)
                 },
-                Error(e) => list.push(mut st.outcomes, Refused(edit_refusal(e))),
+                Error(
+                    e,
+                ) => list.push(
+                    mut st.outcomes,
+                    kept(before, state(st.texts[ri], st.authors[ri]), ops, edit_refusal(e)),
+                ),
             }
         },
         Marking(replica: r, from: from, to: to, key: key, value: value, expand: e) => {
             let ri: u64 = int.widen(r)
             let mut ops: List[crdt.Op] = list.new()
+            let before = state(st.texts[ri], st.authors[ri])
             match crdt.mark(
                 mut st.texts[ri],
                 mut st.authors[ri],
@@ -163,7 +179,12 @@ pub fn step(mut st: Run, s: Step) {
                     }
                     list.push(mut st.outcomes, Authored)
                 },
-                Error(e2) => list.push(mut st.outcomes, Refused(edit_refusal(e2))),
+                Error(
+                    e2,
+                ) => list.push(
+                    mut st.outcomes,
+                    kept(before, state(st.texts[ri], st.authors[ri]), ops, edit_refusal(e2)),
+                ),
             }
         },
         Delivery(replica: r, op: k) => {
@@ -198,11 +219,20 @@ pub fn step(mut st: Run, s: Step) {
             list.push(mut st.held, take known)
             list.push(mut st.outcomes, Structured)
         },
-        Compacting(replica: r, epoch: e) => match crdt.compact(mut st.texts[widen(r)], e) {
-            Ok(()) => list.push(mut st.outcomes, Structured),
-            Error(x) => list.push(mut st.outcomes, Refused(structure_refusal(x))),
+        Compacting(replica: r, epoch: e) => {
+            let before = encoded(st.texts[widen(r)])
+            match crdt.compact(mut st.texts[widen(r)], e) {
+                Ok(()) => list.push(mut st.outcomes, Structured),
+                Error(
+                    x,
+                ) => list.push(
+                    mut st.outcomes,
+                    unchanged(before, encoded(st.texts[widen(r)]), structure_refusal(x)),
+                ),
+            }
         },
         Splitting(replica: r, at: at, expand: x, epoch: e, right_epoch: e2) => {
+            let before = encoded(st.texts[widen(r)])
             match crdt.anchor(st.texts[widen(r)], at, expansion(x)) {
                 Some(a) => match crdt.split(mut st.texts[widen(r)], a, e, e2) {
                     Ok(right) => {
@@ -213,20 +243,31 @@ pub fn step(mut st: Run, s: Step) {
                         list.push(mut st.held, take known)
                         list.push(mut st.outcomes, Structured)
                     },
-                    Error(x2) => list.push(mut st.outcomes, Refused(structure_refusal(x2))),
+                    Error(
+                        x2,
+                    ) => list.push(
+                        mut st.outcomes,
+                        unchanged(before, encoded(st.texts[widen(r)]), structure_refusal(x2)),
+                    ),
                 },
                 None => list.push(mut st.outcomes, Refused(Range)),
             }
         },
         Joining(replica: r, right: r2, epoch: e) => {
             let other = fork(st.texts[widen(r2)])
+            let before = encoded(st.texts[widen(r)])
             match crdt.join(mut st.texts[widen(r)], take other, e) {
                 Ok(()) => {
                     let known = copy_held(st.held[widen(r2)])
                     list.extend(mut st.held[widen(r)], known)
                     list.push(mut st.outcomes, Structured)
                 },
-                Error(x) => list.push(mut st.outcomes, Refused(structure_refusal(x))),
+                Error(
+                    x,
+                ) => list.push(
+                    mut st.outcomes,
+                    unchanged(before, encoded(st.texts[widen(r)]), structure_refusal(x)),
+                ),
             }
         },
         Rebasing(replica: r, from: r0, ops: ks) => {
@@ -373,13 +414,47 @@ pub fn expansion(e: u32) -> crdt.Expand {
 
 fn deliver(mut t: crdt.Text, op: crdt.Op) -> Outcome {
     let mut edits: List[crdt.Edit] = list.new()
-    match crdt.apply(mut t, mut edits, op) {
-        Ok(()) => Applied(edits),
-        Error(Stale(e)) => Refused(Stale(e)),
-        Error(Missing(x)) => Refused(Missing(x)),
-        Error(Ahead(c)) => Refused(Ahead(c)),
-        Error(Malformed) => Refused(Malformed),
+    let before = encoded(t)
+    let why: Refusal = match crdt.apply(mut t, mut edits, op) {
+        Ok(()) => return Applied(edits),
+        Error(Stale(e)) => Stale(e),
+        Error(Missing(x)) => Missing(x),
+        Error(Ahead(c)) => Ahead(c),
+        Error(Malformed) => Malformed,
     }
+    if list.len(edits) != 0 {
+        return Torn
+    }
+    unchanged(before, encoded(t), why)
+}
+
+// The text and its author as bytes, to compare across a refused edit.
+fn state(t: crdt.Text, a: crdt.Author) -> Bytes {
+    let mut b = encoded(t)
+    list.append(mut b, encoded((a.site, a.counter)))
+    b
+}
+
+// `Refused(why)` when a refused edit authored no op and left its text and author as they were.
+fn kept(before: Bytes, after: Bytes, ops: List[crdt.Op], why: Refusal) -> Outcome {
+    if list.len(ops) != 0 {
+        return Torn
+    }
+    unchanged(before, after, why)
+}
+
+fn unchanged(before: Bytes, after: Bytes, why: Refusal) -> Outcome {
+    if list.len(before) != list.len(after) {
+        return Torn
+    }
+    let mut i: u64 = 0
+    while i < list.len(before) {
+        if before[i] != after[i] {
+            return Torn
+        }
+        i += 1
+    }
+    Refused(why)
 }
 
 fn structure_refusal(e: crdt.StructureError) -> Refusal {
