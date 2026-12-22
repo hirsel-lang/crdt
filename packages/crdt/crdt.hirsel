@@ -149,6 +149,12 @@ const NOWHERE: u64 = 0xFFFF_FFFF
 // How many runs of a trail `save` compares with an origin before it asks the index.
 const NEAR: u64 = 16
 
+// The hop to an origin that is not on the trail: more than any count of runs.
+const FAR: u64 = 0xFFFF_FFFF_FFFF
+
+// In a token under construction: a later run resumes this one, so its right origin is implied.
+const RESUMED: u8 = 32
+
 // `by_id` sorts this many records or more by digits of DIGIT bits.
 const MANY: u64 = 512
 
@@ -250,159 +256,11 @@ pub fn len16(t: Text) -> u64 {
 // Appends the saved form of `t` (README "Saved form").
 pub fn save(t: Text, mut out: Bytes, pack: Pack) {
     let start = list.len(out)
-    let mut dense: List[u64] = list.new()
-    let runs = whole_runs(t, mut dense)
-    let nr = list.len(runs) / RUN
+    let mut starts: List[u64] = list.new()
+    let runs = whole_runs(t, mut starts)
     let sites = sites_of(t)
-    let mut tokens: Bytes = list.with_capacity(nr)
-    let mut lengths: Bytes = list.with_capacity(nr)
-    let mut owners: Bytes = list.new()
-    let mut counters: Bytes = list.new()
-    let mut lefts: Bytes = list.new()
-    let mut rights: Bytes = list.new()
-    // resumed[j]: some later run continues run j, so run j's right origin is implied.
-    let mut resumed: List[bool] = list.new()
-    list.fill(mut resumed, nr, false)
-    let mut ends: List[u64] = list.new()
-    list.fill(mut ends, list.len(sites), 0)
-    let mut path = trail(nr)
-    // edges[i]: the ID of run path.runs[i] that a later origin names.
-    let mut edges: List[u64] = list.new()
-    list.fill(mut edges, nr, 0)
-    let mut base = NOWHERE
-    let mut site = NO_SITE
-    let mut i: u64 = 0
-    let mut k: u64 = 0
-    while k < nr {
-        let at = k * RUN
-        let counter = word(runs, at + 4)
-        let ids = word(runs, at + 8)
-        let flags = word(runs, at + 20)
-        let mut resumes = false
-        let mut hop = LEFT_SETTLED
-        if flags & widen(SETTLED) != 0 {
-            resumes = base == long(runs, at)
-            base = long(runs, at) + ids * ROW
-        } else {
-            let origin = long(runs, at + 24)
-            let mut from: Option[(u64, u64)] = None
-            let mut aim = nr
-            let mut h = Some(path.n)
-            if origin != NOWHERE {
-                h = near(edges, path.n, origin)
-                match h {
-                    Some(x) => {
-                        aim = path.runs[path.n - 1 - x]
-                    },
-                    None => {
-                        aim = nr + 1
-                        from = seat(t, dense, origin_at(runs, at + 24))
-                        if let Some((j, o)) = from {
-                            if o + 1 == word(runs, j * RUN + 8) {
-                                aim = j
-                            }
-                        }
-                        h = hops(path, aim)
-                    },
-                }
-            }
-            resumes = aim < nr && continues(runs, aim * RUN, runs, at)
-            if resumes {
-                let _ = list.set(mut resumed, aim, true)
-            }
-            match h {
-                Some(x) => {
-                    retreat(mut path, x)
-                    if x < LEFT_FAR {
-                        hop = x
-                    } else {
-                        hop = LEFT_FAR
-                        put_var(mut lefts, x - LEFT_FAR + 1)
-                    }
-                },
-                None => {
-                    hop = LEFT_FAR
-                    if let Some((j, o)) = from {
-                        put_var(mut lefts, 0)
-                        put_var(mut lefts, k - j)
-                        put_var(mut lefts, o)
-                    }
-                },
-            }
-        }
-        list.set(mut edges, path.n, long(runs, at) + (ids - 1) * ROW)
-        advance(mut path, k)
-        let owner: u32 = list.word_le(runs, at)
-        if owner != site {
-            site = owner
-            i = lower_site(sites, site)
-        }
-        put_var(mut lengths, ids)
-        if !resumes {
-            if list.len(sites) > 1 {
-                put_var(mut owners, i)
-            }
-            put_var(
-                mut counters,
-                if counter >= ends[i] {
-                    (counter - ends[i]) * 2
-                } else {
-                    (ends[i] - counter) * 2 - 1
-                },
-            )
-        }
-        list.set(mut ends, i, counter + ids)
-        let mut token = (flags & widen(DEAD)) + hop * 4
-        if resumes {
-            token += 2
-        }
-        list.push(mut tokens, int.narrow(token))
-        k += 1
-    }
-    path = trail(nr)
-    while k > 0 {
-        k -= 1
-        let at = k * RUN
-        if word(runs, at + 20) & widen(SETTLED) == 0 {
-            let origin = long(runs, at + 32)
-            let mut to: Option[(u64, u64)] = None
-            let mut h = Some(path.n)
-            if origin != NOWHERE {
-                h = near(edges, path.n, origin)
-                if h == None {
-                    to = seat(t, dense, origin_at(runs, at + 32))
-                    if let Some((j, 0)) = to {
-                        h = hops(path, j)
-                    }
-                }
-            }
-            let mut hop = RIGHT_FAR
-            match h {
-                Some(x) => {
-                    retreat(mut path, x)
-                    if x < RIGHT_FAR {
-                        hop = x
-                    } else if !resumed[k] {
-                        put_var(mut rights, x - RIGHT_FAR + 1)
-                    }
-                },
-                None => if !resumed[k] {
-                    if let Some((j, o)) = to {
-                        put_var(mut rights, 0)
-                        put_var(mut rights, j - k)
-                        put_var(mut rights, o)
-                    }
-                },
-            }
-            if !resumed[k] {
-                let low = tokens[k]
-                let high: u8 = int.narrow(hop * 32)
-                let _ = list.set(mut tokens, k, low | high)
-            }
-        }
-        list.set(mut edges, path.n, long(runs, at))
-        advance(mut path, k)
-    }
+    let mut c = forwards(t, starts, runs, sites)
+    let rights = backwards(t, starts, runs, mut c.tokens)
     list.append(mut out, bytebuf.as_bytes(SAVED))
     put_var(mut out, t.epoch)
     put_var(mut out, widen(t.clock))
@@ -417,16 +275,183 @@ pub fn save(t: Text, mut out: Bytes, pack: Pack) {
         Plain => None,
         Deflate => Some(std.flate.encoder(Raw, option.unwrap(std.flate.checked_level(3)))),
     }
-    put_block(mut out, mut deflater, tokens, 3)
-    put_block(mut out, mut deflater, lengths, 3)
-    put_block(mut out, mut deflater, owners, 3)
-    put_block(mut out, mut deflater, counters, 3)
-    put_block(mut out, mut deflater, lefts, 3)
+    put_block(mut out, mut deflater, c.tokens, 3)
+    put_block(mut out, mut deflater, c.lengths, 3)
+    put_block(mut out, mut deflater, c.owners, 3)
+    put_block(mut out, mut deflater, c.counters, 3)
+    put_block(mut out, mut deflater, c.lefts, 3)
     put_block(mut out, mut deflater, rights, 3)
     put_block(mut out, mut deflater, flat_text(t), 3)
     put_block(mut out, mut deflater, saved_marks(t, sites), 6)
     let sum = std.crc32.hash(list.slice(out, start, list.len(out)))
     list.put_word_le(mut out, sum)
+}
+
+// What a forward pass over the whole runs saves. A token whose run a later one resumes has
+// RESUMED until `backwards` has read it.
+type Forwards {
+    tokens: Bytes,
+    lengths: Bytes,
+    owners: Bytes,
+    counters: Bytes,
+    lefts: Bytes
+}
+
+// An entry of a trail: a run, and the ID a later origin names it by. The first entry of a trail
+// stands for an absent origin, to which every run is dropped.
+type Edge {
+    id: u64,
+    run: u64
+}
+
+fn forwards(t: Text, starts: List[u64], runs: Bytes, sites: List[u32]) -> Forwards {
+    let nr = list.len(runs) / RUN
+    let mut tokens: Bytes = list.new()
+    list.fill(mut tokens, nr, 0)
+    let mut lengths: Bytes = list.with_capacity(nr)
+    let mut owners: Bytes = list.new()
+    let mut counters: Bytes = list.with_capacity(nr)
+    let mut lefts: Bytes = list.new()
+    let mut ends: List[u64] = list.new()
+    list.fill(mut ends, list.len(sites), 0)
+    let many = list.len(sites) > 1
+    let mut path: List[Edge] = list.with_capacity(nr + 1)
+    list.push(mut path, Edge(id: NOWHERE, run: nr))
+    let mut base = NOWHERE
+    let mut site = widen(NO_SITE)
+    let mut i: u64 = 0
+    let mut k: u64 = 0
+    let mut at: u64 = 0
+    while at + RUN <= list.len(runs) {
+        let top = list.len(path) - 1
+        let id = long(runs, at)
+        let ids = word(runs, at + 8)
+        let flags = word(runs, at + 20)
+        let mut token = flags & widen(DEAD)
+        let mut resumes = false
+        if flags & widen(SETTLED) != 0 {
+            resumes = base == id
+            base = id + ids * ROW
+            token += LEFT_SETTLED * 4
+        } else {
+            let origin = long(runs, at + 24)
+            let mut hop: u64 = 0
+            // The run whose last ID the origin is, when the trail does not have it.
+            let mut aim = nr
+            if path[top].id != origin {
+                hop = near(path, origin)
+                if hop == FAR {
+                    if let Some((j, o)) = seat(t, starts, origin) {
+                        if o + 1 == word(runs, j * RUN + 8) {
+                            aim = j
+                            hop = hops(path, j, true)
+                        }
+                        if hop == FAR {
+                            put_var(mut lefts, 0)
+                            put_var(mut lefts, k - j)
+                            put_var(mut lefts, o)
+                        }
+                    }
+                }
+            }
+            if origin + ROW == id {
+                if hop < FAR {
+                    aim = path[top - hop].run
+                }
+                let from = aim * RUN
+                resumes = aim < nr
+                    && word(runs, from + 20) & widen(SETTLED) == 0
+                    && long(runs, from + 32) == long(runs, at + 32)
+                if resumes {
+                    let before = tokens[aim]
+                    let _ = list.set(mut tokens, aim, before | RESUMED)
+                }
+            }
+            token += std.order.min(hop, LEFT_FAR) * 4
+            if hop > 0 && hop < FAR {
+                if hop >= LEFT_FAR {
+                    put_var(mut lefts, hop - LEFT_FAR + 1)
+                }
+                list.truncate(mut path, top + 1 - hop)
+            }
+        }
+        list.push(mut path, Edge(id: id + (ids - 1) * ROW, run: k))
+        if id % ROW != site {
+            site = id % ROW
+            i = lower_site(sites, int.narrow(site))
+        }
+        put_var(mut lengths, ids)
+        let counter = id / ROW
+        if resumes {
+            token += 2
+        } else {
+            if many {
+                put_var(mut owners, i)
+            }
+            let end = ends[i]
+            put_var(
+                mut counters,
+                if counter >= end {
+                    (counter - end) * 2
+                } else {
+                    (end - counter) * 2 - 1
+                },
+            )
+        }
+        list.set(mut ends, i, counter + ids)
+        let _ = list.set(mut tokens, k, int.narrow(token))
+        k += 1
+        at += RUN
+    }
+    Forwards(tokens, lengths, owners, counters, lefts)
+}
+
+// Adds the right hops to `tokens` and returns `rights`.
+fn backwards(t: Text, starts: List[u64], runs: Bytes, mut tokens: Bytes) -> Bytes {
+    let mut rights: Bytes = list.new()
+    let mut k = list.len(tokens)
+    let mut path: List[Edge] = list.with_capacity(k + 1)
+    list.push(mut path, Edge(id: NOWHERE, run: k))
+    while k > 0 {
+        k -= 1
+        let at = k * RUN
+        let top = list.len(path) - 1
+        let token = tokens[k]
+        if token & 28 != 28 {
+            let origin = long(runs, at + 32)
+            let resumed = token & RESUMED != 0
+            let mut hop: u64 = 0
+            if path[top].id != origin {
+                hop = near(path, origin)
+            }
+            if hop == FAR {
+                if let Some((j, o)) = seat(t, starts, origin) {
+                    if o == 0 {
+                        hop = hops(path, j, false)
+                    }
+                    if hop == FAR && !resumed {
+                        put_var(mut rights, 0)
+                        put_var(mut rights, j - k)
+                        put_var(mut rights, o)
+                    }
+                }
+            }
+            if hop > 0 && hop < FAR {
+                list.truncate(mut path, top + 1 - hop)
+            }
+            if resumed {
+                let _ = list.set(mut tokens, k, token - RESUMED)
+            } else if hop > 0 {
+                if hop >= RIGHT_FAR && hop < FAR {
+                    put_var(mut rights, hop - RIGHT_FAR + 1)
+                }
+                let high: u8 = int.narrow(std.order.min(hop, RIGHT_FAR) * 32)
+                let _ = list.set(mut tokens, k, token | high)
+            }
+        }
+        list.push(mut path, Edge(id: long(runs, at), run: k))
+    }
+    rights
 }
 
 // The text saved in `b`, which may come from anyone. `limit` bounds what it may hold: 64 bytes
@@ -644,7 +669,7 @@ fn load_runs(
         k += 1
     }
     let mut path = trail(nr)
-    // aims[r]: the run whose first element is run r's right origin, as `hops` takes it.
+    // aims[r]: the run whose first element is run r's right origin, as `trail_hops` takes it.
     let mut aims: List[u64] = list.new()
     list.fill(mut aims, nr, nr + 1)
     while k > 0 {
@@ -658,7 +683,7 @@ fn load_runs(
             right = long(runs, resumed[k] * RUN + 32)
             let aim = aims[resumed[k]]
             list.set(mut aims, k, aim)
-            if let Some(h) = hops(path, aim) {
+            if let Some(h) = trail_hops(path, aim) {
                 retreat(mut path, h)
             }
         } else if word(runs, at + 20) & widen(SETTLED) == 0 {
@@ -728,7 +753,7 @@ fn trail(nr: u64) -> Trail {
 
 // The runs of `p` past its run `aim`: all of them when `aim` is the run count, which stands for
 // an absent origin, and None when `aim` is not on the trail.
-fn hops(p: Trail, aim: u64) -> Option[u64] {
+fn trail_hops(p: Trail, aim: u64) -> Option[u64] {
     let n = p.n
     let nr = list.len(p.at)
     if aim == nr {
@@ -738,18 +763,6 @@ fn hops(p: Trail, aim: u64) -> Option[u64] {
         return None
     }
     Some(n - 1 - p.at[aim])
-}
-
-// `hops` to the run whose edge is `origin`, if it is among the last few of the `n` on the trail.
-fn near(edges: List[u64], n: u64, origin: u64) -> Option[u64] {
-    let mut h: u64 = 0
-    while h < NEAR && h < n {
-        if edges[n - 1 - h] == origin {
-            return Some(h)
-        }
-        h += 1
-    }
-    None
 }
 
 fn retreat(mut p: Trail, h: u64) {
@@ -762,34 +775,100 @@ fn advance(mut p: Trail, r: u64) {
     p.n += 1
 }
 
-// The whole run and offset of an origin; `dense` is from `whole_runs`.
-fn seat(t: Text, dense: List[u64], x: Option[Id]) -> Option[(u64, u64)] {
-    let Some(i) = x else {
-        return None
+// How many runs a trail drops to end with the edge `origin`, which it does not end with, or FAR
+// when that is not among its last few.
+fn near(path: List[Edge], origin: u64) -> u64 noalloc {
+    let top = list.len(path) - 1
+    if origin == NOWHERE {
+        return top
     }
-    let (r, k) = find(t, i)?
-    Some((dense[r] / ROW, dense[r] % ROW + k))
+    let low = int.saturating_sub(top, NEAR)
+    let mut j = top
+    while j > low {
+        j -= 1
+        if path[j].id == origin {
+            return top - j
+        }
+    }
+    FAR
 }
 
-// The runs of `t` merged across pieces and leaves. dense[r] is the whole run that holds the run
-// at place r, times ROW, plus the offset at which it starts there.
-fn whole_runs(t: Text, mut dense: List[u64]) -> Bytes {
-    list.fill(mut dense, stop(t), 0)
+// How many runs a trail drops to end with run `aim`, or FAR when it is not there. Its runs ascend
+// if `up` and descend if not.
+fn hops(path: List[Edge], aim: u64, up: bool) -> u64 noalloc {
+    let mut lo: u64 = 1
+    let mut hi = list.len(path)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let r = path[mid].run
+        if r == aim {
+            return list.len(path) - 1 - mid
+        }
+        if (r < aim) == up {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    FAR
+}
+
+// The whole run and offset of the element an origin names; `starts` is from `whole_runs`.
+fn seat(t: Text, starts: List[u64], origin: u64) -> Option[(u64, u64)] {
+    let (r, k) = find(t, Id(site: int.narrow(origin % ROW), counter: int.narrow(origin / ROW)))?
+    let mut x = starts[r / LEAF]
+    let mut at = widen(t.order[r / LEAF]) * LEAF * RUN
+    let stop = at + r % LEAF * RUN
+    while at < stop {
+        x = if extends(t.runs, at, t.runs, at + RUN) {
+            x + word(t.runs, at + 8)
+        } else {
+            (x / ROW + 1) * ROW
+        }
+        at += RUN
+    }
+    Some((x / ROW, x % ROW + k))
+}
+
+// The runs of `t` merged across pieces and leaves. starts[p] is the whole run that holds the first
+// run of leaf p, times ROW, plus the offset at which it starts there.
+fn whole_runs(t: Text, mut starts: List[u64]) -> Bytes {
     let mut held: u64 = 0
     for n in t.counts {
         held += widen(n)
     }
     let mut out: Bytes = list.with_capacity(held * RUN)
-    let mut p: u64 = 0
-    while p < list.len(t.order) {
-        let h = widen(t.order[p])
-        let mut i: u64 = 0
-        while i < widen(t.counts[h]) {
-            let before = add_run(mut out, t.runs, (h * LEAF + i) * RUN)
-            let _ = list.set(mut dense, p * LEAF + i, (list.len(out) / RUN - 1) * ROW + before)
-            i += 1
+    // The ID that would extend the run before.
+    let mut due = NOWHERE
+    for h in t.order {
+        // Records from..at of the leaf are whole runs still to copy.
+        let mut from = widen(h) * LEAF * RUN
+        let mut at = from
+        let stop = at + widen(t.counts[widen(h)]) * RUN
+        let mut start = list.len(out) / RUN * ROW
+        if at < stop && long(t.runs, at) == due && extends(out, list.len(out) - RUN, t.runs, at) {
+            start = start - ROW + add_run(mut out, t.runs, at)
+            due += word(t.runs, at + 8) * ROW
+            at += RUN
+            from = at
         }
-        p += 1
+        list.push(mut starts, start)
+        while at < stop {
+            let id = long(t.runs, at)
+            if id == due && at > from && extends(t.runs, at - RUN, t.runs, at) {
+                list.append(mut out, list.slice(t.runs, from, at))
+                from = at
+            }
+            if id == due && at == from && list.len(out) > 0 {
+                if extends(out, list.len(out) - RUN, t.runs, at) {
+                    let _ = add_run(mut out, t.runs, at)
+                    from = at + RUN
+                }
+            }
+            due = id + word(t.runs, at + 8) * ROW
+            at += RUN
+        }
+        list.append(mut out, list.slice(t.runs, from, stop))
     }
     out
 }
@@ -820,14 +899,6 @@ fn extends(a: Bytes, i: u64, b: Bytes, j: u64) -> bool noalloc {
         || (long(b, j + 24) + ROW == long(b, j) && long(a, i + 32) == long(b, j + 32))
 }
 
-// Whether the unsettled run at `j` of `b` resumes the one at `i` of `a`, whose last ID is its
-// left origin (README "Saved form").
-fn continues(a: Bytes, i: u64, b: Bytes, j: u64) -> bool noalloc {
-    word(a, i + 20) & widen(SETTLED) == 0
-        && long(a, i) + word(a, i + 8) * ROW == long(b, j)
-        && long(a, i + 32) == long(b, j + 32)
-}
-
 // The last ID of run r, as a record holds an origin.
 fn last_of(runs: Bytes, r: u64) -> u64 noalloc {
     long(runs, r * RUN) + (word(runs, r * RUN + 8) - 1) * ROW
@@ -853,16 +924,18 @@ fn flatten(t: Text) -> Flat {
 // Every site of a run or a mark, ascending. An anchor names an element, so its site is a run's.
 fn sites_of(t: Text) -> List[u32] {
     let mut out: List[u32] = list.new()
+    let mut last = widen(NO_SITE)
     let mut q: u64 = 0
     while q < list.len(t.index.order) {
-        let n = widen(t.index.counts[widen(t.index.order[q])])
-        let mut i: u64 = 0
-        while i < n {
-            let site = word(t.index.records, rec_at(t.index, q, i) + 4)
-            if list.len(out) == 0 || widen(out[list.len(out) - 1]) != site {
+        let mut at = rec_at(t.index, q, 0) + 4
+        let end = at + widen(t.index.counts[widen(t.index.order[q])]) * IDX
+        while at < end {
+            let site = word(t.index.records, at)
+            if site != last {
                 list.push(mut out, int.narrow(site))
+                last = site
             }
-            i += 1
+            at += IDX
         }
         q += 1
     }
@@ -1096,6 +1169,14 @@ fn take_block(b: Bytes, mut at: u64, most: u64, over: LoadError) -> Result[Bytes
 }
 
 fn put_var(mut out: Bytes, x: u64) {
+    if x < 128 {
+        list.push(mut out, int.narrow(x))
+    } else {
+        put_long(mut out, x)
+    }
+}
+
+fn put_long(mut out: Bytes, x: u64) {
     let mut v = x
     while v >= 128 {
         list.push(mut out, int.narrow(v % 128 + 128))

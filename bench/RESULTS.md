@@ -393,10 +393,54 @@ the time before is 0.88 (0.85–0.94) over all 130 pairs. By trace only `seph-bl
 These are the median of the first 9 saves after a replay, when V8 has not optimized all the code. In Node
 both libraries need 5 to 10 saves to settle.
 
-Two causes are left. The kernel's own loops are now two fifths of a native save, about 930 instructions a run in
-`rustcode`. The number columns gain nothing from matches: with zlib, Huffman codes alone make `lengths`
-3 to 19% smaller than level 3 in all six texts, and `counters` the same size to 5% larger. `std.flate` has
-no such mode.
+The kernel's own loops were then two fifths of a native save, about 930 instructions a run in `rustcode`. They
+now take about 550. One pass forward and one back build all the number columns. An origin is looked for by
+its ID among the last few entries of a trail, and by position only when it is not there. Runs are copied a
+stretch at a time. Every save is byte for byte what it was: 67,680 saves of random edits by three replicas are
+equal, and each kernel loads the other's files. Thousands of instructions a save, in Wasm the median of five
+interleaved counts:
+
+| Trace | Plain, now / before | Deflate before | Now | Ratio | Wasm before | Now | Ratio |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| sequential/automerge-paper | 0.63 | 32,651 | 28,271 | 0.87 | 59,405 | 52,512 | 0.88 |
+| sequential/seph-blog1 | 0.61 | 37,940 | 31,319 | 0.83 | 66,851 | 61,154 | 0.91 |
+| sequential/rustcode | 0.61 | 28,265 | 23,621 | 0.84 | 50,388 | 41,686 | 0.83 |
+| sequential/json-crdt-patch | 0.64 | 11,833 | 10,299 | 0.87 | 22,816 | 20,680 | 0.91 |
+| sequential/sveltecomponent | 0.60 | 11,475 | 9,322 | 0.81 | 19,932 | 14,796 | 0.74 |
+| generated/scattered | 0.60 | 35,406 | 29,013 | 0.82 | 60,479 | 49,367 | 0.82 |
+
+CPU time of the calling thread in Node 25.2.1, for the median of the first 9 saves of a loaded document. 30
+interleaved pairs a trace on a shared i9-13900 (load 30 to 35):
+
+| Trace | Save now, ms | Before | Now / before |
+|---|---:|---:|---:|
+| sequential/automerge-paper | 6.7 | 7.4 | 0.91 (0.89–0.93) |
+| sequential/seph-blog1 | 7.0 | 8.2 | 0.86 (0.83–0.87) |
+| sequential/rustcode | 5.4 | 6.3 | 0.87 (0.84–0.91) |
+| sequential/json-crdt-patch | 3.0 | 3.3 | 0.89 (0.86–0.93) |
+| sequential/sveltecomponent | 2.4 | 2.9 | 0.86 (0.78–0.91) |
+
+Over all 150 pairs that is 0.88 (0.86–0.89). The first 9 loads are at 1.01 (1.00–1.02), though `load` does the
+same work, and settled loads at 1.00. Elapsed time in Chrome did not resolve the gain: 0.96 (0.88–1.03) over
+119 pairs on two servers under load 24 to 90, and no trace but `seph-blog1`, 0.88 (0.79–0.99), is conclusive.
+There a save takes 1.5 to 1.9 times as long as Loro's, and 3.5 (2.3–5.0) times in `sveltecomponent`.
+
+`sveltecomponent` is the worst trace because 5,363 of its 5,813 runs are deleted. A save keeps the ID and place
+of each, about 10.4 of its 16.7 KB, so that an author who had not seen the deletions can still send edits.
+Loro's state without history drops them and refuses such edits. After `compact`, which drops them here too:
+
+| Trace | Save, thousands of instructions | After `compact` | Bytes | After `compact` | Loro |
+|---|---:|---:|---:|---:|---:|
+| sequential/automerge-paper | 28,239 | 19,539 | 52,540 | 43,770 | 64,958 |
+| sequential/seph-blog1 | 31,276 | 16,800 | 57,041 | 36,704 | 52,721 |
+| sequential/rustcode | 23,580 | 12,100 | 42,288 | 24,161 | 36,836 |
+| sequential/json-crdt-patch | 10,299 | 7,426 | 17,716 | 14,675 | 22,608 |
+| sequential/sveltecomponent | 9,276 | 3,551 | 16,687 | 7,106 | 10,785 |
+
+Deflate is now most of what is left of a save. No smaller layout came for free. The number columns gain nothing
+from matches: with zlib, Huffman codes alone make `lengths` 3 to 19% smaller than level 3 in all six texts, and
+`counters` the same size to 5% larger. `std.flate` has no such mode, and its compact encoder makes `tokens`,
+`lengths` and `counters` larger. Text at level 4 is 1.8% smaller in `rustcode`, for 29% more time on the text.
 
 ## Browser size against Loro
 
@@ -412,7 +456,7 @@ node bench/editor.mjs SDK_DIR[,SDK_DIR...] LORO_DIR TRACES_DIR CHROME_DIR 8 40 [
 
 | Bytes | Wasm | gzip | brotli | JavaScript | gzip | brotli |
 |---|---:|---:|---:|---:|---:|---:|
-| Hirsel | 454,355 | 143,779 | 103,274 | 32,710 | 10,398 | 9,340 |
+| Hirsel | 459,816 | 145,032 | 104,034 | 32,710 | 10,398 | 9,346 |
 | Loro | 4,201,224 | 1,413,644 | 980,455 | 348,097 | 47,665 | 37,378 |
 
 Loro's build holds its whole library, with lists, maps, trees and history; the kernel's holds one text.
