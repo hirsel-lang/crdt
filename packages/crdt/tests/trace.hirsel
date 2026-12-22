@@ -54,7 +54,7 @@ pub type Trace: codec {
 
 // `clear_edge` and `dead_mark_anchor` are the test hooks `loro-oracle` reads (DESIGN §7.3,
 // differences 4 and 5), each set when some local insert met its case; see `probe`.
-pub type Replay: codec {
+pub type Replay {
     outcomes: List[Outcome],
     log: List[crdt.Op],
     texts: List[crdt.Text],
@@ -63,23 +63,20 @@ pub type Replay: codec {
     dead_mark_anchor: bool
 }
 
-// One element of a `Text`, read from its encoded `runs` column.
+// One element of a `Text`, read from its saved form.
 pub type Elem: codec {
     site: u32,
     counter: u32,
     dead: bool
 }
 
-// The field layout of `crdt.Text` (README "Layout"); decoding an encoded `Text` with it reads
-// the columns as the format documents them.
-pub type Columns: codec {
+// A plain saved text taken apart (README "Saved form"): the header's numbers and the blocks in
+// order: tokens, lengths, owners, counters, lefts, rights, text, marks.
+pub type Parts {
     epoch: u64,
-    clock: u32,
-    runs: Bytes,
-    text: Bytes,
-    index: Bytes,
-    sums: Bytes,
-    marks: Bytes
+    clock: u64,
+    sites: List[u32],
+    blocks: List[Bytes]
 }
 
 // A trace in progress: `step` runs one step, so a generator can read the texts it has made
@@ -211,7 +208,7 @@ pub fn step(mut st: Run, s: Step) {
             list.push(mut st.outcomes, take o)
         },
         Forking(replica: r) => {
-            let fresh = fork(st.texts[widen(r)])
+            let fresh = fork(st.texts[widen(r)], Plain)
             let site: u32 = int.narrow(list.len(st.texts) + 1)
             list.push(mut st.texts, take fresh)
             list.push(mut st.authors, crdt.Author(site, counter: 0))
@@ -220,19 +217,19 @@ pub fn step(mut st: Run, s: Step) {
             list.push(mut st.outcomes, Structured)
         },
         Compacting(replica: r, epoch: e) => {
-            let before = encoded(st.texts[widen(r)])
+            let before = clone(st.texts[widen(r)])
             match crdt.compact(mut st.texts[widen(r)], e) {
                 Ok(()) => list.push(mut st.outcomes, Structured),
                 Error(
                     x,
                 ) => list.push(
                     mut st.outcomes,
-                    unchanged(before, encoded(st.texts[widen(r)]), structure_refusal(x)),
+                    unchanged(before, st.texts[widen(r)], structure_refusal(x)),
                 ),
             }
         },
         Splitting(replica: r, at: at, expand: x, epoch: e, right_epoch: e2) => {
-            let before = encoded(st.texts[widen(r)])
+            let before = clone(st.texts[widen(r)])
             match crdt.anchor(st.texts[widen(r)], at, expansion(x)) {
                 Some(a) => match crdt.split(mut st.texts[widen(r)], a, e, e2) {
                     Ok(right) => {
@@ -247,15 +244,15 @@ pub fn step(mut st: Run, s: Step) {
                         x2,
                     ) => list.push(
                         mut st.outcomes,
-                        unchanged(before, encoded(st.texts[widen(r)]), structure_refusal(x2)),
+                        unchanged(before, st.texts[widen(r)], structure_refusal(x2)),
                     ),
                 },
                 None => list.push(mut st.outcomes, Refused(Range)),
             }
         },
         Joining(replica: r, right: r2, epoch: e) => {
-            let other = fork(st.texts[widen(r2)])
-            let before = encoded(st.texts[widen(r)])
+            let other = fork(st.texts[widen(r2)], Plain)
+            let before = clone(st.texts[widen(r)])
             match crdt.join(mut st.texts[widen(r)], take other, e) {
                 Ok(()) => {
                     let known = copy_held(st.held[widen(r2)])
@@ -266,12 +263,12 @@ pub fn step(mut st: Run, s: Step) {
                     x,
                 ) => list.push(
                     mut st.outcomes,
-                    unchanged(before, encoded(st.texts[widen(r)]), structure_refusal(x)),
+                    unchanged(before, st.texts[widen(r)], structure_refusal(x)),
                 ),
             }
         },
         Rebasing(replica: r, from: r0, ops: ks) => {
-            let from = fork(st.texts[widen(r0)])
+            let from = fork(st.texts[widen(r0)], Plain)
             let mut pending: List[crdt.Op] = list.new()
             for k in ks {
                 list.push(mut pending, dup(st.log[widen(k)]))
@@ -310,8 +307,23 @@ pub fn finish(take st: Run) -> Replay {
 
 pub fn run(tr: Trace) -> Replay {
     let mut st = start(tr.epoch, tr.replicas)
+    // One replica at a time goes on from its saved form: every third step, or about 500 times
+    // over a long trace.
+    let every = std.order.max(3, list.len(tr.steps) / 512 | 1)
+    let mut k: u64 = 0
     for s in tr.steps {
         step(mut st, s)
+        if k % every == 0 {
+            let r = k / every % list.len(st.texts)
+            let pack: crdt.Pack = if k / every / list.len(st.texts) % 2 == 0 {
+                Plain
+            } else {
+                Deflate
+            }
+            let t = fork(st.texts[r], pack)
+            let _ = list.set(mut st.texts, r, take t)
+        }
+        k += 1
     }
     finish(take st)
 }
@@ -414,7 +426,7 @@ pub fn expansion(e: u32) -> crdt.Expand {
 
 fn deliver(mut t: crdt.Text, op: crdt.Op) -> Outcome {
     let mut edits: List[crdt.Edit] = list.new()
-    let before = encoded(t)
+    let before = clone(t)
     let why: Refusal = match crdt.apply(mut t, mut edits, op) {
         Ok(()) => return Applied(edits),
         Error(Stale(e)) => Stale(e),
@@ -425,34 +437,31 @@ fn deliver(mut t: crdt.Text, op: crdt.Op) -> Outcome {
     if list.len(edits) != 0 {
         return Torn
     }
-    unchanged(before, encoded(t), why)
+    unchanged(before, t, why)
 }
 
-// The text and its author as bytes, to compare across a refused edit.
-fn state(t: crdt.Text, a: crdt.Author) -> Bytes {
-    let mut b = encoded(t)
-    list.append(mut b, encoded((a.site, a.counter)))
-    b
+// A text and its author, to compare across a refused edit.
+type State {
+    text: crdt.Text,
+    site: u32,
+    counter: u32
+}
+
+fn state(t: crdt.Text, a: crdt.Author) -> State {
+    State(text: clone(t), site: a.site, counter: a.counter)
 }
 
 // `Refused(why)` when a refused edit authored no op and left its text and author as they were.
-fn kept(before: Bytes, after: Bytes, ops: List[crdt.Op], why: Refusal) -> Outcome {
-    if list.len(ops) != 0 {
+fn kept(before: State, after: State, ops: List[crdt.Op], why: Refusal) -> Outcome {
+    if list.len(ops) != 0 || before.site != after.site || before.counter != after.counter {
         return Torn
     }
-    unchanged(before, after, why)
+    unchanged(before.text, after.text, why)
 }
 
-fn unchanged(before: Bytes, after: Bytes, why: Refusal) -> Outcome {
-    if list.len(before) != list.len(after) {
+fn unchanged(before: crdt.Text, after: crdt.Text, why: Refusal) -> Outcome {
+    if list.compare_bytes(saved(before), saved(after)) != Equal {
         return Torn
-    }
-    let mut i: u64 = 0
-    while i < list.len(before) {
-        if before[i] != after[i] {
-            return Torn
-        }
-        i += 1
     }
     Refused(why)
 }
@@ -465,10 +474,12 @@ fn structure_refusal(e: crdt.StructureError) -> Refusal {
     }
 }
 
-// A copy of the text, through its codec.
-pub fn fork(t: crdt.Text) -> crdt.Text {
-    let tc: std.codec.Codec[crdt.Text] = std.codec.of()
-    match std.codec.decode(tc, encoded(t)) {
+// A copy of the text, through its saved form. A form `load` refuses gives an empty text, which
+// no model agrees with.
+pub fn fork(t: crdt.Text, pack: crdt.Pack) -> crdt.Text {
+    let mut b: Bytes = list.new()
+    crdt.save(t, mut b, pack)
+    match crdt.load(b, 0xFFFF_FFFF) {
         Ok(out) => out,
         Error(_) => crdt.new(crdt.epoch(t)),
     }
@@ -550,50 +561,169 @@ pub fn stretch(op: crdt.Op) -> crdt.Op {
     }
 }
 
-// The text with its clock replaced, through the documented column layout.
+// The text with its clock replaced, through its saved form.
 pub fn with_clock(t: crdt.Text, clock: u32) -> Option[crdt.Text] {
-    let cc: std.codec.Codec[Columns] = std.codec.of()
-    let tc: std.codec.Codec[crdt.Text] = std.codec.of()
-    match std.codec.decode(cc, encoded(t)) {
-        Ok(c) => {
-            let Columns(epoch, runs, text, index, sums, marks, ..) = c
-            match std.codec.decode(
-                tc,
-                encoded(Columns(epoch, clock, runs, text, index, sums, marks)),
-            ) {
-                Ok(out) => Some(out),
-                Error(_) => None,
-            }
-        },
-        Error(_) => None,
-    }
+    let mut p = parts(saved(t))?
+    p.clock = int.widen(clock)
+    result.ok(crdt.load(sealed(p), 0xFFFF_FFFF))
 }
 
-// The full element sequence with dead flags, decoded from the encoded `runs` column.
+pub fn saved(t: crdt.Text) -> Bytes {
+    let mut b: Bytes = list.new()
+    crdt.save(t, mut b, Plain)
+    b
+}
+
+fn number(b: Bytes, mut at: u64) -> u64 {
+    let mut x: u64 = 0
+    let mut by: u64 = 1
+    while at < list.len(b) {
+        let c: u64 = int.widen(b[at])
+        at += 1
+        x += c % 128 * by
+        if c < 128 {
+            return x
+        }
+        by *= 128
+    }
+    x
+}
+
+pub fn put_number(mut out: Bytes, x: u64) {
+    let mut v = x
+    while v >= 128 {
+        list.push(mut out, int.narrow(v % 128 + 128))
+        v = v / 128
+    }
+    list.push(mut out, int.narrow(v))
+}
+
+// The parts of a plain saved text, or None when its framing is not the documented one.
+pub fn parts(b: Bytes) -> Option[Parts] {
+    let mut at: u64 = 5
+    let epoch = number(b, mut at)
+    let clock = number(b, mut at)
+    let mut sites: List[u32] = list.new()
+    let mut n = number(b, mut at)
+    let mut next: u64 = 0
+    while n > 0 {
+        next += number(b, mut at)
+        list.push(mut sites, int.narrow(next))
+        next += 1
+        n -= 1
+    }
+    let mut blocks: List[Bytes] = list.new()
+    while list.len(blocks) < 8 {
+        let x = number(b, mut at)
+        if x % 2 != 0 || x / 2 > list.len(b) - at {
+            return None
+        }
+        let mut one: Bytes = list.new()
+        list.append(mut one, list.slice(b, at, at + x / 2))
+        at += x / 2
+        list.push(mut blocks, take one)
+    }
+    if at + 4 != list.len(b) {
+        return None
+    }
+    Some(Parts(epoch, clock, sites, blocks))
+}
+
+// The parts as a saved text with a checksum that holds, whatever they say.
+pub fn sealed(p: Parts) -> Bytes {
+    let mut b: Bytes = list.new()
+    list.append(mut b, string.as_bytes("crdt\u{1}"))
+    put_number(mut b, p.epoch)
+    put_number(mut b, p.clock)
+    put_number(mut b, list.len(p.sites))
+    let mut next: u64 = 0
+    for s in p.sites {
+        let x: u64 = int.widen(s)
+        put_number(mut b, x - next)
+        next = x + 1
+    }
+    for one in p.blocks {
+        put_number(mut b, list.len(one) * 2)
+        list.append(mut b, one)
+    }
+    seal(mut b)
+    b
+}
+
+pub fn seal(mut b: Bytes) {
+    let sum = std.crc32.hash(b)
+    list.put_word_le(mut b, sum)
+}
+
+// The full element sequence with dead flags, read from the saved form on its own: it shares no
+// code with `load`, so the models check the bytes `save` writes.
 pub fn elements(t: crdt.Text) -> List[Elem] {
     let mut out: List[Elem] = list.new()
-    let mut b: Bytes = list.new()
-    let tc: std.codec.Codec[crdt.Text] = std.codec.of()
-    let _ = std.codec.encode(tc, mut b, t)
-    let cc: std.codec.Codec[Columns] = std.codec.of()
-    match std.codec.decode(cc, b) {
-        Ok(c) => {
-            let n = list.len(c.runs) / 40
-            let mut r: u64 = 0
-            while r < n {
-                let site: u32 = list.word_le(c.runs, r * 40)
-                let counter: u32 = list.word_le(c.runs, r * 40 + 4)
-                let ids: u32 = list.word_le(c.runs, r * 40 + 8)
-                let flags: u32 = list.word_le(c.runs, r * 40 + 20)
-                let mut k: u32 = 0
-                while k < ids {
-                    list.push(mut out, Elem(site, counter: counter + k, dead: flags % 2 == 1))
-                    k += 1
-                }
-                r += 1
+    let Some(p) = parts(saved(t)) else {
+        return out
+    }
+    let mut ends: List[u64] = list.new()
+    for _s in p.sites {
+        list.push(mut ends, 0)
+    }
+    // Each run's site and the counter after its last; the runs a later left origin may end.
+    let mut runs: List[(u64, u64)] = list.new()
+    let mut open: List[u64] = list.new()
+    let mut base: u64 = 0
+    let mut lengths: u64 = 0
+    let mut owners: u64 = 0
+    let mut counters: u64 = 0
+    let mut lefts: u64 = 0
+    let mut r: u64 = 0
+    for x in p.blocks[0] {
+        let token: u64 = int.widen(x)
+        let n = number(p.blocks[1], mut lengths)
+        let hop = token / 4 % 8
+        let mut from = base
+        if hop == 7 {
+            base = r
+        } else {
+            let more = if hop == 6 {
+                number(p.blocks[4], mut lefts)
+            } else {
+                1
             }
-        },
-        Error(_) => {},
+            if more == 0 {
+                from = r - number(p.blocks[4], mut lefts)
+                let _ = number(p.blocks[4], mut lefts)
+            } else {
+                list.truncate(mut open, list.len(open) - (hop + more - 1))
+                if list.len(open) > 0 {
+                    from = open[list.len(open) - 1]
+                }
+            }
+        }
+        list.push(mut open, r)
+        let mut site: u64 = 0
+        let mut first: u64 = 0
+        if token / 2 % 2 == 1 {
+            site = runs[from].0
+            first = runs[from].1
+        } else {
+            if list.len(p.sites) > 1 {
+                site = number(p.blocks[2], mut owners)
+            }
+            let d = number(p.blocks[3], mut counters)
+            first = if d % 2 == 0 {
+                ends[site] + d / 2
+            } else {
+                ends[site] - (d + 1) / 2
+            }
+        }
+        list.push(mut runs, (site, first + n))
+        let _ = list.set(mut ends, site, first + n)
+        let mut k: u64 = 0
+        while k < n {
+            let counter: u32 = int.narrow(first + k)
+            list.push(mut out, Elem(site: p.sites[site], counter, dead: token % 2 == 1))
+            k += 1
+        }
+        r += 1
     }
     out
 }

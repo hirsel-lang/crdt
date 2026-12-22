@@ -1,11 +1,11 @@
 // The §6.2 spike, native arm, and the trace statistics. One run:
 //
-//   1. builds D-blocks, D-cap, D-one and D-wide (bench/docs.hirsel) and writes each encoded `Text`
+//   1. builds D-blocks, D-cap, D-one and D-wide (bench/docs.hirsel) and writes each saved text
 //      to DIR (blocks.bin holds the 20,000 blocks back to back) for the browser arm;
 //   2. times 10,000 keystrokes and 10,000 remote applies per document, at a random index and
 //      at a typing position, in this process;
 //   3. replays the law-3 traces (DIR/traces.txt, written by bench/traces.mjs) and reports
-//      R per live scalar and encoded bytes per scalar.
+//      R per live scalar and saved bytes per scalar.
 //
 // Every result is one JSON line on stdout.
 //
@@ -227,10 +227,7 @@ fn typing(
 }
 
 fn check_cap(t: crdt.Text) -> u64 {
-    let codec: std.codec.Codec[crdt.Text] = std.codec.of()
-    let Ok(size) = std.codec.encoded_len(codec, t) else {
-        fail("D-cap result does not encode")
-    }
+    let size = list.len(calls.saved_of(t))
     assert(size <= docs.CAP)
     size
 }
@@ -284,35 +281,57 @@ type Layout {
     scalars: u64,
     runs: u64,
     text: u64,
-    encoded: u64
+    plain: u64,
+    packed: u64
 }
 
+// A plain saved text as the browser arm reads it: a u32 length, then its bytes.
 pub fn encoded(t: crdt.Text) -> Bytes {
-    let k: std.codec.Codec[crdt.Text] = std.codec.of()
+    let k: std.codec.Codec[Bytes] = std.codec.of()
     let mut b: Bytes = list.new()
-    match std.codec.encode(k, mut b, t) {
+    match std.codec.encode(k, mut b, calls.saved_of(t)) {
         Ok(()) => b,
-        Error(_) => fail("Text does not encode"),
+        Error(_) => fail("a saved text does not encode"),
     }
 }
 
-// The derived codec writes `epoch` (8 bytes) and `clock` (4), then each `Bytes` column as a
-// u32 length and its bytes, in declaration order: runs, text, index, sums, marks
-// (README "Layout"). A run record is 40 bytes.
+fn number(b: Bytes, mut at: u64) -> u64 {
+    let mut x: u64 = 0
+    let mut by: u64 = 1
+    loop {
+        let c: u64 = int.widen(b[at])
+        at += 1
+        x += c % 128 * by
+        if c < 128 {
+            return x
+        }
+        by *= 128
+    }
+}
+
+// The run count is the length of a plain save's first block (README "Saved form").
 fn layout(t: crdt.Text) -> Layout {
-    let b = encoded(t)
-    let mut at: u64 = 12
-    let mut cols: List[u64] = list.new()
-    while list.len(cols) < 5 {
-        let n: u32 = list.word_le(b, at)
-        list.push(mut cols, (int.widen(n) : u64))
-        let w: u64 = int.widen(n)
-        at += 4 + w
+    let plain = calls.saved_of(t)
+    let mut packed: Bytes = list.new()
+    crdt.save(t, mut packed, Deflate)
+    let mut at: u64 = 5
+    let _epoch = number(plain, mut at)
+    let _clock = number(plain, mut at)
+    let mut sites = number(plain, mut at)
+    while sites > 0 {
+        let _site = number(plain, mut at)
+        sites -= 1
     }
-    if at != list.len(b) || cols[0] % 40 != 0 {
-        fail("encoded Text is not epoch, clock and five length-prefixed columns")
-    }
-    Layout(scalars: crdt.len(t), runs: cols[0] / 40, text: cols[1], encoded: list.len(b))
+    let runs = number(plain, mut at) / 2
+    let mut text = string.new()
+    let _ = crdt.read(t, mut text, 0, crdt.len(t))
+    Layout(
+        scalars: crdt.len(t),
+        runs,
+        text: string.byte_len(text),
+        plain: list.len(plain),
+        packed: list.len(packed),
+    )
 }
 
 // ---- Traces ----------------------------------------------------------------------------
@@ -599,8 +618,10 @@ fn layout_fields(mut line: String, l: Layout) {
     string.push(mut line, "\(l.runs)")
     string.push(mut line, ",\"text_bytes\":")
     string.push(mut line, "\(l.text)")
-    string.push(mut line, ",\"encoded_bytes\":")
-    string.push(mut line, "\(l.encoded)")
+    string.push(mut line, ",\"plain_bytes\":")
+    string.push(mut line, "\(l.plain)")
+    string.push(mut line, ",\"packed_bytes\":")
+    string.push(mut line, "\(l.packed)")
 }
 
 fn doc_line(

@@ -32,13 +32,11 @@ WebAssembly.Instance = function (module, imports) {
 const post = (path, body) => fetch(path, { method: 'POST', body: JSON.stringify(body) });
 const log = line => post('/line', line);
 
-// The derived codec of `Text`: epoch (8), clock (4), five u32-length-prefixed columns.
+// A plain saved text behind its u32 length.
 function textLen(b, at) {
-  const v = new DataView(b.buffer, b.byteOffset);
-  let p = at + 12;
-  for (let i = 0; i < 5; i++) p += 4 + v.getUint32(p, true);
-  return p - at;
+  return 4 + new DataView(b.buffer, b.byteOffset).getUint32(at, true);
 }
+
 // `Edit.Inserted(at: u64, at16: u64, text: String)`: tag, two u64, u32 length and UTF-8.
 function editLen(b, at) {
   const v = new DataView(b.buffer, b.byteOffset);
@@ -60,7 +58,7 @@ function check(out, what) {
 }
 
 const enc = new TextEncoder();
-// keystroke(take t: Text, site: u32, counter: u32, at: u64, ch: String) -> Stroke{text, edit, op}
+// keystroke(saved: Bytes, site: u32, counter: u32, at: u64, ch: String) -> Stroke{text, edit, op}
 function keystroke(b, r, site, counter, at, ch) {
   const t0 = performance.now();
   let p = r.len;
@@ -76,7 +74,7 @@ function keystroke(b, r, site, counter, at, ch) {
   const opAt = r.len + editLen(r.buf, r.len);
   return { whole, guest, op: r.buf.slice(opAt, n) };
 }
-// remote(take t: Text, op) -> Remote{text, edits}
+// remote(saved: Bytes, op) -> Remote{text, edits}
 function remote(b, r, op) {
   const t0 = performance.now();
   r.buf.set(op, r.len);

@@ -600,9 +600,9 @@ fn invisible(c: gen.Epochs) -> Result[(), String] {
     }
     let place = wide(c.place)
     // (e) Every client's replica is the Place's, byte for byte.
-    let want = trace.encoded(st.texts[place])
+    let want = trace.saved(st.texts[place])
     for cl in c.clients {
-        if list.compare_bytes(trace.encoded(st.texts[wide(cl.last)]), want) != Equal {
+        if list.compare_bytes(trace.saved(st.texts[wide(cl.last)]), want) != Equal {
             return Error("(e) a client's replica differs from the Place's")
         }
     }
@@ -1198,7 +1198,7 @@ fn kept(c: gen.Dropped) -> Result[(), String] {
     if !crdt.verify(st.texts[c.confirmed]) {
         return Error("verify refused the rebased text")
     }
-    if list.compare_bytes(trace.encoded(st.texts[c.confirmed]), trace.encoded(st.texts[c.fresh]))
+    if list.compare_bytes(trace.saved(st.texts[c.confirmed]), trace.saved(st.texts[c.fresh]))
         != Equal {
         return Error("the fresh copy differs from the rebased text")
     }

@@ -1,6 +1,8 @@
 # §6.2 spike: results
 
 One run of each arm, with no re-runs. The kernel measured is main at S3 (`9f453cd`).
+"Encoded bytes" in the document, trace and size-cap tables use the derived codec of that commit, which
+`save` has since replaced.
 
 ## Machine and toolchain
 
@@ -208,27 +210,60 @@ The seeded edit law matched the full recomputation on Cranelift, LLVM, and wasm3
 Cranelift and LLVM each passed all 35 laws. Wasm32 also matched all 256 native parity
 traces byte for byte.
 
-## Encoded size against Loro
+## Saved size against Loro
 
-Loro 1.19.1 from crates.io, locked in `oracle/Cargo.lock`, unmodified. Both columns come from the
-`loro-oracle` CI job (run 51092922594), which also checks that the two texts are equal. "State" is
-`ExportMode::state_only`, which holds no history, like a `Text`. "Snapshot" adds the history.
+Bytes, with Loro 1.19.1 from crates.io, locked in `oracle/Cargo.lock`, unmodified. The kernel columns
+are what `oracle/kernel` prints and the Loro columns what the `loro-oracle` CI job prints, which also
+checks that the two texts are equal. "Before" is the derived codec that `save` replaced. "Plain" and
+"Deflate" are the two `Pack`s of one text. "Compacted" is Deflate after `compact`. The last column is
+Deflate over Loro's state.
 
-| Trace | Kernel `Text` | Loro state | Loro snapshot |
-|---|---:|---:|---:|
-| sequential/automerge-paper | 800,884 | 68,500 | 308,782 |
-| sequential/clownschool_flat | 274,872 | 23,250 | 73,981 |
-| sequential/friendsforever_flat | 235,306 | 23,017 | 70,896 |
-| sequential/json-crdt-blog-post | 176,944 | 22,037 | 73,994 |
-| sequential/json-crdt-patch | 290,832 | 25,791 | 106,793 |
-| sequential/rustcode | 767,882 | 36,909 | 390,936 |
-| sequential/seph-blog1 | 1,080,653 | 58,462 | 417,500 |
-| sequential/sveltecomponent | 345,103 | 11,110 | 128,847 |
-| concurrent/clownschool | 101,032 | 20,324 | 72,048 |
-| concurrent/friendsforever | 142,874 | 22,559 | 72,271 |
+| Trace | Before | Plain | Deflate | Compacted | Loro state | Loro snapshot | Ratio |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| sequential/automerge-paper | 800,884 | 141,140 | 51,406 | 42,338 | 68,500 | 308,782 | 0.75 |
+| sequential/seph-blog1 | 1,080,653 | 111,355 | 57,255 | 36,402 | 58,462 | 417,500 | 0.98 |
+| sequential/rustcode | 767,882 | 103,768 | 41,614 | 23,197 | 36,909 | 390,936 | 1.13 |
+| sequential/friendsforever_flat | 235,306 | 32,988 | 16,198 | 14,045 | 23,017 | 70,896 | 0.70 |
+| sequential/clownschool_flat | 274,872 | 34,798 | 15,692 | 13,735 | 23,250 | 73,981 | 0.67 |
+| sequential/json-crdt-blog-post | 176,944 | 38,582 | 15,065 | 13,463 | 22,037 | 73,994 | 0.68 |
+| sequential/sveltecomponent | 345,103 | 35,874 | 16,781 | 6,993 | 11,110 | 128,847 | 1.51 |
+| sequential/json-crdt-patch | 290,832 | 61,352 | 17,399 | 14,223 | 25,791 | 106,793 | 0.67 |
+| concurrent/friendsforever | 142,874 | 29,121 | 13,198 | 12,073 | 22,559 | 72,271 | 0.59 |
+| concurrent/clownschool | 101,032 | 26,069 | 11,432 | 10,574 | 20,324 | 72,048 | 0.56 |
 
-A `Text` is 5 to 31 times the size of Loro's state and 1.4 to 3.7 times its snapshot. It is
-canonical and uncompressed, and keeps every dead run until `compact`; no trace is compacted here.
+"State" is `ExportMode::state_only`, "Snapshot" adds the history. A document opened from
+Loro's state refuses an edit whose author had not yet seen that state ("dependencies … not included
+in the shallow history"); the same job checks this with an insert made beside a deletion.
+A kernel save holds no history either, but it keeps the ID and place of every deleted range, so it
+merges such an edit. `compact` drops those ranges, which makes "Compacted" the closer match to
+Loro's state: it takes only edits made after the compaction.
+
+Before, runs took 56 to 67% of the bytes, the ID index 21 to 27% and the text 5 to 21%. The index
+and the sums are now derived on load, and runs are columns of varints that leave out what the
+neighbouring run implies.
+
+### Time to save and load
+
+Median of 4 to 12 pairs in old, new, new, old order, with the range in brackets. Release builds,
+CPUs 0, 2, 8 and 10 of a shared i9-13900 (load about 30), Deflate. Load includes reading the whole
+text back.
+
+| Trace | Save before (ms) | Save (ms) | Load before (ms) | Load (ms) |
+|---|---:|---:|---:|---:|
+| sequential/automerge-paper | 0.66 | 20.1 [19.4–53.1] | 2.55 | 17.5 [8.3–25.3] |
+| sequential/seph-blog1 | 1.13 | 23.7 [18.8–41.3] | 0.30 | 19.1 [14.7–29.1] |
+| sequential/rustcode | 0.58 | 26.2 [11.6–32.3] | 0.25 | 17.6 [10.7–26.1] |
+| sequential/friendsforever_flat | 0.22 | 7.9 [6.0–11.4] | 0.09 | 5.0 [3.7–8.2] |
+| sequential/clownschool_flat | 0.24 | 7.0 [5.9–11.3] | 0.03 | 5.8 [5.3–10.7] |
+| sequential/json-crdt-blog-post | 0.18 | 8.2 [5.9–10.8] | 0.06 | 3.7 [1.9–7.1] |
+| sequential/sveltecomponent | 0.33 | 8.9 [6.4–13.6] | 0.04 | 5.8 [2.1–15.1] |
+| sequential/json-crdt-patch | 0.22 | 6.5 [6.2–9.5] | 0.06 | 4.6 [1.6–5.5] |
+| concurrent/friendsforever | 0.09 | 5.6 [5.4–9.6] | 0.03 | 0.8 [0.8–1.3] |
+| concurrent/clownschool | 0.06 | 5.2 [2.1–6.4] | 0.03 | 1.2 [0.7–3.9] |
+
+The old codec copied its columns and checked nothing. `load` now rebuilds the index and checks every
+condition the kernel relies on. Edit times did not change beyond the noise (paired medians 0.85 to
+1.08), and peak memory of the whole run rose by 0 to 4%.
 
 ## Speed against Loro
 

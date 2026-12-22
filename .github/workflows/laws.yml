@@ -26,8 +26,8 @@ jobs:
       test-timeout: 600
       floors: '{"packages/crdt/tests": 37}'
       required: |
-        local/crdt_laws@1/hostile/verify_refuses_each_broken_layout_condition
-        local/crdt_laws@1/hostile/verify_gates_every_flipped_or_cut_encoding
+        local/crdt_laws@1/hostile/load_refuses_each_broken_condition
+        local/crdt_laws@1/hostile/load_gates_every_flipped_or_cut_save
         local/crdt_laws@1/converge/a_clear_of_a_link_takes_text_typed_at_its_start
         local/crdt_laws@1/converge/a_deleted_mark_still_places_text_and_is_reported
         local/crdt_laws@1/converge/a_growing_start_rests_on_the_live_neighbour

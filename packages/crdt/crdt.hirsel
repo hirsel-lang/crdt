@@ -48,7 +48,7 @@ pub type Mark: codec + send {
 
 pub type Op: codec + send = Insert(Insert) | Delete(Delete) | Mark(Mark)
 
-pub opaque type Text: codec + send {
+pub opaque type Text: send {
     epoch: u64,
     clock: u32,
     runs: Bytes,
@@ -83,6 +83,10 @@ pub type ApplyError = Stale(u64) | Missing(Id) | Ahead(u32) | Malformed
 
 pub type StructureError = Missing(Id) | Overlap(Id) | Epoch
 
+pub type Pack = Plain | Deflate
+
+pub type LoadError: key = Unsupported | Damaged | TooLarge
+
 const RUN: u64 = 40
 
 const IDX: u64 = 16
@@ -102,6 +106,15 @@ const SETTLED: u32 = 2
 const ROW: u64 = 4294967296
 
 const PIECE: u64 = 52
+
+// The first bytes of a saved text: a name and the format's version.
+const SAVED: FrozenBytes = b"crdt\x01"
+
+const LEFT_FAR: u64 = 6
+
+const LEFT_SETTLED: u64 = 7
+
+const RIGHT_FAR: u64 = 7
 
 const AT_START: u32 = 0
 
@@ -176,6 +189,744 @@ pub fn len(t: Text) -> u64 {
 
 pub fn len16(t: Text) -> u64 {
     before(t, run_count(t)).units
+}
+
+// ---- Saving ------------------------------------------------------------------------------
+// Appends the saved form of `t` (README "Saved form").
+pub fn save(t: Text, mut out: Bytes, pack: Pack) {
+    let start = list.len(out)
+    let nr = run_count(t)
+    let sites = sites_of(t)
+    let mut tokens: Bytes = list.with_capacity(nr)
+    let mut lengths: Bytes = list.with_capacity(nr)
+    let mut owners: Bytes = list.new()
+    let mut counters: Bytes = list.new()
+    let mut lefts: Bytes = list.new()
+    let mut rights: Bytes = list.new()
+    // resumed[j]: some later run continues run j, so run j's right origin is implied.
+    let mut resumed: List[bool] = list.new()
+    list.fill(mut resumed, nr, false)
+    let mut ends: List[u64] = list.new()
+    list.fill(mut ends, list.len(sites), 0)
+    let mut path = trail(nr)
+    let mut base = make_id(NO_SITE, 0)
+    let mut k: u64 = 0
+    while k < nr {
+        let y = run_at(t.runs, k)
+        let mut resumes = false
+        let mut hop = LEFT_SETTLED
+        if y.flags & SETTLED != 0 {
+            resumes = base.site == y.site && widen(base.counter) == y.counter
+            base = make_id(y.site, y.counter + y.ids)
+        } else {
+            let from = seat(t, y.left)
+            let mut aim = nr
+            if let Some((j, o)) = from {
+                let p = run_at(t.runs, j)
+                aim = if o + 1 == p.ids {
+                    j
+                } else {
+                    nr + 1
+                }
+                resumes = aim == j
+                    && p.flags & SETTLED == 0
+                    && p.site == y.site
+                    && p.counter + p.ids == y.counter
+                    && same(p.right, y.right)
+                if resumes {
+                    let _ = list.set(mut resumed, j, true)
+                }
+            }
+            match hops(path, aim) {
+                Some(h) => {
+                    retreat(mut path, h)
+                    if h < LEFT_FAR {
+                        hop = h
+                    } else {
+                        hop = LEFT_FAR
+                        put_var(mut lefts, h - LEFT_FAR + 1)
+                    }
+                },
+                None => {
+                    hop = LEFT_FAR
+                    if let Some((j, o)) = from {
+                        put_var(mut lefts, 0)
+                        put_var(mut lefts, k - j)
+                        put_var(mut lefts, o)
+                    }
+                },
+            }
+        }
+        advance(mut path, k)
+        let i = lower_site(sites, y.site)
+        put_var(mut lengths, y.ids)
+        if !resumes {
+            if list.len(sites) > 1 {
+                put_var(mut owners, i)
+            }
+            put_var(
+                mut counters,
+                if y.counter >= ends[i] {
+                    (y.counter - ends[i]) * 2
+                } else {
+                    (ends[i] - y.counter) * 2 - 1
+                },
+            )
+        }
+        list.set(mut ends, i, y.counter + y.ids)
+        let mut token: u64 = widen(y.flags & DEAD) + hop * 4
+        if resumes {
+            token += 2
+        }
+        list.push(mut tokens, int.narrow(token))
+        k += 1
+    }
+    path = trail(nr)
+    while k > 0 {
+        k -= 1
+        let y = run_at(t.runs, k)
+        if y.flags & SETTLED == 0 {
+            let to = seat(t, y.right)
+            let mut aim = nr
+            if let Some((j, o)) = to {
+                aim = if o == 0 {
+                    j
+                } else {
+                    nr + 1
+                }
+            }
+            let mut hop: u64 = 0
+            match hops(path, aim) {
+                Some(h) => {
+                    retreat(mut path, h)
+                    if h < RIGHT_FAR {
+                        hop = h
+                    } else {
+                        hop = RIGHT_FAR
+                        if !resumed[k] {
+                            put_var(mut rights, h - RIGHT_FAR + 1)
+                        }
+                    }
+                },
+                None => {
+                    hop = RIGHT_FAR
+                    if !resumed[k] {
+                        if let Some((j, o)) = to {
+                            put_var(mut rights, 0)
+                            put_var(mut rights, j - k)
+                            put_var(mut rights, o)
+                        }
+                    }
+                },
+            }
+            if !resumed[k] {
+                let low = tokens[k]
+                let high: u8 = int.narrow(hop * 32)
+                let _ = list.set(mut tokens, k, low | high)
+            }
+        }
+        advance(mut path, k)
+    }
+    list.append(mut out, bytebuf.as_bytes(SAVED))
+    put_var(mut out, t.epoch)
+    put_var(mut out, widen(t.clock))
+    put_var(mut out, list.len(sites))
+    let mut next: u64 = 0
+    for s in sites {
+        put_var(mut out, widen(s) - next)
+        next = widen(s) + 1
+    }
+    put_block(mut out, tokens, pack)
+    put_block(mut out, lengths, pack)
+    put_block(mut out, owners, pack)
+    put_block(mut out, counters, pack)
+    put_block(mut out, lefts, pack)
+    put_block(mut out, rights, pack)
+    put_block(mut out, t.text, pack)
+    put_block(mut out, saved_marks(t, sites), pack)
+    let sum = std.crc32.hash(list.slice(out, start, list.len(out)))
+    list.put_word_le(mut out, sum)
+}
+
+// The text saved in `b`, which may come from anyone. `limit` bounds what it may hold: 64 bytes
+// a run, its live text and its marks. Nothing larger is allocated before the refusal.
+pub fn load(b: Bytes, limit: u64) -> Result[Text, LoadError] {
+    let saved = bytebuf.as_bytes(SAVED)
+    let head = list.len(saved)
+    if list.len(b) < head || list.compare_bytes(list.slice(b, 0, head), saved) != Equal {
+        return Error(Unsupported)
+    }
+    if list.len(b) < head + 4 {
+        return Error(Damaged)
+    }
+    let end = list.len(b) - 4
+    let sum: u32 = list.word_le(b, end)
+    let body = list.slice(b, 0, end)
+    if std.crc32.hash(body) != sum {
+        return Error(Damaged)
+    }
+    let mut at = head
+    let at_epoch = var(body, mut at)?
+    let clock = var_in(body, mut at, LAST_COUNTER)?
+    let mut sites: List[u32] = list.new()
+    let mut n = var_in(body, mut at, end)?
+    let mut next: u64 = 0
+    while n > 0 {
+        let s = next + var_in(body, mut at, LAST_COUNTER)?
+        if s >= LAST_COUNTER {
+            return Error(Damaged)
+        }
+        list.push(mut sites, int.narrow(s))
+        next = s + 1
+        n -= 1
+    }
+    let mut room = std.order.min(limit, LAST_COUNTER)
+    let tokens = take_block(body, mut at, room / 64, TooLarge)?
+    let nr = list.len(tokens)
+    room -= nr * 64
+    let lengths = take_block(body, mut at, nr * 10, Damaged)?
+    let owners = take_block(body, mut at, nr * 10, Damaged)?
+    let counters = take_block(body, mut at, nr * 10, Damaged)?
+    let lefts = take_block(body, mut at, nr * 30, Damaged)?
+    let rights = take_block(body, mut at, nr * 30, Damaged)?
+    let text = take_block(body, mut at, room, TooLarge)?
+    room -= list.len(text)
+    let pieces = take_block(body, mut at, room, TooLarge)?
+    if at != end || !string.is_utf8(text) {
+        return Error(Damaged)
+    }
+    let rows = load_runs(sites, tokens, lengths, owners, counters, lefts, rights, text)?
+    let mut t = new(at_epoch)
+    t.clock = int.narrow(clock)
+    t.text = text
+    let mut k: u64 = 0
+    while k < nr {
+        if k > 0 && mergeable(rows[k - 1], rows[k]) {
+            return Error(Damaged)
+        }
+        put_run(mut t.runs, rows[k])
+        k += 1
+    }
+    reindex(mut t)
+    if !disjoint(t.index) {
+        return Error(Damaged)
+    }
+    t.marks = load_marks(sites, pieces, room)?
+    if !marks_ok(t) {
+        return Error(Damaged)
+    }
+    Ok(t)
+}
+
+fn load_runs(
+    sites: List[u32],
+    tokens: Bytes,
+    lengths: Bytes,
+    owners: Bytes,
+    counters: Bytes,
+    lefts: Bytes,
+    rights: Bytes,
+    text: Bytes,
+) -> Result[List[Run], LoadError] {
+    let nr = list.len(tokens)
+    let mut rows: List[Run] = list.with_capacity(nr)
+    // resumed[j]: the run that continues run j, or 0.
+    let mut resumed: List[u64] = list.new()
+    list.fill(mut resumed, nr, 0)
+    let mut ends: List[u64] = list.new()
+    list.fill(mut ends, list.len(sites), 0)
+    let mut path = trail(nr)
+    let mut base: Option[u64] = None
+    let mut length_at: u64 = 0
+    let mut owner_at: u64 = 0
+    let mut counter_at: u64 = 0
+    let mut left_at: u64 = 0
+    let mut right_at: u64 = 0
+    let mut octet: u64 = 0
+    let mut k: u64 = 0
+    while k < nr {
+        let token: u64 = int.widen(tokens[k])
+        let hop = token / 4 % 8
+        let mut flags: u32 = int.narrow(token & 1)
+        let ids = var_in(lengths, mut length_at, LAST_COUNTER)?
+        if ids == 0 {
+            return Error(Damaged)
+        }
+        let mut left: Option[Id] = None
+        let mut before: Option[u64] = None
+        if hop == LEFT_SETTLED {
+            if token >= 32 {
+                return Error(Damaged)
+            }
+            flags = flags | SETTLED
+            before = base
+            base = Some(k)
+        } else {
+            let mut h = hop
+            let mut far = false
+            if hop == LEFT_FAR {
+                let x = var_in(lefts, mut left_at, nr)?
+                far = x == 0
+                h = x + LEFT_FAR - 1
+            }
+            if far {
+                let d = var_in(lefts, mut left_at, k)?
+                let o = var_in(lefts, mut left_at, LAST_COUNTER)?
+                if d == 0 || o >= rows[k - d].ids {
+                    return Error(Damaged)
+                }
+                left = Some(make_id(rows[k - d].site, rows[k - d].counter + o))
+                if o + 1 == rows[k - d].ids {
+                    before = Some(k - d)
+                }
+            } else {
+                if h > list.len(path.runs) {
+                    return Error(Damaged)
+                }
+                retreat(mut path, h)
+                if list.len(path.runs) > 0 {
+                    let j = path.runs[list.len(path.runs) - 1]
+                    left = Some(make_id(rows[j].site, rows[j].counter + rows[j].ids - 1))
+                    before = Some(j)
+                }
+            }
+        }
+        advance(mut path, k)
+        let mut site: u32 = 0
+        let mut counter: u64 = 0
+        let mut i: u64 = 0
+        if token & 2 != 0 {
+            let Some(j) = before else {
+                return Error(Damaged)
+            }
+            if flags & SETTLED == 0 {
+                if rows[j].flags & SETTLED != 0 || resumed[j] != 0 {
+                    return Error(Damaged)
+                }
+                let _ = list.set(mut resumed, j, k)
+            }
+            site = rows[j].site
+            counter = rows[j].counter + rows[j].ids
+            i = lower_site(sites, site)
+        } else {
+            if list.len(sites) > 1 {
+                i = var(owners, mut owner_at)?
+            }
+            if i >= list.len(sites) {
+                return Error(Damaged)
+            }
+            site = sites[i]
+            let v = var_in(counters, mut counter_at, 2 * LAST_COUNTER)?
+            if v % 2 == 0 {
+                counter = ends[i] + v / 2
+            } else if v / 2 < ends[i] {
+                counter = ends[i] - v / 2 - 1
+            } else {
+                return Error(Damaged)
+            }
+        }
+        if counter + ids > LAST_COUNTER {
+            return Error(Damaged)
+        }
+        list.set(mut ends, i, counter + ids)
+        let from = octet
+        let mut units: u64 = 0
+        if flags & DEAD == 0 {
+            if ids > list.len(text) - octet {
+                return Error(Damaged)
+            }
+            let mut s: u64 = 0
+            while s < ids {
+                if octet >= list.len(text) {
+                    return Error(Damaged)
+                }
+                let w = width(text[octet])
+                octet += w
+                units += if w == 4 {
+                    2
+                } else {
+                    1
+                }
+                s += 1
+            }
+        }
+        list.push(
+            mut rows,
+            Run(site, counter, ids, units, octets: octet - from, flags, left, right: None),
+        )
+        k += 1
+    }
+    path = trail(nr)
+    // aims[r]: the run whose first element is run r's right origin, as `hops` takes it.
+    let mut aims: List[u64] = list.new()
+    list.fill(mut aims, nr, nr + 1)
+    while k > 0 {
+        k -= 1
+        let mut y = rows[k]
+        if resumed[k] != 0 {
+            if tokens[k] >= 32 {
+                return Error(Damaged)
+            }
+            y.right = rows[resumed[k]].right
+            let aim = aims[resumed[k]]
+            list.set(mut aims, k, aim)
+            if let Some(h) = hops(path, aim) {
+                retreat(mut path, h)
+            }
+        } else if y.flags & SETTLED == 0 {
+            let token: u64 = int.widen(tokens[k])
+            let mut h = token / 32
+            let mut far = false
+            if h == RIGHT_FAR {
+                let x = var_in(rights, mut right_at, nr)?
+                far = x == 0
+                h = x + RIGHT_FAR - 1
+            }
+            if far {
+                let d = var_in(rights, mut right_at, nr - 1 - k)?
+                let o = var_in(rights, mut right_at, LAST_COUNTER)?
+                if d == 0 || o >= rows[k + d].ids {
+                    return Error(Damaged)
+                }
+                y.right = Some(make_id(rows[k + d].site, rows[k + d].counter + o))
+                if o == 0 {
+                    let _ = list.set(mut aims, k, k + d)
+                }
+            } else {
+                if h > list.len(path.runs) {
+                    return Error(Damaged)
+                }
+                retreat(mut path, h)
+                if list.len(path.runs) > 0 {
+                    let j = path.runs[list.len(path.runs) - 1]
+                    y.right = Some(make_id(rows[j].site, rows[j].counter))
+                    let _ = list.set(mut aims, k, j)
+                } else {
+                    let _ = list.set(mut aims, k, nr)
+                }
+            }
+        }
+        list.set(mut rows, k, y)
+        advance(mut path, k)
+    }
+    if length_at != list.len(lengths)
+        || owner_at != list.len(owners)
+        || counter_at != list.len(counters)
+        || left_at != list.len(lefts)
+        || right_at != list.len(rights)
+        || octet != list.len(text) {
+        return Error(Damaged)
+    }
+    Ok(rows)
+}
+
+// The runs whose edge a later origin may name, nearest last. at[r] is where run r stood.
+type Trail {
+    runs: List[u64],
+    at: List[u64]
+}
+
+fn trail(nr: u64) -> Trail {
+    let mut p = Trail(runs: list.new(), at: list.new())
+    list.fill(mut p.at, nr, 0)
+    p
+}
+
+// The runs of `p` past its run `aim`: all of them when `aim` is the run count, which stands for
+// an absent origin, and None when `aim` is not on the trail.
+fn hops(p: Trail, aim: u64) -> Option[u64] {
+    let n = list.len(p.runs)
+    let nr = list.len(p.at)
+    if aim == nr {
+        return Some(n)
+    }
+    if aim > nr || p.at[aim] >= n || p.runs[p.at[aim]] != aim {
+        return None
+    }
+    Some(n - 1 - p.at[aim])
+}
+
+fn retreat(mut p: Trail, h: u64) {
+    let n = list.len(p.runs)
+    list.truncate(mut p.runs, n - h)
+}
+
+fn advance(mut p: Trail, r: u64) {
+    list.set(mut p.at, r, list.len(p.runs))
+    list.push(mut p.runs, r)
+}
+
+fn seat(t: Text, x: Option[Id]) -> Option[(u64, u64)] {
+    match x {
+        Some(i) => find(t, i),
+        None => None,
+    }
+}
+
+// Every site of a run or a mark, ascending. An anchor names an element, so its site is a run's.
+fn sites_of(t: Text) -> List[u32] {
+    let mut out: List[u32] = list.new()
+    let nr = run_count(t)
+    let mut r: u64 = 0
+    while r < nr {
+        let site: u32 = list.word_le(t.runs, r * RUN)
+        if list.len(out) == 0 || out[list.len(out) - 1] != site {
+            list.push(mut out, site)
+        }
+        r += 1
+    }
+    let n = piece_count(t.marks)
+    r = 0
+    while r < n {
+        list.push(mut out, piece_at(t.marks, r).site)
+        r += 1
+    }
+    list.sort_ordered(mut out)
+    list.dedup(mut out)
+    out
+}
+
+fn lower_site(sites: List[u32], site: u32) -> u64 {
+    let mut lo: u64 = 0
+    let mut hi = list.len(sites)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if sites[mid] < site {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+fn saved_marks(t: Text, sites: List[u32]) -> Bytes {
+    let mut out: Bytes = list.new()
+    let n = piece_count(t.marks)
+    let mut i: u64 = 0
+    while i < n {
+        let p = piece_at(t.marks, i)
+        let keyed = i > 0 && same_key(t.marks, piece_at(t.marks, i - 1), p)
+        let again = keyed && same_mark(piece_at(t.marks, i - 1), p)
+        let (start, _s, _c) = code(p.start)
+        let (stop, _t, _d) = code(p.end)
+        let mut token = widen(start) + widen(stop) * 4
+        if p.valued {
+            token += 16
+        }
+        if keyed {
+            token += 32
+        }
+        if again {
+            token += 64
+        }
+        list.push(mut out, int.narrow(token))
+        put_anchor_id(mut out, sites, p.start)
+        put_anchor_id(mut out, sites, p.end)
+        if !keyed {
+            put_var(mut out, p.value_at - p.key_at)
+            list.append(mut out, list.slice(t.marks, p.key_at, p.value_at))
+        }
+        if !again {
+            put_var(mut out, lower_site(sites, p.site))
+            put_var(mut out, widen(p.counter))
+            put_var(mut out, widen(p.stamp))
+            if p.valued {
+                put_var(mut out, p.end_at - p.value_at)
+                list.append(mut out, list.slice(t.marks, p.value_at, p.end_at))
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+fn put_anchor_id(mut out: Bytes, sites: List[u32], a: Anchor) {
+    if let Some(x) = anchor_id(a) {
+        put_var(mut out, lower_site(sites, x.site))
+        put_var(mut out, widen(x.counter))
+    }
+}
+
+fn load_marks(sites: List[u32], b: Bytes, limit: u64) -> Result[Bytes, LoadError] {
+    let mut out = Pieces(count: 0, records: list.new(), area: list.new())
+    let mut key: Bytes = list.new()
+    let mut value: Bytes = list.new()
+    let mut site: u32 = 0
+    let mut counter: u32 = 0
+    let mut stamp: u32 = 0
+    let mut valued = false
+    let end = list.len(b)
+    let mut at: u64 = 0
+    while at < end {
+        let token: u64 = int.widen(b[at])
+        at += 1
+        let keyed = token & 32 != 0
+        let again = token & 64 != 0
+        if token > 127 || (keyed && out.count == 0) || (again && !keyed) {
+            return Error(Damaged)
+        }
+        let start = take_anchor(b, mut at, sites, token & 3)?
+        let stop = take_anchor(b, mut at, sites, token / 4 & 3)?
+        if !keyed {
+            key = take_bytes(b, mut at)?
+        }
+        if again {
+            if valued != (token & 16 != 0) {
+                return Error(Damaged)
+            }
+        } else {
+            site = take_site(b, mut at, sites)?
+            counter = int.narrow(var_in(b, mut at, LAST_COUNTER)?)
+            stamp = int.narrow(var_in(b, mut at, LAST_COUNTER)?)
+            valued = token & 16 != 0
+            value = if valued {
+                take_bytes(b, mut at)?
+            } else {
+                list.new()
+            }
+        }
+        if (out.count + 1) * PIECE + list.len(out.area) + list.len(key) + list.len(value) > limit {
+            return Error(TooLarge)
+        }
+        let p = Piece(
+            site,
+            counter,
+            stamp,
+            start,
+            end: stop,
+            key_at: 0,
+            value_at: 0,
+            end_at: 0,
+            valued,
+        )
+        add_piece(mut out, p, key, value)
+    }
+    Ok(column(out))
+}
+
+fn take_anchor(b: Bytes, mut at: u64, sites: List[u32], kind: u64) -> Result[Anchor, LoadError] {
+    if kind == widen(AT_START) {
+        return Ok(Start)
+    }
+    if kind == widen(AT_END) {
+        return Ok(End)
+    }
+    let site = take_site(b, mut at, sites)?
+    let x = make_id(site, var_in(b, mut at, LAST_COUNTER)?)
+    Ok(
+        if kind == widen(AT_BEFORE) {
+            Before(x)
+        } else {
+            After(x)
+        },
+    )
+}
+
+fn take_site(b: Bytes, mut at: u64, sites: List[u32]) -> Result[u32, LoadError] {
+    let i = var(b, mut at)?
+    if i < list.len(sites) {
+        Ok(sites[i])
+    } else {
+        Error(Damaged)
+    }
+}
+
+fn take_bytes(b: Bytes, mut at: u64) -> Result[Bytes, LoadError] {
+    let n = var(b, mut at)?
+    if n > list.len(b) - at {
+        return Error(Damaged)
+    }
+    let mut out: Bytes = list.new()
+    list.append(mut out, list.slice(b, at, at + n))
+    at += n
+    Ok(out)
+}
+
+// A block is twice its length, plus one when deflated, then the deflated length if it is, then
+// its bytes. A block that deflate does not shrink is stored as it is.
+fn put_block(mut out: Bytes, b: Bytes, pack: Pack) {
+    let n = list.len(b)
+    if let Deflate = pack {
+        if let Some(level) = std.flate.checked_level(6) {
+            let mut small: Bytes = list.new()
+            std.flate.encode(mut small, Raw, b, level)
+            if list.len(small) < n {
+                put_var(mut out, n * 2 + 1)
+                put_var(mut out, list.len(small))
+                list.append(mut out, small)
+                return
+            }
+        }
+    }
+    put_var(mut out, n * 2)
+    list.append(mut out, b)
+}
+
+fn take_block(b: Bytes, mut at: u64, most: u64, over: LoadError) -> Result[Bytes, LoadError] {
+    let x = var(b, mut at)?
+    let n = x / 2
+    if n > most {
+        return Error(over)
+    }
+    let mut out: Bytes = list.new()
+    let held = if x % 2 == 1 {
+        var(b, mut at)?
+    } else {
+        n
+    }
+    if held > list.len(b) - at {
+        return Error(Damaged)
+    }
+    let raw = list.slice(b, at, at + held)
+    at += held
+    if x % 2 == 0 {
+        list.append(mut out, raw)
+        return Ok(out)
+    }
+    match std.flate.decode(mut out, Raw, raw, n) {
+        Ok(()) => {},
+        Error(_) => return Error(Damaged),
+    }
+    if list.len(out) != n {
+        return Error(Damaged)
+    }
+    Ok(out)
+}
+
+fn put_var(mut out: Bytes, x: u64) {
+    let mut v = x
+    while v >= 128 {
+        list.push(mut out, int.narrow(v % 128 + 128))
+        v = v / 128
+    }
+    list.push(mut out, int.narrow(v))
+}
+
+fn var(b: Bytes, mut at: u64) -> Result[u64, LoadError] {
+    let mut x: u64 = 0
+    let mut shift: u64 = 0
+    while at < list.len(b) {
+        let c: u64 = int.widen(b[at])
+        at += 1
+        if shift == 63 && c > 1 {
+            return Error(Damaged)
+        }
+        x = x | (c & 127) << shift
+        if c < 128 {
+            return Ok(x)
+        }
+        shift += 7
+    }
+    Error(Damaged)
+}
+
+fn var_in(b: Bytes, mut at: u64, most: u64) -> Result[u64, LoadError] {
+    let x = var(b, mut at)?
+    if x > most {
+        return Error(Damaged)
+    }
+    Ok(x)
 }
 
 // ---- Local edits -------------------------------------------------------------------------
@@ -2601,15 +3352,10 @@ pub fn verify(t: Text) -> bool {
         if y.site != site || y.counter != counter || y.ids != n {
             return false
         }
-        if i > 0 {
-            let ps: u32 = list.word_le(t.index, at - IDX)
-            let pc = word(t.index, at - IDX + 4)
-            let pn = word(t.index, at - IDX + 8)
-            if ps > site || (ps == site && pc + pn > counter) {
-                return false
-            }
-        }
         i += 1
+    }
+    if !disjoint(t.index) {
+        return false
     }
     r = 0
     while r < nr {
@@ -2637,6 +3383,21 @@ pub fn verify(t: Text) -> bool {
         r += 1
     }
     marks_ok(t)
+}
+
+// Whether the records of `index` ascend and no two share an ID.
+fn disjoint(index: Bytes) -> bool {
+    let mut at = IDX
+    while at < list.len(index) {
+        let ps: u32 = list.word_le(index, at - IDX)
+        let site: u32 = list.word_le(index, at)
+        if ps > site
+            || (ps == site && word(index, at - 12) + word(index, at - 8) > word(index, at + 4)) {
+            return false
+        }
+        at += IDX
+    }
+    true
 }
 
 // An origin word pair is an ID, or the absent marker (reserved site, counter zero).

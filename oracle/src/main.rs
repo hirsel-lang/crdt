@@ -21,6 +21,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use loro::{ExportMode, LoroDoc};
 use serde_json::{json, Value};
 
 use replay::{Outcome, Replayer, Span, Step};
@@ -44,6 +45,29 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// What Loro reads after merging an edit that was made without a deletion its peer has since saved:
+/// in a document with its history, and in one opened from a state-only export.
+fn late_edit() -> Result<(String, String), loro::LoroError> {
+    let whole = LoroDoc::new();
+    whole.set_peer_id(1)?;
+    whole.get_text("text").insert(0, "abc")?;
+    whole.commit();
+    let away = LoroDoc::new();
+    away.set_peer_id(2)?;
+    away.import(&whole.export(ExportMode::Snapshot)?)?;
+    whole.get_text("text").delete(0, 3)?;
+    whole.commit();
+    let state = LoroDoc::new();
+    state.import(&whole.export(ExportMode::state_only(None))?)?;
+    let seen = away.oplog_vv();
+    away.get_text("text").insert(2, "X")?;
+    away.commit();
+    let late = away.export(ExportMode::updates(&seen))?;
+    whole.import(&late)?;
+    let refused = state.import(&late).err().map(|e| format!(" ({e})")).unwrap_or_default();
+    Ok((whole.get_text("text").to_string(), state.get_text("text").to_string() + &refused))
 }
 
 fn replay(t: &Trace) -> Result<Outcome, String> {
@@ -246,12 +270,14 @@ fn compare(work: &Path, kernel: &Path) -> Result<bool, String> {
         println!("  {family:<10} {green}/{n} traces green");
     }
     println!();
-    println!("encoded bytes: the kernel's Text, Loro's state without history, Loro's snapshot with it");
+    println!("saved bytes: the kernel plain, deflated, and compacted then deflated; Loro's state without history, its snapshot with it");
     for e in loro.iter().filter(|e| e["family"] != "generated") {
         let id = e["id"].as_str().unwrap();
-        let kernel = got.get(id).map_or(&Value::Null, |k| &k["encoded"]);
-        println!("  {id}: {kernel} {} {}", e["state"], e["snapshot"]);
+        let k = got.get(id).unwrap_or(&Value::Null);
+        println!("  {id}: {} {} {} {} {}", k["encoded"], k["packed"], k["compacted"], e["state"], e["snapshot"]);
     }
+    let (whole, state) = late_edit().map_err(|e| format!("late edit: {e}"))?;
+    println!("  an edit made beside a deletion, merged after it: whole history {whole:?}, state only {state:?}");
     println!();
     // The traces left out of the span comparison for differences 3, 4 and 5 of DESIGN §7.3. A
     // trace is counted under each difference it shows.

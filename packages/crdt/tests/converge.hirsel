@@ -245,13 +245,13 @@ fn mark_refuses_when_the_clock_is_exhausted() -> Result[(), String] {
     match trace.with_clock(t, 0xFFFF_FFFF) {
         Some(full) => {
             let mut held = full
-            let before = trace.encoded(held)
+            let before = trace.saved(held)
             let sink = trace.encoded(ops)
             match crdt.mark(mut held, mut a, mut ops, 0, 2, "b", value(1), trace.expansion(0)) {
                 Error(Stamp) => {},
                 _ => return Error(fail("stamp", "mark did not refuse with Stamp")),
             }
-            if !same_bytes(trace.encoded(held), before)
+            if !same_bytes(trace.saved(held), before)
                 || !same_bytes(trace.encoded(ops), sink)
                 || a.counter != 2 {
                 return Error(fail("stamp", "a refused mark changed the text, sink or author"))
@@ -364,7 +364,7 @@ fn check(tr: trace.Trace, e: gen.Expect, name: String) -> Result[(), String] {
     if !same_bytes(trace.encoded(got.log), trace.encoded(e.log)) {
         return Error(fail(name, "authored ops differ"))
     }
-    let first = trace.encoded(got.texts[0])
+    let first = trace.saved(got.texts[0])
     let mut r: u64 = 0
     while r < list.len(e.models) {
         let t = got.texts[r]
@@ -373,7 +373,7 @@ fn check(tr: trace.Trace, e: gen.Expect, name: String) -> Result[(), String] {
         if !crdt.verify(t) {
             return Error(fail(name, concat("verify refused the Text", at)))
         }
-        if !same_bytes(trace.encoded(t), first) {
+        if !same_bytes(trace.saved(t), first) {
             return Error(fail(name, concat("encoded Text differs", at)))
         }
         if !same_bytes(trace.encoded(trace.elements(t)), trace.encoded(model.elements(m))) {

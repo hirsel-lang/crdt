@@ -1,10 +1,26 @@
 // The `parity` export (DESIGN §7.2): decodes an encoded `trace.Trace`, runs it through the
-// kernel and returns the encoded `trace.Replay` (every outcome, the op log, every replica's
-// `Text` and its `spans`). Native and wasm32 must return the same bytes. Undecodable input returns no bytes.
+// kernel and returns the encoded `Shown`: every outcome, the op log, every replica's `Text` saved
+// both ways, and its `spans`. Native and wasm32 must return the same bytes. Undecodable input returns no bytes.
+pub type Shown: codec {
+    outcomes: List[trace.Outcome],
+    log: List[crdt.Op],
+    saved: List[Bytes],
+    spans: List[List[crdt.Span]]
+}
+
 pub fn replay(input: Bytes) -> Bytes {
     let c: std.codec.Codec[trace.Trace] = std.codec.of()
-    match std.codec.decode(c, input) {
-        Ok(tr) => trace.encoded(trace.run(tr)),
-        Error(_) => list.new(),
+    let Ok(tr) = std.codec.decode(c, input) else {
+        return list.new()
     }
+    let rp = trace.run(tr)
+    let mut saved: List[Bytes] = list.new()
+    for t in rp.texts {
+        let mut b: Bytes = list.new()
+        crdt.save(t, mut b, Plain)
+        crdt.save(t, mut b, Deflate)
+        list.push(mut saved, take b)
+    }
+    let trace.Replay(outcomes, log, spans, ..) = rp
+    trace.encoded(Shown(outcomes, log, saved, spans))
 }

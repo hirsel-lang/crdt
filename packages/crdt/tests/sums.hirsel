@@ -65,7 +65,7 @@ pub fn check(seed: u64) -> bool {
                 return false
             }
         }
-        if !crdt.verify(local) || trace.encoded(local) != trace.encoded(remote) {
+        if !crdt.verify(local) || trace.saved(local) != trace.saved(remote) {
             return false
         }
         i += 1

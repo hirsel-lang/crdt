@@ -68,11 +68,7 @@ fn run(take src: String) -> String {
     }
     let Job(name, replicas, full, steps) = take job
     let tr = laws.trace.Trace(epoch: 1, replicas, steps: take steps)
-    let c: std.codec.Codec[laws.trace.Replay] = std.codec.of()
-    let got = match std.codec.decode(c, laws.replay.replay(laws.trace.encoded(tr))) {
-        Ok(take g) => take g,
-        Error(_) => return refusal(name, "the replay export returned no Replay"),
-    }
+    let got = laws.trace.run(tr)
     let dead = match dead_left(tr, got) {
         Some(d) => d,
         None => return refusal(name, "the log does not hold one op per authored step"),
@@ -95,7 +91,7 @@ fn run(take src: String) -> String {
     let mut n: u64 = 0
     for r in full {
         let t = got.texts[int.widen(r)]
-        let b = laws.trace.encoded(t)
+        let b = laws.trace.saved(t)
         if n == 0 {
             let _ = crdt.read(t, mut text, 0, crdt.len(t))
             first = b
@@ -120,6 +116,8 @@ fn run(take src: String) -> String {
     string.push(mut line, "\(late)")
     string.push(mut line, ",\"encoded\":")
     string.push(mut line, "\(list.len(first))")
+    let (packed, compacted) = sizes(first)
+    string.push(mut line, ",\"packed\":\(packed),\"compacted\":\(compacted)")
     string.push(mut line, ",\"refused\":")
     match refused {
         Some(at) => string.push(mut line, "\(at)"),
@@ -282,10 +280,24 @@ fn dead_left(tr: laws.trace.Trace, got: laws.trace.Replay) -> Option[bool] {
     }
 }
 
+// The deflated size of a saved text, and its deflated size without its dead elements.
+fn sizes(saved: Bytes) -> (u64, u64) {
+    let Ok(t) = crdt.load(saved, 0xFFFF_FFFF) else {
+        return (0, 0)
+    }
+    let mut t = t
+    let mut packed: Bytes = list.new()
+    crdt.save(t, mut packed, Deflate)
+    let mut compacted: Bytes = list.new()
+    let _ = crdt.compact(mut t, crdt.epoch(t) + 1)
+    crdt.save(t, mut compacted, Deflate)
+    (list.len(packed), list.len(compacted))
+}
+
 // Times a job without marks, in nanoseconds, against `crdt-oracle speed` on the same trace: the
 // first replica's local edits (only a sequential job has them all on one replica), every encoded
-// op decoded and applied by a fresh replica in log order, and the finished text encoded and
-// decoded. `hex` is what the fresh replica reads, for the caller to compare.
+// op decoded and applied by a fresh replica in log order, and the finished text saved and
+// loaded. `hex` is what the fresh replica reads, for the caller to compare.
 fn timed(clock: Clock, take src: String) -> String waits {
     let job = match std.json.decode(src, read_job) {
         Ok(take j) => take j,
@@ -348,12 +360,12 @@ fn timed(clock: Clock, take src: String) -> String waits {
         }
     }
     let t3 = host.mono_ns(clock)
-    let saved = laws.trace.encoded(t)
+    let mut saved: Bytes = list.new()
+    crdt.save(t, mut saved, Deflate)
     let t4 = host.mono_ns(clock)
-    let ct: std.codec.Codec[crdt.Text] = std.codec.of()
-    let back = match std.codec.decode(ct, saved) {
+    let back = match crdt.load(saved, 0xFFFF_FFFF) {
         Ok(take x) => take x,
-        Error(_) => return refusal(job.name, "the saved text does not decode"),
+        Error(_) => return refusal(job.name, "the saved text does not load"),
     }
     let mut text = string.new()
     let _ = crdt.read(back, mut text, 0, crdt.len(back))
@@ -466,7 +478,7 @@ fn faulty_network(
     if arrived != n {
         return Error("\(n - arrived) ops never applied")
     }
-    if list.compare_bytes(laws.trace.encoded(t), want) != Equal {
+    if list.compare_bytes(laws.trace.saved(t), want) != Equal {
         return Error("the text differs from the ordered replica's")
     }
     Ok(())

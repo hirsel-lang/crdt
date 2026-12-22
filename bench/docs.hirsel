@@ -126,8 +126,8 @@ pub fn wide() -> crdt.Text {
 // D-cap is a benchmark budget. The library accepts the host's independently chosen policy.
 pub const CAP: u64 = 320 * 1024
 
-// A keystroke can split a run into two and insert a third. Leave two 56-byte run/index
-// pairs, one 12-byte checkpoint and up to four text bytes free for that first edit.
+// What a keystroke that splits a run may add: two 56-byte run/index pairs, a 12-byte
+// checkpoint and four text bytes.
 const EDIT_HEADROOM: u64 = 2 * 56 + 12 + 4
 
 pub fn cap(multibyte: bool, typing_octets: u64) -> crdt.Text {
@@ -197,10 +197,5 @@ pub fn cap(multibyte: bool, typing_octets: u64) -> crdt.Text {
             fail("D-cap compaction refused")
         }
     }
-    let codec: std.codec.Codec[crdt.Text] = std.codec.of()
-    let Ok(size) = std.codec.encoded_len(codec, t) else {
-        fail("D-cap text does not encode")
-    }
-    assert(size == CAP - EDIT_HEADROOM - typing_octets)
     take t
 }

@@ -2,8 +2,8 @@
 
 A text CRDT kernel for Hirsel. It implements Fugue and stores a document as flat little-endian
 columns. Every Unicode scalar has a stable ID. A deleted scalar stays as a tombstone with no
-content, so the value you edit is also the snapshot and the stored row: loading one is a copy,
-with no replay and no parse.
+content, so the value you edit is the whole snapshot: saving writes its runs and loading reads
+them back, with no history to replay.
 
 It has the sequence (inserts, deletes, reads, ID lookups and UTF-16 conversion) and marks:
 ranges of text that carry a key and a value, anchored to scalar IDs so they follow the text
@@ -17,7 +17,7 @@ packages/crdt/tests/      local/crdt_laws: the model, the trace generators, `con
                           `epochs`, `hostile`, the `replay` export (parity/) and the parity vector
                           printer (main)
 oracle/                   the loro-oracle law: a Rust tool on upstream Loro, built only in CI
-oracle/kernel/            local/crdt_oracle: runs the oracle's kernel jobs through `replay`
+oracle/kernel/            local/crdt_oracle: runs the oracle's kernel jobs
 tools/parity.mjs          runs the parity law against the wasm32 build
 tools/fetch-traces.sh     fetches the pinned editing traces and checks their digests
 ```
@@ -83,7 +83,7 @@ pub type Mark: codec + send {
     epoch: u64, id: Id, stamp: u32, key: String, value: Option[Bytes], start: Anchor, end: Anchor
 }
 pub type Op: codec + send = Insert(Insert) | Delete(Delete) | Mark(Mark)
-pub opaque type Text: codec + send
+pub opaque type Text: send
 pub type Author { site: u32, counter: u32 }
 pub type Edit: codec + send =
     Inserted(at: u64, at16: u64, text: String)
@@ -94,6 +94,8 @@ pub type Presence = Live(u64) | Dead(u64) | Absent
 pub type EditError = Range | Counter | Stamp | Surrogate
 pub type ApplyError = Stale(u64) | Missing(Id) | Ahead(u32) | Malformed
 pub type StructureError = Missing(Id) | Overlap(Id) | Epoch
+pub type Pack = Plain | Deflate
+pub type LoadError: key = Unsupported | Damaged | TooLarge
 ```
 
 - **IDs.** An insert of `n` scalars uses the IDs `id.counter … id.counter + n - 1`. The scalars
@@ -138,8 +140,31 @@ pub fn verify(t: Text) -> bool
   - No piece is enclosed by a piece of its key with a greater `(stamp, site, counter)`.
   - Pieces with one ID have the same key and value and do not overlap.
 
-  The derived codec only checks that each column decodes. Call `verify` on a `Text` that came
-  from somewhere you do not trust.
+  `load` accepts no text that `verify` would refuse, so a program has no need to call it; the
+  laws do, after every kind of edit.
+
+### Saving
+
+```hirsel
+pub fn save(t: Text, mut out: Bytes, pack: Pack)
+pub fn load(b: Bytes, limit: u64) -> Result[Text, LoadError]
+```
+
+- **`save`** appends the [saved form](#saved-form) of `t` to `out`. `Plain` is the cheapest to
+  write, and equal texts give equal bytes whatever wrote them. `Deflate` also deflates each block
+  that it makes smaller; its bytes depend on the encoder in the toolchain, so compare `Plain`
+  saves, not deflated ones. `load` reads both.
+- **`load`** checks everything it reads, so it can take bytes from an untrusted peer. It never
+  gives a text that breaks an invariant of the kernel. `limit` is the most the text may hold: 64
+  bytes a run, its live text, 52 bytes a mark piece and the piece's key and value. A few saved
+  bytes can stand for many, so choose a limit you can afford; it is checked before the space is
+  taken. The refusals are:
+  - `Unsupported`: the bytes are not a saved text, or are one of another version;
+  - `TooLarge`: the text would hold more than `limit`;
+  - `Damaged`: anything else.
+
+`Text` has no derived codec. To put a text in a message or a stored row, save it into a `Bytes`
+field.
 
 ### Local edits
 
@@ -442,8 +467,8 @@ do not count.
 
 ## Layout
 
-`Text` is a record with two scalar fields and five `Bytes` columns, encoded by its derived codec.
-Every column is an array of fixed-width little-endian records.
+In memory, `Text` is a record with two scalar fields and five `Bytes` columns. Every column is an
+array of fixed-width little-endian records.
 
 | Field | Contents |
 |---|---|
@@ -462,20 +487,59 @@ when all of these hold:
 - either both are settled, or the second run's left origin is the first run's last ID and their
   right origins are equal.
 
-So the encoding is **canonical**: two `Text` values with the same elements have the same bytes.
-`converge` relies on this when it compares replicas byte for byte.
+So the layout is **canonical**: two `Text` values with the same elements have the same columns.
 
-### Q7: can an opaque `Text` derive `codec`, and what does decoding cost?
+### Saved form
 
-**Yes, on both counts.**
+A save holds one entry per run and nothing that the runs imply: no index, no totals, no byte or
+UTF-16 counts, and an ID or an origin only as its distance from what came before. It keeps every
+tombstone run, because a later insert may name a deleted scalar as its origin.
 
-- An `opaque type` may derive `codec`. The derived codec encodes the fields in declaration
-  order, and other packages can encode and decode the value without seeing inside it.
-- A `Bytes` column decodes as one bulk copy: about 80 fixed steps, plus about 1 step per 4 KiB
-  of column.
+A `number` below is an unsigned little-endian base-128 varint of at most ten bytes.
 
-So the columns stay as separate `Bytes` fields. Loading a `Text` costs a few hundred steps plus
-a copy of its bytes, with no per-record work.
+| Part | Contents |
+|---|---|
+| name | The bytes `crdt`, then the version, 1. |
+| header | Numbers: `epoch`, `clock`, the count of sites, then each site in ascending order, less one more than the site before it (the first is as it is). |
+| eight blocks | `tokens`, `lengths`, `owners`, `counters`, `lefts`, `rights`, `text`, `marks`. A block is twice its length as a number and then its bytes. When deflated it is twice its length plus one, the deflated length, and a raw deflate stream. |
+| checksum | CRC-32 of everything before it, as four little-endian bytes. |
+
+`tokens` has one byte per run, in document order:
+
+| Bits | Meaning |
+|---|---|
+| 0 | The run is dead. |
+| 1 | The run **resumes** another: its IDs follow that run's. |
+| 2–4 | The left hop, 0–5. 6 means the hop is in `lefts`. 7 means the run is settled. |
+| 5–7 | The right hop, 0–6. 7 means the hop is in `rights`. |
+
+- **`lengths`** has each run's `ids`.
+- **`owners`** has the site of each run that does not resume another, as its place in the header.
+  It is empty when there is one site.
+- **`counters`** has the first counter of each run that does not resume another, as its difference
+  `d` from the counter after the last run of the same site (0 for the first): `2d` when `d` is at
+  least 0 and `-2d - 1` otherwise.
+- **Left hops.** Keep a trail of runs while reading forwards. For an unsettled run, drop as many
+  runs from the end of the trail as the hop says. Its left origin is then the last scalar of the
+  trail's last run, or absent if the trail is empty. A number `x > 0` in `lefts` is the hop
+  `x + 5`. A 0 is followed by two numbers, how many runs back the origin's run is and the
+  scalar's offset in it, and drops nothing. Every run, settled or not, then joins the trail.
+- **Right hops** are the same over a second trail, reading backwards: the right origin is the
+  first scalar of the trail's last run, and `x > 0` in `rights` is the hop `x + 6`. `rights`
+  therefore starts with the last run's.
+- **Resuming.** An unsettled run resumes the run its left origin ends when the two have one site,
+  consecutive counters and one right origin. The earlier run's right hop is then written as 0, and
+  its right origin is read from the later one, including what that drops from the trail. A settled
+  run resumes the settled run before it when their counters are consecutive.
+- **`text`** is the UTF-8 of the live runs.
+- **`marks`** has the pieces in their order. Each is a token byte: the start's kind (bits 0–1),
+  the end's kind (bits 2–3), whether it has a value (4), whether its key is the previous piece's
+  (5) and whether its mark is (6). Then come the site's place and the counter of each anchor that
+  has them; the key behind its length, unless bit 5 is set; and, unless bit 6 is set, the mark's
+  site's place, counter, stamp and value behind its length.
+
+A program that finds another version in the fifth byte must refuse the save. Version 1 is the
+first that a published `hirsel.ai/crdt` writes.
 
 ### The §6.2 spike
 
@@ -485,11 +549,12 @@ generated binding's `rawInto`. D-one and D-wide are native-only scaling measurem
 
 D-cap exercises one text with 5,000 short ASCII runs and one with four settled multibyte
 runs. Each random-index fixture reserves 128 bytes for one edit. The typing fixtures also
-reserve the UTF-8 bytes for 10,000 consecutive keystrokes. Both arms check the encoded
-`Text` after every sample against the 320 KiB benchmark limit.
+reserve the UTF-8 bytes for 10,000 consecutive keystrokes. Both arms check the saved text
+after every sample against the 320 KiB benchmark limit. The browser arm holds a plain save
+between calls, so each of its calls loads and saves the text.
 
 The native program also replays the editing traces (`bench/traces.mjs`) to report runs
-and encoded bytes per live scalar. Commands and measurements are in
+and saved bytes per live scalar. Commands and measurements are in
 [`bench/RESULTS.md`](bench/RESULTS.md).
 
 ## Laws
@@ -633,25 +698,30 @@ pending cut-mark case fails, and no generated seed does, so that case alone catc
 
 ### `hostile`
 
-`verify` is the gate for a `Text` from an untrusted peer (see [Layout](#layout)).
+`load` is the gate for a text from an untrusted peer (see [Saved form](#saved-form)).
 
-- A refusal table built from a fixture with two sites, a tombstone and a held mark. Each row
-  changes one field of the documented layout to break one listed condition: the column record
-  sizes, `index` and `sums` against `runs`, invalid or surplus UTF-8, a dead run that keeps its
-  bytes, a wrong `units16`, an absent left origin, swapped runs, a stamp of 0 or above `clock`,
-  a piece count, anchor kind, key or byte area that does not fit. `verify` must refuse each.
-- Every truncation of the fixture's encoding and of seeds 0–7 of `converge`, and every byte
-  flipped by `0x01`, `0x80` and `0xFF`. Each one must fail to decode, be refused by `verify`,
-  or survive `read`, `spans`, `ids`, `anchor`, `resolve`, `compare`, `reanchor` and both index
-  conversions at every index. It must also verify again after local edits and `compact`.
+- A refusal table around a save written by hand from the description above: two runs under one
+  mark. `load` must accept it, and must give the documented refusal for each row, which breaks one
+  condition: two runs with one ID, an empty run, a counter past the last, text that is short, long
+  or not UTF-8, a hop that leaves the trail, a run that is its own origin, two runs that should be
+  one, bytes no run reads, a stamp of 0 or above `clock`, an absent anchor, a bad key or value, a
+  changed bit, another version, and bytes that are no save. Other rows claim far more than they
+  hold, within a program that may not hold as much.
+- Every truncation of a save and every byte flipped by `0x01`, `0x80` and `0xFF`, each with its
+  checksum made good, for the fixture, the fixture settled and edited again, and seeds 0–7 of
+  `converge`. Each must be refused, or be a text that passes `verify` and survives `read`,
+  `spans`, `ids`, `anchor`, `resolve`, `compare`, `reanchor` and both index conversions at every
+  index. It must also verify again after local edits and `compact`.
 
-Both are red, and the other laws green, against a `verify` without the left-origin presence
-check or without `marks_ok`. The sweep is red against one without the UTF-8 check.
+Every other law also goes through the saved form: after every third step of a trace, or about 500
+times over a long one, one replica goes on from its save, `Plain` and `Deflate` in turn, and the models read each replica's elements
+from its save with a reader of their own.
 
 ### `parity`
 
 `replay(input: Bytes) -> Bytes`, in `tests/parity/replay.hirsel`, takes an encoded trace. It
-returns the encoded outcomes, the op log, every replica's `Text` and every replica's `spans`.
+returns the encoded outcomes, the op log, every replica's `Text` saved both ways and every
+replica's `spans`.
 
 In CI, the native program prints the trace and native result for seeds 0–63 of four generators:
 `converge` and the three of `epochs` (epoch changes, a refusal, the junction). The `replay`
@@ -699,7 +769,7 @@ A generated trace has 2 to 4 agents and ten rounds:
 `endContent` where the trace records one:
 
 - no kernel step is refused;
-- the kernel's two full replicas are byte-equal and pass `verify`;
+- the kernel's two full replicas have equal `Plain` saves and pass `verify`;
 - their text equals Loro's;
 - their text equals `endContent`.
 
@@ -710,8 +780,9 @@ as `Ahead` waits for the next mark. The replica must end byte-equal to the order
 must change nothing, and `Missing` must name an ID that has not arrived. On the largest real trace
 that is a history of about 260,000 operations.
 
-**Encoded size.** The tool prints each recorded trace's encoded `Text` beside Loro's two exports:
-its state without history, which is what a `Text` holds, and its snapshot, which adds the history.
+**Saved size.** The tool prints each recorded trace's save (`Plain`, `Deflate`, and `Deflate` after
+`compact`) beside Loro's two exports: its state without history, and its snapshot, which adds the
+history.
 
 **Speed.** `kernel-replay speed JOB...` and `crdt-oracle speed TRACES KERNEL.jsonl` time the same
 work on the same traces: typing, applying encoded operations one at a time, saving and loading.
