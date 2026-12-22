@@ -1,9 +1,9 @@
 # hirsel.ai/crdt
 
-A text CRDT kernel for Hirsel. It implements Fugue and stores a document as flat little-endian
-columns. Every Unicode scalar has a stable ID. A deleted scalar stays as a tombstone with no
-content, so the value you edit is the whole snapshot: saving writes its runs and loading reads
-them back, with no history to replay.
+A text CRDT kernel for Hirsel. It implements Fugue and stores a document as small leaves of
+little-endian records. Every Unicode scalar has a stable ID. A deleted scalar stays as a tombstone
+with no content, so the value you edit is the whole snapshot: saving writes its runs and loading
+reads them back, with no history to replay.
 
 It has the sequence (inserts, deletes, reads, ID lookups and UTF-16 conversion) and marks:
 ranges of text that carry a key and a value, anchored to scalar IDs so they follow the text
@@ -124,12 +124,11 @@ pub fn verify(t: Text) -> bool
   O(runs / 64 + 64).
 - **`verify`** checks every invariant of the layout, in time linear in the value. It returns
   `true` only when all of the conditions below hold.
-  - Every column length is a whole number of records.
-  - `index` and `sums` are exactly what `runs` implies.
-  - `text` is valid UTF-8, its length is the sum of `bytes`, and each live run's UTF-8 matches
-    its `ids` and `units16`.
+  - Every leaf and index page is within its bounds and has one position.
+  - `index`, `sums`, `scalars` and `units` are exactly what the runs imply.
+  - Each leaf's text is valid UTF-8, its length is the sum of its runs' `bytes`, and each live
+    run's UTF-8 matches its `ids` and `units16`.
   - Every dead run has zero `bytes` and `units16`.
-  - No two adjacent runs can be merged.
   - Every unsettled run's left origin is present and before it, live or dead. Its right origin is
     present and after it.
   - `marks` has the layout below: whole records, a byte area that the records cover exactly
@@ -155,10 +154,11 @@ pub fn load(b: Bytes, limit: u64) -> Result[Text, LoadError]
   that it makes smaller; its bytes depend on the encoder in the toolchain, so compare `Plain`
   saves, not deflated ones. `load` reads both.
 - **`load`** checks everything it reads, so it can take bytes from an untrusted peer. It never
-  gives a text that breaks an invariant of the kernel. `limit` is the most the text may hold: 64
-  bytes a run, its live text, 52 bytes a mark piece and the piece's key and value. A few saved
-  bytes can stand for many, so choose a limit you can afford; it is checked before the space is
-  taken. The refusals are:
+  gives a text that breaks an invariant of the kernel. `limit` bounds what the save
+  may describe: 64 bytes a run, its live text, 52 bytes a mark piece and the piece's key and value.
+  A few saved bytes can stand for many, so choose a limit you can afford; it is checked before the
+  space is taken. Leaves can take 1.7 times the size of the live text, and `load` holds a second
+  copy of the text while it lays them out. The refusals are:
   - `Unsupported`: the bytes are not a saved text, or are one of another version;
   - `TooLarge`: the text would hold more than `limit`;
   - `Damaged`: anything else.
@@ -467,27 +467,38 @@ do not count.
 
 ## Layout
 
-In memory, `Text` is a record with two scalar fields and five `Bytes` columns. Every column is an
-array of fixed-width little-endian records.
+In memory, `Text` is a sequence of **leaves**. A leaf holds at most 63 runs and 8 KiB of text, so an
+edit moves and scans at most one leaf's runs and text, wherever it lands in however long a text.
+Leaves are named by a **handle** that never changes, and their document order is a separate list.
+`Bytes` columns are arrays of fixed-width little-endian records.
 
 | Field | Contents |
 |---|---|
 | `epoch: u64` | The text's epoch. |
 | `clock: u32` | The largest mark stamp accepted. 0 before any mark. |
-| `runs` | 40-byte records in document order. Ten `u32` fields: `site`, `counter`, `ids`, `units16`, `bytes`, `flags`, `left.site`, `left.counter`, `right.site`, `right.counter`. `flags` bit 0 means dead and bit 1 means settled. An absent origin has site `0xFFFF_FFFF` and counter 0. |
-| `text` | The UTF-8 of the live scalars, in document order. |
-| `index` | 16-byte records sorted by `(site, counter)`: `site`, `counter`, `ids`, run ordinal. |
-| `sums` | 12-byte records, one per 64 runs: the scalars, UTF-16 units and bytes before that run. |
+| `scalars`, `units` | The live scalars and UTF-16 units of the whole text. |
+| `runs` | Space for 64 records of 40 bytes per leaf, by handle; the used ones come first, in document order. Ten `u32` fields: `site`, `counter`, `ids`, `units16`, `bytes`, `flags`, `left.site`, `left.counter`, `right.site`, `right.counter`. `flags` bit 0 means dead and bit 1 means settled. An absent origin has site `0xFFFF_FFFF` and counter 0. |
+| `counts` | The runs in use in each leaf, by handle. |
+| `texts` | The UTF-8 of each leaf's live scalars, by handle. |
+| `order`, `places` | The handles in document order, and each handle's position there. |
+| `sums` | A Fenwick tree over `order`: each leaf's live scalars in the high 32 bits and its UTF-16 units in the low. |
+| `index` | 16-byte records in ascending `(site, counter)`: the first ID as one word, a count of IDs and the handle of the leaf that holds them. They lie in pages of at most 128, with a sorted list of the pages' first IDs. |
 | `marks` | Empty when no mark is held. Otherwise a `u32` piece count, then one 52-byte record per piece, then a byte area. A record is thirteen `u32` fields: `site`, `counter`, `stamp`, `start.kind`, `start.site`, `start.counter`, `end.kind`, `end.site`, `end.counter`, `key_at`, `value_at`, `end_at`, `valued`. An anchor kind is 0 `Start`, 1 `Before`, 2 `After`, 3 `End`; `Start` and `End` have site `0xFFFF_FFFF` and counter 0. The area holds each piece's key and then its value, in record order; the three offsets are into the area. `valued` is 1 for a value and 0 for a clearing mark, whose value is empty. Pieces are sorted by `(key, stamp, site, counter, start)`, keys by their bytes. One mark ID may have several pieces. |
 
-Runs merge whenever they can, and `index` and `sums` are functions of `runs`. Two runs can merge
-when all of these hold:
+Two runs can merge when all of these hold:
 
 - they have the same site, consecutive counters and the same flags;
 - either both are settled, or the second run's left origin is the first run's last ID and their
   right origins are equal.
 
-So the layout is **canonical**: two `Text` values with the same elements have the same columns.
+Typed text extends the run before it in place, and a deleted range joins its deleted neighbours in
+the leaf. A live run is stored in pieces of at most 1,024 scalars, and runs in two leaves stay apart.
+A full leaf divides in two, or opens an empty leaf when the edit is at its end. Leaves never merge:
+`compact`, `split`, `join` and `load` lay the text out afresh.
+
+So two `Text` values with the same elements can differ in memory. Their [saved form](#saved-form) is
+**canonical**: it holds the runs merged as far as they can be, so equal texts give equal bytes, and
+`load` refuses a save with two adjacent runs that could merge.
 
 ### Saved form
 
@@ -562,10 +573,11 @@ and saved bytes per live scalar. Commands and measurements are in
 `converge`, `epochs`, `hostile` and `parity` live in `packages/crdt/tests`, the package `local/crdt_laws`.
 `loro-oracle` lives in `oracle/`.
 
-The incremental-sums law verifies both replicas against a full recomputation immediately
-after local and remote edits. Its 16 seeded edit sequences grow and shrink across
-64-run checkpoints and exercise mixed UTF-8 widths. The wasm parity runner runs the
-same sequences.
+The leaf law edits a text of many leaves at random places, with pastes longer than a run or a leaf
+may be and deletions across leaves, in mixed UTF-8 widths. After every local and remote edit it
+runs `verify`, which recomputes every total and index record, and compares the text with a plain
+UTF-8 one. At the end it saves, loads, splits, joins and compacts the text. The wasm parity runner
+runs the same 16 sequences.
 
 ### `converge`
 
@@ -739,16 +751,19 @@ Real editing traces run through upstream Loro and through the kernel, and the re
   `replay` export of `local/crdt_laws`.
 
 **Traces.** `oracle/traces.txt` pins each trace by commit and SHA-256, and
-`tools/fetch-traces.sh` fetches them. There are three recorded families and one generated one:
+`tools/fetch-traces.sh` fetches them. There are three recorded families and two generated ones:
 
 - every file of `josephg/editing-traces` 762fa6c in `sequential_traces/`, including
   `ascii_only/`. Four `ascii_only` files are byte-identical to their siblings, so they run once;
 - the two files in `concurrent_traces/`, `clownschool` and `friendsforever`;
 - `automerge/automerge-perf` da212e9 `edit-by-index/editing-trace.js`;
-- 64 seeds of generated concurrent traces in the same format.
+- 64 seeds of generated concurrent traces in the same format;
+- two generated traces of one author working all over a text of 100,000 scalars: `scattered` makes
+  one edit at each of 10,000 random places, and `visits` stays at each of 2,000 for a burst of
+  keystrokes. The recorded traces mostly type at one place.
 
-The recorded traces never insert concurrently at one index. The generated ones do so on purpose.
-A generated trace has 2 to 4 agents and ten rounds:
+The recorded traces never insert concurrently at one index. The generated concurrent ones do so on
+purpose. Each has 2 to 4 agents and ten rounds:
 
 - each round starts with one agent merging every head;
 - two or more agents then branch from that point and insert at the same index;
@@ -827,7 +842,7 @@ is counted under every difference it shows.
 (cd packages/crdt/tests && hirsel test . --all --frozen --rerun)
 (cd packages/crdt/tests && hirsel run . --frozen --grant Stdout) > vectors.jsonl
 (cd packages/crdt/tests && hirsel sdk ts . --frozen --target wasm32-unknown-unknown \
-  --entry local/crdt_laws@1/replay/replay --entry local/crdt_laws@1/sums/check --output "$PWD/../../../sdk")
+  --entry local/crdt_laws@1/replay/replay --entry local/crdt_laws@1/leaves/check --output "$PWD/../../../sdk")
 node tools/parity.mjs sdk vectors.jsonl
 
 tools/fetch-traces.sh traces

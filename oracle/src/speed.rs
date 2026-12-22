@@ -12,6 +12,7 @@ use std::time::Instant;
 use loro::{ExportMode, LoroDoc};
 use serde_json::Value;
 
+use crate::generate;
 use crate::replay::Replayer;
 use crate::trace::{self, Trace};
 
@@ -82,7 +83,7 @@ pub fn speed(traces: &Path, kernel: &Path) -> Result<bool, String> {
     let mut right = true;
     println!("| Trace | Ops | Local ms, kernel / Loro | Remote ms, kernel / Loro | Save us | Load us | Wire bytes | Saved bytes |");
     println!("|---|---|---|---|---|---|---|---|");
-    for t in trace::recorded(traces, &pins)? {
+    for t in trace::recorded(traces, &pins)?.into_iter().chain(generate::long()) {
         let Some(k) = got.get(&t.id) else { continue };
         let (l, text) = times(&t)?;
         let hex: String = text.bytes().map(|b| format!("{b:02x}")).collect();

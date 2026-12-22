@@ -131,6 +131,7 @@ fn prepare(traces: &Path, work: &Path) -> Result<bool, String> {
         let v: Value = serde_json::from_str(&trace::to_json(&t).to_string()).unwrap();
         all.push(trace::concurrent(&t.id, Family::Generated, &v)?);
     }
+    all.extend(generate::long());
     let mut results = Vec::new();
     for t in &all {
         let o = replay(t)?;

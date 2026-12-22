@@ -37,7 +37,7 @@ jobs:
         local/crdt_laws@1/converge/figure_7_concurrent_right_children_order_by_id
         local/crdt_laws@1/converge/figure_7_site_3_separates_fugue_from_fuguemax
         local/crdt_laws@1/converge/generated_traces_converge_to_the_fugue_model
-        local/crdt_laws@1/converge/incremental_sums_match_full_recomputation_after_edits
+        local/crdt_laws@1/converge/a_text_of_many_leaves_reads_as_a_plain_one_after_every_edit
         local/crdt_laws@1/converge/mark_refuses_when_the_clock_is_exhausted
         local/crdt_laws@1/converge/text_typed_at_the_deleted_end_of_a_link_stays_outside
         local/crdt_laws@1/converge/text_typed_at_the_deleted_end_of_growing_bold_goes_inside
@@ -85,7 +85,7 @@ jobs:
           hirsel sdk ts . --frozen \
             --target wasm32-unknown-unknown \
             --entry local/crdt_laws@1/replay/replay \
-            --entry local/crdt_laws@1/sums/check \
+            --entry local/crdt_laws@1/leaves/check \
             --output "$RUNNER_TEMP/sdk"
       - name: Compare
         run: node tools/parity.mjs "$RUNNER_TEMP/sdk" "$RUNNER_TEMP/vectors.jsonl"

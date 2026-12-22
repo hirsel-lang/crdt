@@ -1,14 +1,9 @@
-// hirsel.ai/crdt: a Fugue text CRDT kernel over flat little-endian columns.
+// hirsel.ai/crdt: a Fugue text CRDT kernel over leaves of little-endian run records.
 //
-// A `Text` is a sequence of elements, one Unicode scalar each, stored as maximal runs.
-// Columns (README "Layout"):
-//   runs   40-byte records: site, counter, ids, units16, bytes, flags, left.site,
-//          left.counter, right.site, right.counter (u32 LE each)
-//   text   UTF-8 of the live scalars in document order
-//   index  16-byte records sorted by (site, counter): site, counter, ids, run ordinal
-//   sums   12-byte records, one per 64 runs: scalars, units16, bytes before run 64*b
-//   marks  empty, or a u32 piece count, 52-byte piece records sorted by (key, stamp, site,
-//          counter, start) and a byte area with each piece's key and value
+// A `Text` is a sequence of elements, one Unicode scalar each, stored as runs (README "Layout").
+// Runs lie in leaves of at most FULL records and are named by their place, LEAF * p + i for
+// record i of the p-th leaf. Places ascend in document order with gaps between leaves, so they
+// may be compared but not counted.
 pub type Id: codec + send {
     site: u32,
     counter: u32
@@ -51,11 +46,34 @@ pub type Op: codec + send = Insert(Insert) | Delete(Delete) | Mark(Mark)
 pub opaque type Text: send {
     epoch: u64,
     clock: u32,
+    scalars: u64,
+    units: u64,
+    // By leaf handle: LEAF records of 40 bytes, the records in use and the live UTF-8.
     runs: Bytes,
-    text: Bytes,
-    index: Bytes,
-    sums: Bytes,
+    counts: List[u32],
+    texts: List[Bytes],
+    // Leaf handles in document order, and the inverse.
+    order: List[u32],
+    places: List[u32],
+    // A Fenwick tree over `order`: live scalars in the high half, UTF-16 units in the low.
+    sums: List[u64],
+    index: Index,
     marks: Bytes,
+}
+
+// Sorted pages of 16-byte records: the first ID as `key`, then a count and the handle of the
+// leaf that holds those IDs. A run split leaves it alone.
+type Index: send {
+    records: Bytes,
+    counts: List[u32],
+    order: List[u32],
+    firsts: List[u64],
+}
+
+// The runs and the text of a whole `Text`, each in document order.
+type Flat {
+    runs: Bytes,
+    text: Bytes
 }
 
 pub type Author {
@@ -91,9 +109,23 @@ const RUN: u64 = 40
 
 const IDX: u64 = 16
 
-const SUM: u64 = 12
+// Records a leaf has space for, the most it uses, and how many a rebuilt one starts with. The
+// spare one lets a leaf's end have a place of its own.
+const LEAF: u64 = 64
 
-const BLOCK: u64 = 64
+const FULL: u64 = 63
+
+const FILL: u64 = 60
+
+// A live run is stored in pieces of at most this many scalars, and a leaf with more text than
+// LEAF_TEXT bytes divides, so no edit moves or walks more than a leaf.
+const LONGEST: u64 = 1024
+
+const LEAF_TEXT: u64 = 8192
+
+const PAGE: u64 = 128
+
+const PAGE_FILL: u64 = 120
 
 const NO_SITE: u32 = 0xFFFF_FFFF
 
@@ -159,7 +191,7 @@ type Pieces {
     area: Bytes
 }
 
-// Scalars, UTF-16 units and UTF-8 bytes before a point.
+// Scalars and UTF-16 units before a point, and UTF-8 bytes before it in its leaf.
 type Cum {
     scalars: u64,
     units: u64,
@@ -171,10 +203,15 @@ pub fn new(at_epoch: u64) -> Text {
     Text(
         epoch: at_epoch,
         clock: 0,
+        scalars: 0,
+        units: 0,
         runs: list.new(),
-        text: list.new(),
-        index: list.new(),
+        counts: list.new(),
+        texts: list.new(),
+        order: list.new(),
+        places: list.new(),
         sums: list.new(),
+        index: empty_index(),
         marks: list.new(),
     )
 }
@@ -184,19 +221,21 @@ pub fn epoch(t: Text) -> u64 {
 }
 
 pub fn len(t: Text) -> u64 {
-    before(t, run_count(t)).scalars
+    t.scalars
 }
 
 pub fn len16(t: Text) -> u64 {
-    before(t, run_count(t)).units
+    t.units
 }
 
 // ---- Saving ------------------------------------------------------------------------------
 // Appends the saved form of `t` (README "Saved form").
 pub fn save(t: Text, mut out: Bytes, pack: Pack) {
     let start = list.len(out)
-    let nr = run_count(t)
-    let sites = sites_of(t)
+    let mut dense: List[u64] = list.new()
+    let runs = whole_runs(t, mut dense)
+    let nr = list.len(runs) / RUN
+    let sites = sites_of(runs, t.marks)
     let mut tokens: Bytes = list.with_capacity(nr)
     let mut lengths: Bytes = list.with_capacity(nr)
     let mut owners: Bytes = list.new()
@@ -212,17 +251,17 @@ pub fn save(t: Text, mut out: Bytes, pack: Pack) {
     let mut base = make_id(NO_SITE, 0)
     let mut k: u64 = 0
     while k < nr {
-        let y = run_at(t.runs, k)
+        let y = run_at(runs, k)
         let mut resumes = false
         let mut hop = LEFT_SETTLED
         if y.flags & SETTLED != 0 {
             resumes = base.site == y.site && widen(base.counter) == y.counter
             base = make_id(y.site, y.counter + y.ids)
         } else {
-            let from = seat(t, y.left)
+            let from = seat(t, dense, y.left)
             let mut aim = nr
             if let Some((j, o)) = from {
-                let p = run_at(t.runs, j)
+                let p = run_at(runs, j)
                 aim = if o + 1 == p.ids {
                     j
                 } else {
@@ -284,9 +323,9 @@ pub fn save(t: Text, mut out: Bytes, pack: Pack) {
     path = trail(nr)
     while k > 0 {
         k -= 1
-        let y = run_at(t.runs, k)
+        let y = run_at(runs, k)
         if y.flags & SETTLED == 0 {
-            let to = seat(t, y.right)
+            let to = seat(t, dense, y.right)
             let mut aim = nr
             if let Some((j, o)) = to {
                 aim = if o == 0 {
@@ -342,7 +381,7 @@ pub fn save(t: Text, mut out: Bytes, pack: Pack) {
     put_block(mut out, counters, pack)
     put_block(mut out, lefts, pack)
     put_block(mut out, rights, pack)
-    put_block(mut out, t.text, pack)
+    put_block(mut out, flat_text(t), pack)
     put_block(mut out, saved_marks(t, sites), pack)
     let sum = std.crc32.hash(list.slice(out, start, list.len(out)))
     list.put_word_le(mut out, sum)
@@ -398,17 +437,16 @@ pub fn load(b: Bytes, limit: u64) -> Result[Text, LoadError] {
     let rows = load_runs(sites, tokens, lengths, owners, counters, lefts, rights, text)?
     let mut t = new(at_epoch)
     t.clock = int.narrow(clock)
-    t.text = text
+    let mut runs: Bytes = list.with_capacity(nr * RUN)
     let mut k: u64 = 0
     while k < nr {
         if k > 0 && mergeable(rows[k - 1], rows[k]) {
             return Error(Damaged)
         }
-        put_run(mut t.runs, rows[k])
+        put_run(mut runs, rows[k])
         k += 1
     }
-    reindex(mut t)
-    if !disjoint(t.index) {
+    if !rebuild(mut t, runs, text) {
         return Error(Damaged)
     }
     t.marks = load_marks(sites, pieces, room)?
@@ -656,29 +694,77 @@ fn advance(mut p: Trail, r: u64) {
     list.push(mut p.runs, r)
 }
 
-fn seat(t: Text, x: Option[Id]) -> Option[(u64, u64)] {
-    match x {
-        Some(i) => find(t, i),
-        None => None,
+// The whole run and offset of an origin; `dense` is from `whole_runs`.
+fn seat(t: Text, dense: List[u64], x: Option[Id]) -> Option[(u64, u64)] {
+    let Some(i) = x else {
+        return None
     }
+    let (r, k) = find(t, i)?
+    Some((dense[r] / ROW, dense[r] % ROW + k))
+}
+
+// The runs of `t` merged across pieces and leaves. dense[r] is the whole run that holds the run
+// at place r, times ROW, plus the offset at which it starts there.
+fn whole_runs(t: Text, mut dense: List[u64]) -> Bytes {
+    let end = stop(t)
+    list.fill(mut dense, end, 0)
+    let mut out: Bytes = list.new()
+    if end == 0 {
+        return out
+    }
+    let mut acc = run(t, 0)
+    let mut n: u64 = 0
+    let mut r = next(t, 0)
+    while r < end {
+        let y = run(t, r)
+        if mergeable(acc, y) {
+            let _ = list.set(mut dense, r, n * ROW + acc.ids)
+            acc = joined(acc, y)
+        } else {
+            put_run(mut out, acc)
+            n += 1
+            let _ = list.set(mut dense, r, n * ROW)
+            acc = y
+        }
+        r = next(t, r)
+    }
+    put_run(mut out, acc)
+    out
+}
+
+fn flat_text(t: Text) -> Bytes {
+    let mut out: Bytes = list.new()
+    for h in t.order {
+        list.append(mut out, t.texts[widen(h)])
+    }
+    out
+}
+
+fn flatten(t: Text) -> Flat {
+    let mut runs: Bytes = list.new()
+    for h in t.order {
+        let at = widen(h) * LEAF * RUN
+        list.append(mut runs, list.slice(t.runs, at, at + widen(t.counts[widen(h)]) * RUN))
+    }
+    Flat(runs, text: flat_text(t))
 }
 
 // Every site of a run or a mark, ascending. An anchor names an element, so its site is a run's.
-fn sites_of(t: Text) -> List[u32] {
+fn sites_of(runs: Bytes, marks: Bytes) -> List[u32] {
     let mut out: List[u32] = list.new()
-    let nr = run_count(t)
+    let nr = list.len(runs) / RUN
     let mut r: u64 = 0
     while r < nr {
-        let site: u32 = list.word_le(t.runs, r * RUN)
+        let site: u32 = list.word_le(runs, r * RUN)
         if list.len(out) == 0 || out[list.len(out) - 1] != site {
             list.push(mut out, site)
         }
         r += 1
     }
-    let n = piece_count(t.marks)
+    let n = piece_count(marks)
     r = 0
     while r < n {
-        list.push(mut out, piece_at(t.marks, r).site)
+        list.push(mut out, piece_at(marks, r).site)
         r += 1
     }
     list.sort_ordered(mut out)
@@ -952,49 +1038,61 @@ pub fn insert(
     if present_any(t, a.site, first, size.scalars) {
         return Error(Counter)
     }
-    let nr = run_count(t)
+    let end = stop(t)
     let mut r: u64 = 0
     let mut k: u64 = 0
     let mut left: Option[Id] = None
+    let mut c = Cum(scalars: 0, units: 0, octets: 0)
+    // Where the run goes: (r, k), but at the end of a leaf rather than the start of the next.
+    let mut into: u64 = 0
     if at > 0 {
-        let (r0, k0, _c) = seek(t, at - 1)
-        let y = run_at(t.runs, r0)
+        let (r0, k0, c0) = seek(t, at - 1)
+        let y = run(t, r0)
         left = Some(make_id(y.site, y.counter + k0))
         if k0 + 1 < y.ids {
             r = r0
             k = k0 + 1
+            c = c0
+            into = r0
         } else {
-            r = r0 + 1
+            r = next(t, r0)
+            c = plus(c0, y)
+            into = r0 + 1
         }
     }
     // (r, k) is the first place of the visible gap. Mark anchors on the gap's tombstones can
     // ask for a later one.
     if k == 0 && list.len(t.marks) > 0 {
-        let mut stop = r
-        while stop < nr && run_at(t.runs, stop).flags & DEAD != 0 {
-            stop += 1
+        let mut last = r
+        while last < end && run(t, last).flags & DEAD != 0 {
+            last = next(t, last)
         }
-        let mut pass = if stop > r {
-            gap_place(t, r, stop)
+        let mut pass = if last > r {
+            gap_place(t, r, last)
         } else {
             0
         }
+        let moves = pass > 0
         while pass > 0 {
-            let y = run_at(t.runs, r)
+            let y = run(t, r)
             if pass >= y.ids {
                 left = Some(make_id(y.site, y.counter + y.ids - 1))
                 pass -= y.ids
-                r += 1
+                r = next(t, r)
             } else {
                 left = Some(make_id(y.site, y.counter + pass - 1))
                 k = pass
                 pass = 0
             }
         }
+        if moves {
+            into = r
+            c = before(t, r)
+        }
     }
     let mut right: Option[Id] = None
-    if r < nr {
-        let y = run_at(t.runs, r)
+    if r < end {
+        let y = run(t, r)
         right = Some(make_id(y.site, y.counter + k))
     }
     let x = Run(
@@ -1007,7 +1105,7 @@ pub fn insert(
         left,
         right,
     )
-    let _ = put_insert(mut t, r, k, x, b)
+    let _ = put_insert(mut t, into, k, c, x, b)
     list.push(
         mut out,
         Insert(Insert(
@@ -1033,11 +1131,11 @@ pub fn delete(mut t: Text, mut out: List[Op], at: u64, count: u64) -> Result[(),
     let mut gone: List[IdSpan] = list.new()
     let mut remaining = count
     while remaining > 0 {
-        let (r, k, _c) = seek(t, at)
-        let y = run_at(t.runs, r)
+        let (r, k, c) = seek(t, at)
+        let y = run(t, r)
         let m = order.min(y.ids - k, remaining)
         push_span(mut gone, y.site, y.counter + k, m)
-        let _ = kill(mut t, r, k, k + m)
+        let _ = kill(mut t, r, k, k + m, c)
         remaining -= m
     }
     list.push(mut out, Delete(Delete(epoch: t.epoch, spans: gone)))
@@ -1085,26 +1183,26 @@ pub fn mark(
     // An expanding edge rests on the live neighbour outside the range, so it covers the
     // tombstones of that gap; a fixed edge holds on to the marked scalar.
     let (r0, k0, _c0) = seek(t, from)
-    let y0 = run_at(t.runs, r0)
+    let y0 = run(t, r0)
     let mut start: Anchor = Before(make_id(y0.site, y0.counter + k0))
     if grows_start {
         start = if from == 0 {
             Start
         } else {
             let (rp, kp, _cp) = seek(t, from - 1)
-            let p = run_at(t.runs, rp)
+            let p = run(t, rp)
             After(make_id(p.site, p.counter + kp))
         }
     }
     let (r1, k1, _c1) = seek(t, to - 1)
-    let y1 = run_at(t.runs, r1)
+    let y1 = run(t, r1)
     let mut end: Anchor = After(make_id(y1.site, y1.counter + k1))
     if grows_end {
         end = if to == len(t) {
             End
         } else {
             let (rn, kn, _cn) = seek(t, to)
-            let q = run_at(t.runs, rn)
+            let q = run(t, rn)
             Before(make_id(q.site, q.counter + kn))
         }
     }
@@ -1194,7 +1292,8 @@ fn apply_insert(mut t: Text, mut out: List[Edit], op: Insert) -> Result[(), Appl
         left: op.left,
         right: op.right,
     )
-    let (at, at16) = put_insert(mut t, r, k, x, b)
+    let c = before(t, r)
+    let (at, at16) = put_insert(mut t, r, k, c, x, b)
     list.push(mut out, Inserted(at, at16, text: string.from(op.text)))
     Ok(())
 }
@@ -1209,7 +1308,7 @@ fn same_insert(t: Text, op: Insert, n: u64) -> bool {
         match find(t, make_id(op.id.site, c)) {
             None => return false,
             Some((r, k)) => {
-                let y = run_at(t.runs, r)
+                let y = run(t, r)
                 if !same(elem_left(y, k), expect) || !same(y.right, op.right) {
                     return false
                 }
@@ -1242,7 +1341,7 @@ fn apply_delete(mut t: Text, mut out: List[Edit], op: Delete) -> Result[(), Appl
             match find(t, make_id(s.id.site, c)) {
                 None => return Error(Missing(make_id(s.id.site, c))),
                 Some((r, k)) => {
-                    c += order.min(run_at(t.runs, r).ids - k, end - c)
+                    c += order.min(run(t, r).ids - k, end - c)
                 },
             }
         }
@@ -1253,10 +1352,11 @@ fn apply_delete(mut t: Text, mut out: List[Edit], op: Delete) -> Result[(), Appl
         let mut c = widen(s.id.counter)
         while c < end {
             let (r, k) = option.unwrap(find(t, make_id(s.id.site, c)))
-            let y = run_at(t.runs, r)
+            let y = run(t, r)
             let m = order.min(y.ids - k, end - c)
             if y.flags & DEAD == 0 {
-                let (at, at16, n16) = kill(mut t, r, k, k + m)
+                let c = before(t, r)
+                let (at, at16, n16) = kill(mut t, r, k, k + m, c)
                 push_deleted(mut out, base, at, at16, m, n16)
             }
             c += m
@@ -1364,15 +1464,31 @@ pub fn read(t: Text, mut out: String, from: u64, to: u64) -> bool {
     if from > to || to > len(t) {
         return false
     }
-    let lo = byte_of(t, from)
-    let hi = byte_of(t, to)
-    match string.view_utf8(list.slice(t.text, lo, hi)) {
-        Some(s) => {
-            string.push(mut out, s)
-            true
-        },
-        None => false,
+    if from == to {
+        return true
     }
+    let (p0, lo) = byte_of(t, from)
+    let (p1, hi) = byte_of(t, to)
+    let mut p = p0
+    while p <= p1 {
+        let h = widen(t.order[p])
+        let a = if p == p0 {
+            lo
+        } else {
+            0
+        }
+        let b = if p == p1 {
+            hi
+        } else {
+            list.len(t.texts[h])
+        }
+        match string.view_utf8(list.slice(t.texts[h], a, b)) {
+            Some(s) => string.push(mut out, s),
+            None => return false,
+        }
+        p += 1
+    }
+    true
 }
 
 pub fn spans(t: Text, mut out: List[Span]) {
@@ -1437,13 +1553,13 @@ pub fn ids(t: Text, mut out: List[IdSpan], from: u64, to: u64) -> bool {
     let mut k = k0
     let mut remaining = to - from
     while remaining > 0 {
-        let y = run_at(t.runs, r)
+        let y = run(t, r)
         if y.flags & DEAD == 0 {
             let m = order.min(y.ids - k, remaining)
             push_span(mut out, y.site, y.counter + k, m)
             remaining -= m
         }
-        r += 1
+        r = next(t, r)
         k = 0
     }
     true
@@ -1457,8 +1573,8 @@ pub fn to16(t: Text, at: u64) -> Option[u64] {
     if at == total {
         return Some(len16(t))
     }
-    let (_r, k, c) = seek(t, at)
-    let (_b, u) = walk(t.text, c.octets, k)
+    let (r, k, c) = seek(t, at)
+    let (_b, u) = offset(t, r, c.octets, k)
     Some(c.units + u)
 }
 
@@ -1470,27 +1586,21 @@ pub fn from16(t: Text, at16: u64) -> Result[u64, EditError] {
     if at16 == total16 {
         return Ok(len(t))
     }
-    let nb = list.len(t.sums) / SUM
-    let mut lo: u64 = 0
-    let mut hi = nb
-    while hi - lo > 1 {
-        let mid = (lo + hi) / 2
-        if sum_at(t, mid).units <= at16 {
-            lo = mid
-        } else {
-            hi = mid
-        }
-    }
-    let mut c = sum_at(t, lo)
-    let mut r = lo * BLOCK
+    let (p, sum) = descend(t, at16, 0)
+    let text = t.texts[widen(t.order[p])]
+    let mut c = Cum(scalars: sum / ROW, units: sum % ROW, octets: 0)
+    let mut r = p * LEAF
     loop {
-        let y = run_at(t.runs, r)
+        let y = run(t, r)
         if y.flags & DEAD == 0 && c.units + y.units > at16 {
+            if y.octets == y.ids {
+                return Ok(c.scalars + at16 - c.units)
+            }
             let mut at = c.octets
             let mut u = c.units
             let mut s = c.scalars
             while u < at16 {
-                let w = width(t.text[at])
+                let w = width(text[at])
                 at += w
                 u += if w == 4 {
                     2
@@ -1514,7 +1624,7 @@ pub fn locate(t: Text, x: Id) -> Presence {
         None => Absent,
         Some((r, k)) => {
             let c = before(t, r)
-            if run_at(t.runs, r).flags & DEAD == 0 {
+            if run(t, r).flags & DEAD == 0 {
                 Live(c.scalars + k)
             } else {
                 Dead(c.scalars)
@@ -1540,14 +1650,14 @@ pub fn anchor(t: Text, at: u64, expand_toward: Expand) -> Option[Anchor] {
             return Some(Start)
         }
         let (r, k, _c) = seek(t, at - 1)
-        let y = run_at(t.runs, r)
+        let y = run(t, r)
         return Some(After(make_id(y.site, y.counter + k)))
     }
     if at == total {
         return Some(End)
     }
     let (r, k, _c) = seek(t, at)
-    let y = run_at(t.runs, r)
+    let y = run(t, r)
     Some(Before(make_id(y.site, y.counter + k)))
 }
 
@@ -1589,13 +1699,13 @@ pub fn reanchor(t: Text, a: Anchor) -> Anchor {
         End => End,
         After(x) => match find(t, x) {
             Some((r, _k)) => {
-                if run_at(t.runs, r).flags & DEAD == 0 {
+                if run(t, r).flags & DEAD == 0 {
                     return After(x)
                 }
                 let mut q = r
                 while q > 0 {
-                    q -= 1
-                    let y = run_at(t.runs, q)
+                    q = prev(t, q)
+                    let y = run(t, q)
                     if y.flags & DEAD == 0 {
                         return After(make_id(y.site, y.counter + y.ids - 1))
                     }
@@ -1606,16 +1716,16 @@ pub fn reanchor(t: Text, a: Anchor) -> Anchor {
         },
         Before(x) => match find(t, x) {
             Some((r, _k)) => {
-                if run_at(t.runs, r).flags & DEAD == 0 {
+                if run(t, r).flags & DEAD == 0 {
                     return Before(x)
                 }
-                let nr = run_count(t)
-                let mut q = r + 1
-                while q < nr {
-                    if run_at(t.runs, q).flags & DEAD == 0 {
+                let end = stop(t)
+                let mut q = next(t, r)
+                while q < end {
+                    if run(t, q).flags & DEAD == 0 {
                         return Before(first_id(t, q))
                     }
-                    q += 1
+                    q = next(t, q)
                 }
                 End
             },
@@ -1625,7 +1735,7 @@ pub fn reanchor(t: Text, a: Anchor) -> Anchor {
 }
 
 pub fn head(t: Text) -> Anchor {
-    if run_count(t) == 0 {
+    if stop(t) == 0 {
         End
     } else {
         Before(first_id(t, 0))
@@ -1633,11 +1743,11 @@ pub fn head(t: Text) -> Anchor {
 }
 
 pub fn tail(t: Text) -> Anchor {
-    let nr = run_count(t)
-    if nr == 0 {
+    let end = stop(t)
+    if end == 0 {
         Start
     } else {
-        let y = run_at(t.runs, nr - 1)
+        let y = run(t, prev(t, end))
         After(make_id(y.site, y.counter + y.ids - 1))
     }
 }
@@ -1645,7 +1755,7 @@ pub fn tail(t: Text) -> Anchor {
 // The live elements before element k of run r; a dead run's elements count for nothing.
 fn live_before(t: Text, r: u64, k: u64) -> u64 {
     let c = before(t, r)
-    if run_at(t.runs, r).flags & DEAD == 0 {
+    if run(t, r).flags & DEAD == 0 {
         c.scalars + k
     } else {
         c.scalars
@@ -1760,8 +1870,8 @@ fn ask(t: Text, mut asks: List[u64], r0: u64, r1: u64, a: Anchor, starts: bool) 
                 let mut j = k + 1
                 let mut q = r0
                 while q < r {
-                    j += run_at(t.runs, q).ids
-                    q += 1
+                    j += run(t, q).ids
+                    q = next(t, q)
                 }
                 list.push(mut asks, j * 4 + side)
             },
@@ -2448,18 +2558,18 @@ pub fn compact(mut t: Text, at_epoch: u64) -> Result[(), StructureError] {
         }
         i += 1
     }
-    let nr = run_count(t)
+    let end = stop(t)
     let mut live: Bytes = list.new()
     let mut r: u64 = 0
-    while r < nr {
-        let y = run_at(t.runs, r)
+    while r < end {
+        let y = run(t, r)
         if y.flags & DEAD == 0 {
             put_run(mut live, y)
         }
-        r += 1
+        r = next(t, r)
     }
-    t.runs = settled(live)
-    reindex(mut t)
+    let text = flat_text(t)
+    let _ = rebuild(mut t, settled(live), text)
     t.marks = canonical(t, column(raw), true, true)
     t.epoch = at_epoch
     Ok(())
@@ -2474,14 +2584,14 @@ pub fn split(
     if left_epoch <= t.epoch || right_epoch <= t.epoch || left_epoch == right_epoch {
         return Error(Epoch)
     }
-    let nr = run_count(t)
+    let end = stop(t)
     // (r, k) is the first element of the right part.
     let mut r: u64 = 0
     let mut k: u64 = 0
     match at {
         Start => {},
         End => {
-            r = nr
+            r = end
         },
         Before(x) => match find(t, x) {
             Some((r0, k0)) => {
@@ -2543,21 +2653,24 @@ pub fn split(
         }
         i += 1
     }
-    let c = before(t, r)
-    let mut octets = c.octets
-    let mut lruns: Bytes = clone(list.slice(t.runs, 0, r * RUN))
+    let flat = flatten(t)
+    let mut at: u64 = 0
+    let mut octets: u64 = 0
+    let mut p: u64 = 0
+    while p < list.len(t.order) && p < r / LEAF {
+        let h = widen(t.order[p])
+        at += widen(t.counts[h])
+        octets += list.len(t.texts[h])
+        p += 1
+    }
+    at += r % LEAF
+    octets += before(t, r).octets
+    let mut lruns: Bytes = clone(list.slice(flat.runs, 0, at * RUN))
     let mut rruns: Bytes = list.new()
-    let mut next = r
-    if r < nr && k > 0 {
-        let y = run_at(t.runs, r)
+    if r < end && k > 0 {
+        let y = run(t, r)
         if k < y.ids {
-            let mut kb: u64 = 0
-            let mut ku: u64 = 0
-            if y.flags & DEAD == 0 {
-                let (wb, wu) = walk(t.text, c.octets, k)
-                kb = wb
-                ku = wu
-            }
+            let (kb, ku) = offset(t, r, before(t, r).octets, k)
             put_run(mut lruns, piece(y, 0, k, kb, ku))
             put_run(mut rruns, piece(y, k, y.ids, y.octets - kb, y.units - ku))
             octets += kb
@@ -2565,23 +2678,15 @@ pub fn split(
             put_run(mut lruns, y)
             octets += y.octets
         }
-        next = r + 1
+        at += 1
     }
-    list.append(mut rruns, list.slice(t.runs, next * RUN, nr * RUN))
-    let mut right = Text(
-        epoch: right_epoch,
-        clock: t.clock,
-        runs: settled(rruns),
-        text: clone(list.slice(t.text, octets, list.len(t.text))),
-        index: list.new(),
-        sums: list.new(),
-        marks: list.new(),
-    )
-    reindex(mut right)
+    list.append(mut rruns, list.slice(flat.runs, at * RUN, list.len(flat.runs)))
+    let mut right = new(right_epoch)
+    right.clock = t.clock
+    let size = list.len(flat.text)
+    let _ = rebuild(mut right, settled(rruns), list.slice(flat.text, octets, size))
     right.marks = canonical(right, column(rp), false, false)
-    t.runs = settled(lruns)
-    list.truncate(mut t.text, octets)
-    reindex(mut t)
+    let _ = rebuild(mut t, settled(lruns), list.slice(flat.text, 0, octets))
     t.marks = canonical(t, column(lp), false, false)
     t.epoch = left_epoch
     Ok(right)
@@ -2591,10 +2696,10 @@ pub fn join(mut t: Text, take right: Text, at_epoch: u64) -> Result[(), Structur
     if at_epoch <= t.epoch || at_epoch <= right.epoch {
         return Error(Epoch)
     }
-    let nrr = run_count(right)
+    let end = stop(right)
     let mut r: u64 = 0
-    while r < nrr {
-        let y = run_at(right.runs, r)
+    while r < end {
+        let y = run(right, r)
         if present_any(t, y.site, y.counter, y.ids) {
             let mut k: u64 = 0
             while k < y.ids {
@@ -2605,7 +2710,7 @@ pub fn join(mut t: Text, take right: Text, at_epoch: u64) -> Result[(), Structur
                 k += 1
             }
         }
-        r += 1
+        r = next(right, r)
     }
     let hd = head(right)
     let tl = tail(t)
@@ -2692,11 +2797,11 @@ pub fn join(mut t: Text, take right: Text, at_epoch: u64) -> Result[(), Structur
         }
         j += 1
     }
-    let mut runs: Bytes = clone(t.runs)
-    list.append(mut runs, right.runs)
-    t.runs = settled(runs)
-    list.append(mut t.text, right.text)
-    reindex(mut t)
+    let mut whole = flatten(t)
+    let more = flatten(right)
+    list.append(mut whole.runs, more.runs)
+    list.append(mut whole.text, more.text)
+    let _ = rebuild(mut t, settled(whole.runs), whole.text)
     if right.clock > t.clock {
         t.clock = right.clock
     }
@@ -2921,11 +3026,11 @@ fn held_left(t: Text, from: Text, r0: u64, k0: u64) -> Option[Id] {
             if r == 0 {
                 return None
             }
-            r -= 1
-            k = run_at(from.runs, r).ids
+            r = prev(from, r)
+            k = run(from, r).ids
         }
         k -= 1
-        let y = run_at(from.runs, r)
+        let y = run(from, r)
         let x = make_id(y.site, y.counter + k)
         if find(t, x) != None {
             return Some(x)
@@ -2935,11 +3040,11 @@ fn held_left(t: Text, from: Text, r0: u64, k0: u64) -> Option[Id] {
 
 // The nearest element after element k of run r of `from` that `t` holds.
 fn held_right(t: Text, from: Text, r0: u64, k0: u64) -> Option[Id] {
-    let nr = run_count(from)
+    let end = stop(from)
     let mut r = r0
     let mut k = k0 + 1
-    while r < nr {
-        let y = run_at(from.runs, r)
+    while r < end {
+        let y = run(from, r)
         while k < y.ids {
             let x = make_id(y.site, y.counter + k)
             if find(t, x) != None {
@@ -2947,14 +3052,14 @@ fn held_right(t: Text, from: Text, r0: u64, k0: u64) -> Option[Id] {
             }
             k += 1
         }
-        r += 1
+        r = next(from, r)
         k = 0
     }
     None
 }
 
 fn first_element(t: Text) -> Option[Id] {
-    if run_count(t) == 0 {
+    if stop(t) == 0 {
         None
     } else {
         Some(first_id(t, 0))
@@ -2964,11 +3069,11 @@ fn first_element(t: Text) -> Option[Id] {
 // The element after `x` in the full sequence.
 fn successor(t: Text, x: Id) -> Option[Id] {
     let (r, k) = option.unwrap(find(t, x))
-    let y = run_at(t.runs, r)
+    let y = run(t, r)
     if k + 1 < y.ids {
         Some(make_id(y.site, y.counter + k + 1))
-    } else if r + 1 < run_count(t) {
-        Some(first_id(t, r + 1))
+    } else if next(t, r) < stop(t) {
+        Some(first_id(t, next(t, r)))
     } else {
         None
     }
@@ -3005,46 +3110,130 @@ fn settled(runs: Bytes) -> Bytes {
     normalize(out)
 }
 
-// `index` and `sums` from `runs`.
-fn reindex(mut t: Text) {
-    let nr = run_count(t)
-    let mut keys: List[(u32, u64, u64, u64)] = list.new()
-    let mut sums: Bytes = list.new()
-    let mut c = Cum(scalars: 0, units: 0, octets: 0)
+// Lays out the runs and the text of a whole `Text`; false when two runs share an ID.
+fn rebuild(mut t: Text, runs: Bytes, text: Bytes) -> bool {
+    t.scalars = 0
+    t.units = 0
+    t.runs = list.new()
+    t.counts = list.new()
+    t.texts = list.new()
+    t.order = list.new()
+    t.places = list.new()
+    t.sums = list.new()
+    let nr = list.len(runs) / RUN
+    let mut held: List[(u64, u64, u64)] = list.new()
+    let mut here: Bytes = list.new()
+    let mut n: u64 = 0
+    let mut from: u64 = 0
+    let mut at: u64 = 0
+    let mut sum: u64 = 0
     let mut r: u64 = 0
     while r < nr {
-        if r % BLOCK == 0 {
-            push_word(mut sums, c.scalars)
-            push_word(mut sums, c.units)
-            push_word(mut sums, c.octets)
+        let y = run_at(runs, r)
+        let mut k: u64 = 0
+        let mut octets = y.octets
+        let mut units = y.units
+        while k < y.ids {
+            let mut m = y.ids - k
+            let mut kb = octets
+            let mut ku = units
+            if y.flags & DEAD == 0 && m > LONGEST {
+                m = LONGEST
+                let (wb, wu) = if y.octets == y.ids {
+                    (m, m)
+                } else {
+                    walk(text, at, m)
+                }
+                kb = wb
+                ku = wu
+            }
+            if n == FILL || (n > 0 && at + kb - from > LEAF_TEXT) {
+                put_leaf(mut t, mut here, list.slice(text, from, at), sum)
+                n = 0
+                from = at
+                sum = 0
+            }
+            let mut x = piece(y, k, k + m, kb, ku)
+            put_run(mut here, x)
+            hold(mut held, key_of(y.site, y.counter + k), m, list.len(t.counts))
+            n += 1
+            at += kb
+            sum += weight(x)
+            octets -= kb
+            units -= ku
+            k += m
         }
-        let y = run_at(t.runs, r)
-        list.push(mut keys, (y.site, y.counter, y.ids, r))
-        c = plus(c, y)
         r += 1
     }
-    list.sort(
-        mut keys,
-        fn(a: (u32, u64, u64, u64), b: (u32, u64, u64, u64)) -> Order {
-            if a < b {
-                Less
-            } else if a > b {
-                Greater
-            } else {
-                Equal
-            }
-        },
-    )
-    let mut index: Bytes = list.new()
-    for key in keys {
-        let (site, counter, count, ord) = key
-        list.put_word_le(mut index, site)
-        push_word(mut index, counter)
-        push_word(mut index, count)
-        push_word(mut index, ord)
+    if n > 0 {
+        put_leaf(mut t, mut here, list.slice(text, from, at), sum)
     }
-    t.index = index
-    t.sums = take sums
+    let whole = roll(mut t.sums)
+    t.scalars = whole / ROW
+    t.units = whole % ROW
+    match index_of(mut held) {
+        Some(take index) => {
+            t.index = index
+            true
+        },
+        None => false,
+    }
+}
+
+// Adds a leaf after the last, taking its records out of `here`. `sums` holds plain weights
+// until `roll`.
+fn put_leaf(mut t: Text, mut here: Bytes, text: Bytes, sum: u64) {
+    let h: u32 = int.narrow(list.len(t.counts))
+    let n = list.len(here) / RUN
+    list.append(mut t.runs, here)
+    list.fill(mut t.runs, (LEAF - n) * RUN, 0)
+    list.push(mut t.counts, int.narrow(n))
+    list.push(mut t.texts, clone(text))
+    list.push(mut t.order, h)
+    list.push(mut t.places, h)
+    list.push(mut t.sums, sum)
+    list.clear(mut here)
+}
+
+// Appends n IDs in leaf h, as part of the last record when they follow on from it.
+fn hold(mut held: List[(u64, u64, u64)], key: u64, n: u64, h: u64) {
+    let last = list.len(held)
+    if last > 0 {
+        let (k0, n0, h0) = held[last - 1]
+        if k0 + n0 == key && h0 == h {
+            let _ = list.set(mut held, last - 1, (k0, n0 + n, h))
+            return
+        }
+    }
+    list.push(mut held, (key, n, h))
+}
+
+// The index of `held`, or None when two records share an ID.
+fn index_of(mut held: List[(u64, u64, u64)]) -> Option[Index] {
+    let by_key = fn(a: (u64, u64, u64), b: (u64, u64, u64)) -> Order {
+        let (x, _, _) = a
+        let (y, _, _) = b
+        order.compare(x, y)
+    }
+    list.sort(mut held, by_key)
+    let mut ix = empty_index()
+    let mut end: u64 = 0
+    let mut n: u64 = 0
+    for rec in held {
+        let (key, count, h) = rec
+        if key < end {
+            return None
+        }
+        end = key + count
+        if n % PAGE_FILL == 0 {
+            open_page(mut ix, n / PAGE_FILL, key)
+        }
+        let q = n / PAGE_FILL
+        put_rec(mut ix, q, n % PAGE_FILL, key, count, h)
+        let _ = list.set(mut ix.counts, q, int.narrow(n % PAGE_FILL + 1))
+        n += 1
+    }
+    Some(ix)
 }
 
 // The `marks` column for the pieces of `raw`, a column in any order whose anchors name
@@ -3274,92 +3463,101 @@ fn shadowed(raw: Bytes, kept: List[Piece], from: List[u64], to: List[u64]) -> Li
 
 // ---- Verification ------------------------------------------------------------------------
 pub fn verify(t: Text) -> bool {
-    if list.len(t.runs) % RUN != 0 || list.len(t.index) % IDX != 0 || list.len(t.sums) % SUM != 0 {
+    let nl = list.len(t.order)
+    if list.len(t.counts) != nl
+        || list.len(t.texts) != nl
+        || list.len(t.places) != nl
+        || list.len(t.sums) != nl
+        || list.len(t.runs) != nl * LEAF * RUN {
         return false
     }
-    let nr = run_count(t)
-    if list.len(t.index) / IDX != nr || list.len(t.sums) / SUM != (nr + BLOCK - 1) / BLOCK {
-        return false
-    }
-    if !string.is_utf8(t.text) {
-        return false
-    }
-    let limit = list.len(t.text)
-    let mut c = Cum(scalars: 0, units: 0, octets: 0)
-    let mut r: u64 = 0
-    while r < nr {
-        if r % BLOCK == 0 {
-            let s = sum_at(t, r / BLOCK)
-            if s.scalars != c.scalars || s.units != c.units || s.octets != c.octets {
-                return false
-            }
-        }
-        let y = run_at(t.runs, r)
-        if y.ids == 0 || y.site == NO_SITE || y.counter + y.ids > LAST_COUNTER || y.flags > 3 {
+    let mut keys: List[(u64, u64)] = list.new()
+    let mut total: u64 = 0
+    let mut p: u64 = 0
+    while p < nl {
+        let h = widen(t.order[p])
+        if h >= nl || widen(t.places[h]) != p || ahead(t.sums, p) != total {
             return false
         }
-        if !origin_ok(t.runs, r * RUN + 24) || !origin_ok(t.runs, r * RUN + 32) {
+        let n = widen(t.counts[h])
+        let text = t.texts[h]
+        if n == 0 || n > FULL || list.len(text) > LEAF_TEXT || !string.is_utf8(text) {
             return false
         }
-        if y.flags & SETTLED != 0 && (!same(y.left, None) || !same(y.right, None)) {
-            return false
-        }
-        if y.flags & DEAD != 0 {
-            if y.octets != 0 || y.units != 0 {
+        let mut octets: u64 = 0
+        let mut i: u64 = 0
+        while i < n {
+            let at = (h * LEAF + i) * RUN
+            let y = run_at(t.runs, h * LEAF + i)
+            if y.ids == 0
+                || y.site == NO_SITE
+                || y.counter + y.ids > LAST_COUNTER
+                || y.flags > 3
+                || !origin_ok(t.runs, at + 24)
+                || !origin_ok(t.runs, at + 32) {
                 return false
             }
-        } else {
-            if c.octets + y.octets > limit {
+            if y.flags & SETTLED != 0 && (!same(y.left, None) || !same(y.right, None)) {
                 return false
             }
-            let mut at = c.octets
-            let mut u: u64 = 0
-            let mut s: u64 = 0
-            while at < c.octets + y.octets {
-                let w = width(t.text[at])
-                at += w
-                u += if w == 4 {
-                    2
-                } else {
-                    1
+            if y.flags & DEAD != 0 {
+                if y.octets != 0 || y.units != 0 {
+                    return false
                 }
-                s += 1
+            } else {
+                if y.ids > LONGEST || octets + y.octets > list.len(text) {
+                    return false
+                }
+                let c = measure(list.slice(text, octets, octets + y.octets))
+                if c.scalars != y.ids || c.units != y.units || !starts_scalar(text, octets) {
+                    return false
+                }
             }
-            if at != c.octets + y.octets || s != y.ids || u != y.units {
-                return false
+            // The index has these IDs in this leaf.
+            let key = key_of(y.site, y.counter)
+            let mut k: u64 = 0
+            while k < y.ids {
+                match holder(t.index, key + k) {
+                    Some((h0, left)) => {
+                        if h0 != h {
+                            return false
+                        }
+                        k += left
+                    },
+                    None => return false,
+                }
             }
+            list.push(mut keys, (key, y.ids))
+            octets += y.octets
+            total += weight(y)
+            i += 1
         }
-        if r > 0 && mergeable(run_at(t.runs, r - 1), y) {
+        if octets != list.len(text) {
             return false
         }
-        c = plus(c, y)
-        r += 1
+        p += 1
     }
-    if c.octets != limit {
+    if total != t.scalars * ROW + t.units {
         return false
     }
-    let mut i: u64 = 0
-    while i < nr {
-        let at = i * IDX
-        let site: u32 = list.word_le(t.index, at)
-        let counter = word(t.index, at + 4)
-        let n = word(t.index, at + 8)
-        let ord = word(t.index, at + 12)
-        if ord >= nr {
+    list.sort_ordered(mut keys)
+    let mut ids: u64 = 0
+    let mut end: u64 = 0
+    for x in keys {
+        let (key, n) = x
+        if key < end {
             return false
         }
-        let y = run_at(t.runs, ord)
-        if y.site != site || y.counter != counter || y.ids != n {
-            return false
-        }
-        i += 1
+        end = key + n
+        ids += n
     }
-    if !disjoint(t.index) {
+    if index_ids(t.index) != Some(ids) {
         return false
     }
-    r = 0
-    while r < nr {
-        let y = run_at(t.runs, r)
+    let end = stop(t)
+    let mut r: u64 = 0
+    while r < end {
+        let y = run(t, r)
         if y.flags & SETTLED == 0 {
             match y.left {
                 Some(l) => match find(t, l) {
@@ -3380,24 +3578,45 @@ pub fn verify(t: Text) -> bool {
                 None => {},
             }
         }
-        r += 1
+        r = next(t, r)
     }
     marks_ok(t)
 }
 
-// Whether the records of `index` ascend and no two share an ID.
-fn disjoint(index: Bytes) -> bool {
-    let mut at = IDX
-    while at < list.len(index) {
-        let ps: u32 = list.word_le(index, at - IDX)
-        let site: u32 = list.word_le(index, at)
-        if ps > site
-            || (ps == site && word(index, at - 12) + word(index, at - 8) > word(index, at + 4)) {
-            return false
-        }
-        at += IDX
+fn starts_scalar(text: Bytes, at: u64) -> bool {
+    at == list.len(text) || text[at] < 0x80 || text[at] >= 0xC0
+}
+
+// The IDs an index holds, or None when its records or pages are out of order.
+fn index_ids(ix: Index) -> Option[u64] {
+    let np = list.len(ix.order)
+    if list.len(ix.firsts) != np
+        || list.len(ix.counts) != np
+        || list.len(ix.records) != np * PAGE * IDX {
+        return None
     }
-    true
+    let mut ids: u64 = 0
+    let mut end: u64 = 0
+    let mut q: u64 = 0
+    while q < np {
+        let n = widen(ix.counts[widen(ix.order[q])])
+        if n == 0 || n > PAGE || long(ix.records, rec_at(ix, q, 0)) != ix.firsts[q] {
+            return None
+        }
+        let mut i: u64 = 0
+        while i < n {
+            let at = rec_at(ix, q, i)
+            let key = long(ix.records, at)
+            if key < end {
+                return None
+            }
+            end = key + word(ix.records, at + 8)
+            ids += word(ix.records, at + 8)
+            i += 1
+        }
+        q += 1
+    }
+    Some(ids)
 }
 
 // An origin word pair is an ID, or the absent marker (reserved site, counter zero).
@@ -3409,8 +3628,7 @@ fn origin_ok(runs: Bytes, at: u64) -> bool {
 // ---- Placement ---------------------------------------------------------------------------
 // The Fugue order rule over the elements strictly between the origins (README "Order").
 fn place(t: Text, site: u32, left: Option[Id], right: Option[Id]) -> (u64, u64) {
-    let nr = run_count(t)
-    let stop = slot(nr, 0)
+    let last = slot(stop(t), 0)
     let mut r: u64 = 0
     let mut k: u64 = 0
     let mut lk: u64 = 0
@@ -3418,16 +3636,16 @@ fn place(t: Text, site: u32, left: Option[Id], right: Option[Id]) -> (u64, u64) 
         Some(l) => {
             let (lr, lo) = option.unwrap(find(t, l))
             lk = slot(lr, lo)
-            if lo + 1 < run_at(t.runs, lr).ids {
+            if lo + 1 < run(t, lr).ids {
                 r = lr
                 k = lo + 1
             } else {
-                r = lr + 1
+                r = next(t, lr)
             }
         },
         None => {},
     }
-    let mut end = stop
+    let mut end = last
     match right {
         Some(rid) => {
             let (rr, ro) = option.unwrap(find(t, rid))
@@ -3435,17 +3653,17 @@ fn place(t: Text, site: u32, left: Option[Id], right: Option[Id]) -> (u64, u64) 
         },
         None => {},
     }
-    let mine = right_parent(t, left, right, stop)
+    let mine = right_parent(t, left, right, last)
     let mut dest = (r, k)
     let mut scanning = false
     while slot(r, k) < end {
-        let y = run_at(t.runs, r)
+        let y = run(t, r)
         let ol = slot_of(t, elem_left(y, k))
         if ol < lk {
             break
         }
         if ol == lk {
-            let theirs = right_parent(t, elem_left(y, k), y.right, stop)
+            let theirs = right_parent(t, elem_left(y, k), y.right, last)
             if theirs == mine && site < y.site {
                 break
             }
@@ -3456,7 +3674,7 @@ fn place(t: Text, site: u32, left: Option[Id], right: Option[Id]) -> (u64, u64) 
         if end < slot(r + 1, 0) {
             k = end % ROW
         } else {
-            r += 1
+            r = next(t, r)
             k = 0
         }
         if !scanning {
@@ -3473,7 +3691,7 @@ fn right_parent(t: Text, left: Option[Id], right: Option[Id], stop: u64) -> u64 
         Some(rid) => match find(t, rid) {
             None => stop,
             Some((r, k)) => {
-                let y = run_at(t.runs, r)
+                let y = run(t, r)
                 if y.flags & SETTLED == 0 && same(elem_left(y, k), left) {
                     slot(r, k)
                 } else {
@@ -3499,74 +3717,136 @@ fn slot_of(t: Text, x: Option[Id]) -> u64 {
 }
 
 // ---- Run surgery -------------------------------------------------------------------------
-// Inserts run `x` before element `k` of run `r`; returns its visible index and UTF-16 index.
-fn put_insert(mut t: Text, r: u64, k: u64, x: Run, b: Bytes) -> (u64, u64) {
-    let nr = run_count(t)
-    let c = before(t, r)
-    let mut fresh: Bytes = list.new()
-    let mut lo = r
-    if r > 0 {
-        lo = r - 1
-        put_run(mut fresh, run_at(t.runs, r - 1))
+// Inserts live run `x` before element k of the run at place r, which may be the end of a leaf;
+// `c` is the totals before r. Returns its visible index and UTF-16 index.
+fn put_insert(mut t: Text, r: u64, k: u64, c: Cum, x: Run, b: Bytes) -> (u64, u64) {
+    if list.len(t.order) == 0 {
+        open_leaf(mut t, 0)
     }
-    let mut hi = r
-    let mut kb: u64 = 0
-    let mut ku: u64 = 0
-    let mut seen: u64 = 0
+    let mut at = r
+    let mut octets = c.octets
+    let mut scalars = c.scalars
+    let mut units = c.units
     if k > 0 {
-        let y = run_at(t.runs, r)
+        let y = run(t, r)
+        let (kb, ku) = offset(t, r, octets, k)
+        make_room(mut t, mut at, mut octets, 2, order.min(list.len(b), LONGEST * 4), true)
+        divide_run(mut t, at, y, k, kb, ku)
+        at += 1
+        octets += kb
+        units += ku
         if y.flags & DEAD == 0 {
-            let (wb, wu) = walk(t.text, c.octets, k)
-            kb = wb
-            ku = wu
-            seen = k
+            scalars += k
         }
-        put_run(mut fresh, piece(y, 0, k, kb, ku))
-        put_run(mut fresh, x)
-        put_run(mut fresh, piece(y, k, y.ids, y.octets - kb, y.units - ku))
-        hi = r + 1
-    } else {
-        put_run(mut fresh, x)
-        if r < nr {
-            put_run(mut fresh, run_at(t.runs, r))
-            hi = r + 1
-        }
+    } else if r > 0 && r % LEAF == 0 {
+        // The end of the leaf before, where a typed run may go on.
+        at = prev(t, r) + 1
+        octets = list.len(t.texts[widen(t.order[at / LEAF])])
     }
-    splice(mut t.text, c.octets + kb, 0, b)
-    replace(mut t, lo, hi, normalize(fresh))
-    (c.scalars + seen, c.units + ku)
+    if x.ids <= LONGEST {
+        put_piece(mut t, mut at, mut octets, x, b)
+        return (scalars, units)
+    }
+    let mut done: u64 = 0
+    let mut from: u64 = 0
+    while done < x.ids {
+        let m = order.min(x.ids - done, LONGEST)
+        let (wb, wu) = walk(b, from, m)
+        let y = piece(x, done, done + m, wb, wu)
+        put_piece(mut t, mut at, mut octets, y, list.slice(b, from, from + wb))
+        done += m
+        from += wb
+    }
+    (scalars, units)
 }
 
-// Kills elements k0..k1 of live run r; returns their visible index, UTF-16 index and units.
-fn kill(mut t: Text, r: u64, k0: u64, k1: u64) -> (u64, u64, u64) {
-    let nr = run_count(t)
-    let c = before(t, r)
-    let y = run_at(t.runs, r)
-    let (b0, u0) = walk(t.text, c.octets, k0)
-    let (b1, u1) = walk(t.text, c.octets + b0, k1 - k0)
+// Inserts live run `x`, of at most LONGEST scalars, at place `at` with `octets` of its leaf's
+// text before it, and moves both past it. It goes on from the run before when it can.
+fn put_piece(mut t: Text, mut at: u64, mut octets: u64, x: Run, b: Bytes) {
+    let n = list.len(b)
+    if at % LEAF > 0 {
+        let p = at / LEAF
+        let h = widen(t.order[p])
+        let j = h * LEAF + at % LEAF - 1
+        let y = run_at(t.runs, j)
+        if y.ids + x.ids <= LONGEST && list.len(t.texts[h]) + n <= LEAF_TEXT && mergeable(y, x) {
+            put_word(mut t.runs, j * RUN + 8, y.ids + x.ids)
+            put_word(mut t.runs, j * RUN + 12, y.units + x.units)
+            put_word(mut t.runs, j * RUN + 16, y.octets + x.octets)
+            splice(mut t.texts[h], octets, 0, b)
+            index_add(mut t.index, key_of(x.site, x.counter), x.ids, h)
+            tally(mut t, p, x)
+            octets += n
+            return
+        }
+    }
+    make_room(mut t, mut at, mut octets, 1, n, false)
+    let p = at / LEAF
+    let h = widen(t.order[p])
+    let mut rec: Bytes = list.new()
+    put_run(mut rec, x)
+    put_records(mut t, h, at % LEAF, 0, rec)
+    splice(mut t.texts[h], octets, 0, b)
+    index_add(mut t.index, key_of(x.site, x.counter), x.ids, h)
+    tally(mut t, p, x)
+    at += 1
+    octets += n
+}
+
+// Divides run y at place r before its element k > 0, which has kb octets and ku units before
+// it. Its leaf has room.
+fn divide_run(mut t: Text, r: u64, y: Run, k: u64, kb: u64, ku: u64) {
     let mut fresh: Bytes = list.new()
-    let mut lo = r
-    if r > 0 {
-        lo = r - 1
-        put_run(mut fresh, run_at(t.runs, r - 1))
-    }
-    if k0 > 0 {
-        put_run(mut fresh, piece(y, 0, k0, b0, u0))
-    }
+    put_run(mut fresh, piece(y, 0, k, kb, ku))
+    put_run(mut fresh, piece(y, k, y.ids, y.octets - kb, y.units - ku))
+    put_records(mut t, widen(t.order[r / LEAF]), r % LEAF, 1, fresh)
+}
+
+// Kills elements k0..k1 of the live run at place r, `c` being the totals before it; returns
+// their visible index, UTF-16 index and units. The dead join dead neighbours in their leaf.
+fn kill(mut t: Text, r: u64, k0: u64, k1: u64, c: Cum) -> (u64, u64, u64) {
+    let y = run(t, r)
+    let (b0, u0) = offset(t, r, c.octets, k0)
+    let (b1, u1) = offset(t, r, c.octets, k1)
+    let mut at = r
+    let mut octets = c.octets
+    make_room(mut t, mut at, mut octets, 2, 0, true)
+    let p = at / LEAF
+    let h = widen(t.order[p])
+    let mut lo = at % LEAF
+    let mut hi = lo + 1
     let mut gone = piece(y, k0, k1, 0, 0)
     gone.flags = y.flags | DEAD
-    put_run(mut fresh, gone)
+    let mut fresh: Bytes = list.new()
+    if k0 > 0 {
+        put_run(mut fresh, piece(y, 0, k0, b0, u0))
+    } else if lo > 0 {
+        let a = run_at(t.runs, h * LEAF + lo - 1)
+        if mergeable(a, gone) {
+            gone = joined(a, gone)
+            lo -= 1
+        }
+    }
     if k1 < y.ids {
-        put_run(mut fresh, piece(y, k1, y.ids, y.octets - b0 - b1, y.units - u0 - u1))
+        put_run(mut fresh, gone)
+        put_run(mut fresh, piece(y, k1, y.ids, y.octets - b1, y.units - u1))
+    } else {
+        if hi < widen(t.counts[h]) {
+            let a = run_at(t.runs, h * LEAF + hi)
+            if mergeable(gone, a) {
+                gone = joined(gone, a)
+                hi += 1
+            }
+        }
+        put_run(mut fresh, gone)
     }
-    let mut hi = r + 1
-    if r + 1 < nr {
-        put_run(mut fresh, run_at(t.runs, r + 1))
-        hi = r + 2
-    }
-    splice(mut t.text, c.octets + b0, b1, list.new())
-    replace(mut t, lo, hi, normalize(fresh))
-    (c.scalars + k0, c.units + u0, u1)
+    put_records(mut t, h, lo, hi - lo, fresh)
+    splice(mut t.texts[h], octets + b0, b1 - b0, list.new())
+    let lost = (k1 - k0) * ROW + u1 - u0
+    add_weight(mut t.sums, p, int.wrapping_neg(lost))
+    t.scalars -= k1 - k0
+    t.units -= u1 - u0
+    (c.scalars + k0, c.units + u0, u1 - u0)
 }
 
 // Elements k0..k1 of run y as a run of their own.
@@ -3597,6 +3877,15 @@ fn mergeable(a: Run, b: Run) -> bool {
     same(b.left, Some(make_id(a.site, b.counter - 1))) && same(b.right, a.right)
 }
 
+// Runs a and b, mergeable, as one.
+fn joined(a: Run, b: Run) -> Run {
+    let mut y = a
+    y.ids += b.ids
+    y.units += b.units
+    y.octets += b.octets
+    y
+}
+
 fn normalize(fresh: Bytes) -> Bytes {
     let mut out: Bytes = list.new()
     let n = list.len(fresh) / RUN
@@ -3608,9 +3897,7 @@ fn normalize(fresh: Bytes) -> Bytes {
     while i < n {
         let y = run_at(fresh, i)
         if mergeable(acc, y) {
-            acc.ids += y.ids
-            acc.units += y.units
-            acc.octets += y.octets
+            acc = joined(acc, y)
         } else {
             put_run(mut out, acc)
             acc = y
@@ -3621,121 +3908,211 @@ fn normalize(fresh: Bytes) -> Bytes {
     out
 }
 
-// Replaces runs lo..hi with `fresh` and brings `index` and `sums` up to date.
-fn replace(mut t: Text, lo: u64, hi: u64, fresh: Bytes) {
-    rebuild_sums(mut t, lo, hi, fresh)
+// Replaces `remove` records at `i` of leaf h with `fresh`.
+fn put_records(mut t: Text, h: u64, i: u64, remove: u64, fresh: Bytes) {
+    let n = widen(t.counts[h])
     let m = list.len(fresh) / RUN
-    let mut r = lo
-    while r < hi {
-        let y = run_at(t.runs, r)
-        if !starts_at(fresh, y.site, y.counter) {
-            let i = idx_upper(t, y.site, y.counter) - 1
-            splice(mut t.index, i * IDX, IDX, list.new())
-        }
-        r += 1
+    let base = h * LEAF
+    if m != remove {
+        list.copy_within(
+            mut t.runs,
+            (base + i + remove) * RUN,
+            (base + i + m) * RUN,
+            (n - i - remove) * RUN,
+        )
+        let _ = list.set(mut t.counts, h, int.narrow(n + m - remove))
     }
-    splice(mut t.runs, lo * RUN, (hi - lo) * RUN, fresh)
-    let old = hi - lo
-    if m != old {
-        // A record's last eight bytes hold its ordinal in the high half, so one word serves the
-        // compare and the store.
-        let first = hi << 32
-        let by = int.wrapping_sub(m, old) << 32
-        let end = list.len(t.index)
-        let mut at: u64 = 8
-        while at < end {
-            let w: u64 = list.word_le(t.index, at)
-            if w >= first {
-                list.set_word_le(mut t.index, at, int.wrapping_add(w, by))
+    list.copy_from_slice(mut t.runs, (base + i) * RUN, fresh)
+}
+
+// Makes room for `records` more and `text` more octets in the leaf of place `at`, dividing it
+// if need be, and moves `at` and `octets` along. `on` says `at` names a record; otherwise it
+// is a gap, and one at a leaf's end may move to the leaf after.
+fn make_room(mut t: Text, mut at: u64, mut octets: u64, records: u64, text: u64, on: bool) {
+    loop {
+        let p = at / LEAF
+        let i = at % LEAF
+        let h = widen(t.order[p])
+        let n = widen(t.counts[h])
+        if fits(t, p, records, text) {
+            return
+        }
+        if !on && i == n {
+            if p + 1 == list.len(t.order) || !fits(t, p + 1, records, text) {
+                open_leaf(mut t, p + 1)
             }
-            at += IDX
+            at = (p + 1) * LEAF
+            octets = 0
+            return
         }
-    }
-    let mut j: u64 = 0
-    while j < m {
-        let y = run_at(fresh, j)
-        let i = idx_upper(t, y.site, y.counter)
-        let mut rec: Bytes = list.new()
-        list.put_word_le(mut rec, y.site)
-        push_word(mut rec, y.counter)
-        push_word(mut rec, y.ids)
-        push_word(mut rec, lo + j)
-        // A run that keeps its first ID keeps its record's place, so the tail stays put.
-        if i > 0
-            && word(t.index, (i - 1) * IDX) == widen(y.site)
-            && word(t.index, (i - 1) * IDX + 4) == y.counter {
-            splice(mut t.index, (i - 1) * IDX, IDX, rec)
+        let cut = if n + records > FULL {
+            n / 2
         } else {
-            splice(mut t.index, i * IDX, 0, rec)
+            text_middle(t, h)
         }
-        j += 1
+        let kept = divide_leaf(mut t, p, cut)
+        if i > cut || (on && i == cut) {
+            at += LEAF - cut
+            octets -= kept
+        }
     }
 }
 
-// Whether some run of `runs` starts with the ID `(site, counter)`.
-fn starts_at(runs: Bytes, site: u32, counter: u64) -> bool {
-    let n = list.len(runs) / RUN
+fn fits(t: Text, p: u64, records: u64, text: u64) -> bool {
+    let h = widen(t.order[p])
+    widen(t.counts[h]) + records <= FULL && list.len(t.texts[h]) + text <= LEAF_TEXT
+}
+
+// The first record of leaf h, not its first of all, with half of the leaf's text before it.
+fn text_middle(t: Text, h: u64) -> u64 {
+    let n = widen(t.counts[h])
+    let half = list.len(t.texts[h]) / 2
+    let mut octets = word(t.runs, h * LEAF * RUN + 16)
+    let mut i: u64 = 1
+    while i + 1 < n && octets < half {
+        octets += word(t.runs, (h * LEAF + i) * RUN + 16)
+        i += 1
+    }
+    i
+}
+
+// Moves the records of leaf p from `cut` on to a new leaf after it; returns the octets kept.
+fn divide_leaf(mut t: Text, p: u64, cut: u64) -> u64 {
+    open_leaf(mut t, p + 1)
+    let h = widen(t.order[p])
+    let to = widen(t.order[p + 1])
+    let n = widen(t.counts[h])
+    let kept = sum_runs(t.runs, h * LEAF, h * LEAF + cut, Cum(scalars: 0, units: 0, octets: 0))
+    list.copy_within(mut t.runs, (h * LEAF + cut) * RUN, to * LEAF * RUN, (n - cut) * RUN)
+    let _ = list.set(mut t.counts, h, int.narrow(cut))
+    let _ = list.set(mut t.counts, to, int.narrow(n - cut))
+    let size = list.len(t.texts[h])
+    let tail = clone(list.slice(t.texts[h], kept.octets, size))
+    let _ = list.set(mut t.texts, to, tail)
+    list.truncate(mut t.texts[h], kept.octets)
+    let mut moved: u64 = 0
     let mut i: u64 = 0
-    while i < n {
-        let y = run_at(runs, i)
-        if y.site == site && y.counter == counter {
-            return true
+    while i < n - cut {
+        let y = run_at(t.runs, to * LEAF + i)
+        moved += weight(y)
+        index_move(mut t.index, key_of(y.site, y.counter), y.ids, to)
+        i += 1
+    }
+    add_weight(mut t.sums, p, int.wrapping_neg(moved))
+    add_weight(mut t.sums, p + 1, moved)
+    kept.octets
+}
+
+// Puts an empty leaf at position p.
+fn open_leaf(mut t: Text, p: u64) {
+    let h: u32 = int.narrow(list.len(t.counts))
+    list.fill(mut t.runs, LEAF * RUN, 0)
+    list.push(mut t.counts, 0)
+    list.push(mut t.texts, list.new())
+    list.push(mut t.places, 0)
+    put_at(mut t.order, p, h)
+    let mut q = p
+    while q < list.len(t.order) {
+        let _ = list.set(mut t.places, widen(t.order[q]), int.narrow(q))
+        q += 1
+    }
+    unroll(mut t.sums)
+    put_at(mut t.sums, p, 0)
+    let _ = roll(mut t.sums)
+}
+
+fn put_at[T: plain](mut xs: List[T], i: u64, x: T) {
+    let n = list.len(xs)
+    list.push(mut xs, x)
+    list.copy_within(mut xs, i, i + 1, n - i)
+    let _ = list.set(mut xs, i, x)
+}
+
+// ---- Totals ------------------------------------------------------------------------------
+// Live scalars in the high half and UTF-16 units in the low.
+fn weight(y: Run) -> u64 {
+    if y.flags & DEAD == 0 {
+        y.ids * ROW + y.units
+    } else {
+        0
+    }
+}
+
+fn tally(mut t: Text, p: u64, x: Run) {
+    add_weight(mut t.sums, p, weight(x))
+    t.scalars += x.ids
+    t.units += x.units
+}
+
+fn add_weight(mut sums: List[u64], p: u64, by: u64) {
+    let mut i = p + 1
+    while i <= list.len(sums) {
+        let _ = list.set(mut sums, i - 1, int.wrapping_add(sums[i - 1], by))
+        i += i & int.wrapping_neg(i)
+    }
+}
+
+// Turns plain weights into the tree and returns their total; `unroll` is the inverse.
+fn roll(mut sums: List[u64]) -> u64 {
+    let n = list.len(sums)
+    let mut total: u64 = 0
+    let mut i: u64 = 1
+    while i <= n {
+        let up = i + (i & int.wrapping_neg(i))
+        if up <= n {
+            let _ = list.set(mut sums, up - 1, sums[up - 1] + sums[i - 1])
+        } else {
+            total += sums[i - 1]
         }
         i += 1
     }
-    false
+    total
 }
 
-// Before splicing runs, translate each affected checkpoint from its old prefix. A suffix
-// checkpoint moves by the splice's change in run count, so it only crosses the few runs
-// added or removed by the splice. Work backwards so a new last checkpoint can still read
-// the old last checkpoint.
-fn rebuild_sums(mut t: Text, lo: u64, hi: u64, fresh: Bytes) {
-    let old_nr = run_count(t)
-    let new_hi = lo + list.len(fresh) / RUN
-    let new_nr = old_nr - hi + new_hi
-    let old_blocks = list.len(t.sums) / SUM
-    let new_blocks = (new_nr + BLOCK - 1) / BLOCK
-    let first = lo / BLOCK + 1
-    if new_blocks > old_blocks {
-        list.fill(mut t.sums, (new_blocks - old_blocks) * SUM, 0)
-    } else {
-        list.truncate(mut t.sums, new_blocks * SUM)
-    }
-    if new_blocks <= first {
-        return
-    }
-    let prefix = before(t, lo)
-    let old_end = sum_runs(t.runs, lo, hi, prefix)
-    let new_end = sum_runs(fresh, 0, new_hi - lo, prefix)
-    let mut b = new_blocks
-    while b > first {
-        b -= 1
-        let r = b * BLOCK
-        let c = if r < new_hi {
-            sum_runs(fresh, 0, r - lo, prefix)
-        } else {
-            let at = hi + r - new_hi
-            let old = if b >= old_blocks {
-                before(t, at)
-            } else {
-                let base = sum_at(t, b)
-                if at >= r {
-                    sum_runs(t.runs, r, at, base)
-                } else {
-                    minus(base, sum_runs(t.runs, at, r, Cum(scalars: 0, units: 0, octets: 0)))
-                }
-            }
-            Cum(
-                scalars: old.scalars - old_end.scalars + new_end.scalars,
-                units: old.units - old_end.units + new_end.units,
-                octets: old.octets - old_end.octets + new_end.octets,
-            )
+fn unroll(mut sums: List[u64]) {
+    let n = list.len(sums)
+    let mut i = n
+    while i > 0 {
+        let up = i + (i & int.wrapping_neg(i))
+        if up <= n {
+            let _ = list.set(mut sums, up - 1, sums[up - 1] - sums[i - 1])
         }
-        put_word(mut t.sums, b * SUM, c.scalars)
-        put_word(mut t.sums, b * SUM + 4, c.units)
-        put_word(mut t.sums, b * SUM + 8, c.octets)
+        i -= 1
     }
+}
+
+// The weight of the leaves before position p.
+fn ahead(sums: List[u64], p: u64) -> u64 {
+    let mut total: u64 = 0
+    let mut i = p
+    while i > 0 {
+        total += sums[i - 1]
+        i -= i & int.wrapping_neg(i)
+    }
+    total
+}
+
+// The leaf with the live scalar (shift 32) or UTF-16 unit (shift 0) of index `at`, which is
+// within the text, and the weight before that leaf.
+fn descend(t: Text, at: u64, shift: u64) -> (u64, u64) {
+    let n = list.len(t.sums)
+    let mut p: u64 = 0
+    let mut total: u64 = 0
+    let mut step: u64 = 1
+    while step * 2 <= n {
+        step *= 2
+    }
+    while step > 0 {
+        if p + step <= n {
+            let sum = total + t.sums[p + step - 1]
+            if (sum >> shift) % ROW <= at {
+                p += step
+                total = sum
+            }
+        }
+        step /= 2
+    }
+    (p, total)
 }
 
 fn sum_runs(runs: Bytes, lo: u64, hi: u64, base: Cum) -> Cum {
@@ -3745,16 +4122,183 @@ fn sum_runs(runs: Bytes, lo: u64, hi: u64, base: Cum) -> Cum {
         let flags: u32 = list.word_le(runs, at + 20)
         if flags & DEAD == 0 {
             c.scalars += word(runs, at + 8)
+            c.units += word(runs, at + 12)
+            c.octets += word(runs, at + 16)
         }
-        c.units += word(runs, at + 12)
-        c.octets += word(runs, at + 16)
         at += RUN
     }
     c
 }
 
-fn minus(a: Cum, b: Cum) -> Cum {
-    Cum(scalars: a.scalars - b.scalars, units: a.units - b.units, octets: a.octets - b.octets)
+// ---- Index -------------------------------------------------------------------------------
+fn empty_index() -> Index {
+    Index(records: list.new(), counts: list.new(), order: list.new(), firsts: list.new())
+}
+
+// An ID as one ascending word.
+fn key_of(site: u32, counter: u64) -> u64 {
+    widen(site) * ROW + counter
+}
+
+// The offset of record i of the q-th page.
+fn rec_at(ix: Index, q: u64, i: u64) -> u64 {
+    (widen(ix.order[q]) * PAGE + i) * IDX
+}
+
+fn put_rec(mut ix: Index, q: u64, i: u64, key: u64, n: u64, h: u64) {
+    let at = rec_at(ix, q, i)
+    list.set_word_le(mut ix.records, at, key)
+    put_word(mut ix.records, at + 8, n)
+    put_word(mut ix.records, at + 12, h)
+}
+
+// The last record that starts at or before `key`, as page position and ordinal.
+fn last_rec(ix: Index, key: u64) -> Option[(u64, u64)] {
+    let mut lo: u64 = 0
+    let mut hi = list.len(ix.firsts)
+    if hi == 0 || ix.firsts[0] > key {
+        return None
+    }
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if ix.firsts[mid] <= key {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let q = lo
+    let base = rec_at(ix, q, 0)
+    lo = 0
+    hi = widen(ix.counts[widen(ix.order[q])])
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if long(ix.records, base + mid * IDX) <= key {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    Some((q, lo))
+}
+
+// The leaf that holds an ID, and how many IDs from it on its record has.
+fn holder(ix: Index, key: u64) -> Option[(u64, u64)] {
+    let (q, i) = last_rec(ix, key)?
+    let at = rec_at(ix, q, i)
+    let end = long(ix.records, at) + word(ix.records, at + 8)
+    if key >= end {
+        return None
+    }
+    Some((word(ix.records, at + 12), end - key))
+}
+
+// Adds n absent IDs from `key` on, in leaf h.
+fn index_add(mut ix: Index, key: u64, n: u64, h: u64) {
+    match last_rec(ix, key) {
+        Some((q, i)) => {
+            let at = rec_at(ix, q, i)
+            let n0 = word(ix.records, at + 8)
+            if long(ix.records, at) + n0 == key && word(ix.records, at + 12) == h {
+                put_word(mut ix.records, at + 8, n0 + n)
+            } else {
+                insert_rec(mut ix, q, i + 1, key, n, h)
+            }
+        },
+        None => {
+            if list.len(ix.order) == 0 {
+                open_page(mut ix, 0, key)
+            }
+            insert_rec(mut ix, 0, 0, key, n, h)
+        },
+    }
+}
+
+fn insert_rec(mut ix: Index, q0: u64, i0: u64, key: u64, n: u64, h: u64) {
+    let mut q = q0
+    let mut i = i0
+    let page = widen(ix.order[q])
+    let mut count = widen(ix.counts[page])
+    if count == PAGE {
+        open_page(mut ix, q + 1, key)
+        let to = widen(ix.order[q + 1])
+        // A page that fills from its end stays full.
+        if i < PAGE {
+            let half = PAGE / 2
+            list.copy_within(
+                mut ix.records,
+                (page * PAGE + half) * IDX,
+                to * PAGE * IDX,
+                (PAGE - half) * IDX,
+            )
+            let _ = list.set(mut ix.firsts, q + 1, long(ix.records, to * PAGE * IDX))
+            let _ = list.set(mut ix.counts, page, int.narrow(half))
+            let _ = list.set(mut ix.counts, to, int.narrow(PAGE - half))
+            if i > half {
+                q += 1
+                i -= half
+            }
+        } else {
+            q += 1
+            i = 0
+        }
+        count = widen(ix.counts[widen(ix.order[q])])
+    }
+    let at = rec_at(ix, q, i)
+    list.copy_within(mut ix.records, at, at + IDX, (count - i) * IDX)
+    put_rec(mut ix, q, i, key, n, h)
+    let slot = widen(ix.order[q])
+    let _ = list.set(mut ix.counts, slot, int.narrow(count + 1))
+    if i == 0 {
+        let _ = list.set(mut ix.firsts, q, key)
+    }
+}
+
+// Puts an empty page at position q.
+fn open_page(mut ix: Index, q: u64, first: u64) {
+    let page: u32 = int.narrow(list.len(ix.counts))
+    list.fill(mut ix.records, PAGE * IDX, 0)
+    list.push(mut ix.counts, 0)
+    put_at(mut ix.order, q, page)
+    put_at(mut ix.firsts, q, first)
+}
+
+// Gives n held IDs from `key0` on to leaf h.
+fn index_move(mut ix: Index, key0: u64, n: u64, h: u64) {
+    let mut key = key0
+    let stop = key0 + n
+    while key < stop {
+        let (q, i) = option.unwrap(last_rec(ix, key))
+        let at = rec_at(ix, q, i)
+        let first = long(ix.records, at)
+        let end = first + word(ix.records, at + 8)
+        let old = word(ix.records, at + 12)
+        let to = order.min(end, stop)
+        if first < key {
+            put_word(mut ix.records, at + 8, key - first)
+            index_add(mut ix, key, to - key, h)
+        } else if i > 0
+            && word(ix.records, at - 4) == h
+            && long(ix.records, at - IDX) + word(ix.records, at - 8) == key {
+            put_word(mut ix.records, at - 8, to - long(ix.records, at - IDX))
+            if to < end {
+                put_rec(mut ix, q, i, to, end - to, old)
+            } else {
+                let page = widen(ix.order[q])
+                let count = widen(ix.counts[page])
+                list.copy_within(mut ix.records, at + IDX, at, (count - i - 1) * IDX)
+                let _ = list.set(mut ix.counts, page, int.narrow(count - 1))
+            }
+            key = to
+            continue
+        } else {
+            put_rec(mut ix, q, i, first, to - first, h)
+        }
+        if to < end {
+            index_add(mut ix, to, end - to, old)
+        }
+        key = to
+    }
 }
 
 // Replaces `remove` octets at `at` with `add`.
@@ -3776,112 +4320,129 @@ fn splice(mut b: Bytes, at: u64, remove: u64, add: Bytes) {
 }
 
 // ---- Lookup ------------------------------------------------------------------------------
-fn run_count(t: Text) -> u64 {
-    list.len(t.runs) / RUN
+// The place after the last run.
+fn stop(t: Text) -> u64 {
+    let nl = list.len(t.order)
+    if nl == 0 {
+        0
+    } else {
+        (nl - 1) * LEAF + widen(t.counts[widen(t.order[nl - 1])])
+    }
+}
+
+fn next(t: Text, r: u64) -> u64 {
+    let p = r / LEAF
+    if r % LEAF + 1 < widen(t.counts[widen(t.order[p])]) || p + 1 == list.len(t.order) {
+        r + 1
+    } else {
+        (p + 1) * LEAF
+    }
+}
+
+// The place before r > 0.
+fn prev(t: Text, r: u64) -> u64 {
+    if r % LEAF > 0 {
+        r - 1
+    } else {
+        r - LEAF + widen(t.counts[widen(t.order[r / LEAF - 1])]) - 1
+    }
+}
+
+fn run(t: Text, r: u64) -> Run {
+    run_at(t.runs, widen(t.order[r / LEAF]) * LEAF + r % LEAF)
 }
 
 fn first_id(t: Text, r: u64) -> Id {
-    let y = run_at(t.runs, r)
+    let y = run(t, r)
     make_id(y.site, y.counter)
 }
 
-// Records of `index` whose start is at or before (site, counter).
-fn idx_upper(t: Text, site: u32, counter: u64) -> u64 {
-    let mut lo: u64 = 0
-    let mut hi = list.len(t.index) / IDX
-    while lo < hi {
-        let mid = (lo + hi) / 2
-        let s: u32 = list.word_le(t.index, mid * IDX)
-        if (s, word(t.index, mid * IDX + 4)) <= (site, counter) {
-            lo = mid + 1
-        } else {
-            hi = mid
-        }
-    }
-    lo
-}
-
-// The run ordinal and offset of an ID.
+// The place and offset of an ID.
 fn find(t: Text, x: Id) -> Option[(u64, u64)] {
     let c = widen(x.counter)
-    let i = idx_upper(t, x.site, c)
-    if i == 0 {
-        return None
+    let (h, _) = holder(t.index, key_of(x.site, c))?
+    let base = h * LEAF * RUN
+    let mut at = base
+    loop {
+        let site: u32 = list.word_le(t.runs, at)
+        let k = int.wrapping_sub(c, word(t.runs, at + 4))
+        if site == x.site && k < word(t.runs, at + 8) {
+            return Some((widen(t.places[h]) * LEAF + (at - base) / RUN, k))
+        }
+        at += RUN
     }
-    let at = (i - 1) * IDX
-    let s: u32 = list.word_le(t.index, at)
-    let start = word(t.index, at + 4)
-    if s != x.site || c >= start + word(t.index, at + 8) {
-        return None
-    }
-    Some((word(t.index, at + 12), c - start))
 }
 
 // Whether any of site's counters first..first+n is present.
 fn present_any(t: Text, site: u32, first: u64, n: u64) -> bool {
-    let i = idx_upper(t, site, first + n - 1)
-    if i == 0 {
-        return false
+    match last_rec(t.index, key_of(site, first + n - 1)) {
+        Some((q, i)) => {
+            let at = rec_at(t.index, q, i)
+            long(t.index.records, at) + word(t.index.records, at + 8) > key_of(site, first)
+        },
+        None => false,
     }
-    let at = (i - 1) * IDX
-    let s: u32 = list.word_le(t.index, at)
-    s == site && word(t.index, at + 4) + word(t.index, at + 8) > first
 }
 
-fn sum_at(t: Text, b: u64) -> Cum {
-    Cum(
-        scalars: word(t.sums, b * SUM),
-        units: word(t.sums, b * SUM + 4),
-        octets: word(t.sums, b * SUM + 8),
-    )
-}
-
-// Totals before run r.
+// Totals before place r.
 fn before(t: Text, r: u64) -> Cum {
-    let nb = list.len(t.sums) / SUM
-    if nb == 0 {
+    let p = r / LEAF
+    if p == list.len(t.order) {
         return Cum(scalars: 0, units: 0, octets: 0)
     }
-    let mut b = r / BLOCK
-    if b >= nb {
-        b = nb - 1
-    }
-    sum_runs(t.runs, b * BLOCK, r, sum_at(t, b))
+    let sum = ahead(t.sums, p)
+    let base = widen(t.order[p]) * LEAF
+    sum_runs(t.runs, base, base + r % LEAF, Cum(scalars: sum / ROW, units: sum % ROW, octets: 0))
 }
 
-// The run and offset holding live scalar `at` (< len), and the totals before that run.
+// The place and offset holding live scalar `at` (< len), and the totals before that place.
 fn seek(t: Text, at: u64) -> (u64, u64, Cum) {
-    let nb = list.len(t.sums) / SUM
-    let mut lo: u64 = 0
-    let mut hi = nb
-    while hi - lo > 1 {
-        let mid = (lo + hi) / 2
-        if sum_at(t, mid).scalars <= at {
-            lo = mid
-        } else {
-            hi = mid
-        }
-    }
-    let mut c = sum_at(t, lo)
-    let mut r = lo * BLOCK
+    let (p, sum) = descend(t, at, 32)
+    let mut c = Cum(scalars: sum / ROW, units: sum % ROW, octets: 0)
+    let base = widen(t.order[p]) * LEAF * RUN
+    let mut i = base
     loop {
-        let y = run_at(t.runs, r)
-        if y.flags & DEAD == 0 && c.scalars + y.ids > at {
-            return (r, at - c.scalars, c)
+        let flags: u32 = list.word_le(t.runs, i + 20)
+        if flags & DEAD == 0 {
+            let ids = word(t.runs, i + 8)
+            if c.scalars + ids > at {
+                return (p * LEAF + (i - base) / RUN, at - c.scalars, c)
+            }
+            c.scalars += ids
+            c.units += word(t.runs, i + 12)
+            c.octets += word(t.runs, i + 16)
         }
-        c = plus(c, y)
-        r += 1
+        i += RUN
     }
 }
 
-// UTF-8 byte offset of visible index `at` (<= len).
-fn byte_of(t: Text, at: u64) -> u64 {
-    if at == len(t) {
-        return list.len(t.text)
+// The leaf of visible index `at` (<= len) and the octets before it there; t is not empty.
+fn byte_of(t: Text, at: u64) -> (u64, u64) {
+    if at == t.scalars {
+        let p = list.len(t.order) - 1
+        return (p, list.len(t.texts[widen(t.order[p])]))
     }
-    let (_r, k, c) = seek(t, at)
-    let (b, _u) = walk(t.text, c.octets, k)
-    c.octets + b
+    let (r, k, c) = seek(t, at)
+    let (b, _u) = offset(t, r, c.octets, k)
+    (r / LEAF, c.octets + b)
+}
+
+// Octets and UTF-16 units of the first k elements of the run at place r, whose text starts at
+// `from` in its leaf.
+fn offset(t: Text, r: u64, from: u64, k: u64) -> (u64, u64) {
+    let h = widen(t.order[r / LEAF])
+    let at = (h * LEAF + r % LEAF) * RUN
+    let ids = word(t.runs, at + 8)
+    let octets = word(t.runs, at + 16)
+    if octets == ids {
+        (k, k)
+    } else if octets == 0 {
+        (0, 0)
+    } else if k == ids {
+        (octets, word(t.runs, at + 12))
+    } else {
+        walk(t.texts[h], from, k)
+    }
 }
 
 fn plus(c: Cum, y: Run) -> Cum {
@@ -3950,6 +4511,10 @@ fn put_origin(mut out: Bytes, x: Option[Id]) {
 fn word(b: Bytes, at: u64) -> u64 {
     let x: u32 = list.word_le(b, at)
     int.widen(x)
+}
+
+fn long(b: Bytes, at: u64) -> u64 {
+    list.word_le(b, at)
 }
 
 fn push_word(mut b: Bytes, x: u64) {

@@ -1,0 +1,148 @@
+// Edits all over a text of many leaves, against a plain UTF-8 text: `verify` recomputes every
+// total and index record at once, before the next edit could overwrite a bad one.
+pub fn check(seed: u64) -> bool {
+    let mut g = std.rand.new(0x5A65, seed)
+    let mut local = crdt.new(0)
+    let mut remote = crdt.new(0)
+    let mut plain: Bytes = list.new()
+    let mut a = crdt.Author(site: 1, counter: 0)
+    let mut b = crdt.Author(site: 2, counter: 0)
+    let mut i: u64 = 0
+    while i < 288 {
+        let n = crdt.len(local)
+        let mut ops: List[crdt.Op] = list.new()
+        if i < 128 {
+            // Alternating sites makes every append a distinct run, so the leaves fill.
+            if i % 2 == 0 {
+                let Ok(()) = put(mut local, mut a, mut ops, mut plain, n, "a😀é") else {
+                    return false
+                }
+            } else {
+                let Ok(()) = put(mut local, mut b, mut ops, mut plain, n, "中bc") else {
+                    return false
+                }
+            }
+        } else if n > 0 && std.rand.below(mut g, 3) == 0 {
+            // Now and then a deletion over several leaves.
+            let most: u64 = if i % 16 == 0 {
+                600
+            } else {
+                7
+            }
+            let at = std.rand.below(mut g, n)
+            let count = std.order.min(std.rand.below(mut g, most) + 1, n - at)
+            let Ok(()) = crdt.delete(mut local, mut ops, at, count) else {
+                return false
+            }
+            let lo = octets_before(plain, at)
+            let hi = octets_before(plain, at + count)
+            let mut rest = clone(list.slice(plain, 0, lo))
+            list.append(mut rest, list.slice(plain, hi, list.len(plain)))
+            plain = rest
+        } else {
+            let at = std.rand.below(mut g, n + 1)
+            let mut text = string.new()
+            if i % 40 == 0 {
+                // More than one run or one leaf holds.
+                let mut left = 700 + std.rand.below(mut g, 1200)
+                while left > 0 {
+                    string.push(mut text, "x中😀")
+                    left -= 1
+                }
+            } else if std.rand.below(mut g, 2) == 0 {
+                string.push(mut text, "x")
+            } else {
+                string.push(mut text, "😀é")
+            }
+            let Ok(()) = put(mut local, mut a, mut ops, mut plain, at, text) else {
+                return false
+            }
+        }
+        let mut edits: List[crdt.Edit] = list.new()
+        for op in ops {
+            let Ok(()) = crdt.apply(mut remote, mut edits, op) else {
+                return false
+            }
+            if !crdt.verify(remote) {
+                return false
+            }
+        }
+        if !holds(local, plain) || trace.saved(local) != trace.saved(remote) {
+            return false
+        }
+        i += 1
+    }
+    divided(local, plain, std.rand.below(mut g, crdt.len(local)))
+}
+
+fn put(
+    mut t: crdt.Text,
+    mut a: crdt.Author,
+    mut ops: List[crdt.Op],
+    mut plain: Bytes,
+    at: u64,
+    text: String,
+) -> Result[(), crdt.EditError] {
+    crdt.insert(mut t, mut a, mut ops, at, text)?
+    let lo = octets_before(plain, at)
+    let mut whole = clone(list.slice(plain, 0, lo))
+    list.append(mut whole, string.as_bytes(text))
+    list.append(mut whole, list.slice(plain, lo, list.len(plain)))
+    plain = whole
+    Ok(())
+}
+
+// Loads the text, splits it at visible index `at`, joins the parts and compacts the result.
+fn divided(t: crdt.Text, plain: Bytes, at: u64) -> bool {
+    let mut left = match crdt.load(trace.saved(t), 1 << 30) {
+        Ok(take x) => x,
+        Error(_) => return false,
+    }
+    if !holds(left, plain) {
+        return false
+    }
+    let Some(cut) = crdt.anchor(left, at, After) else {
+        return false
+    }
+    let Ok(take right) = crdt.split(mut left, cut, 1, 2) else {
+        return false
+    }
+    let lo = octets_before(plain, at)
+    if !holds(left, list.slice(plain, 0, lo))
+        || !holds(right, list.slice(plain, lo, list.len(plain))) {
+        return false
+    }
+    let Ok(()) = crdt.join(mut left, take right, 3) else {
+        return false
+    }
+    if !holds(left, plain) {
+        return false
+    }
+    let Ok(()) = crdt.compact(mut left, 4) else {
+        return false
+    }
+    holds(left, plain)
+}
+
+fn holds(t: crdt.Text, plain: Bytes) -> bool {
+    let mut text = string.new()
+    crdt.verify(t)
+        && crdt.read(t, mut text, 0, crdt.len(t))
+        && list.compare_bytes(string.as_bytes(text), plain) == Equal
+}
+
+// The UTF-8 length of the first n scalars.
+fn octets_before(plain: Bytes, n: u64) -> u64 {
+    let mut at: u64 = 0
+    let mut left = n
+    while at < list.len(plain) {
+        if plain[at] < 0x80 || plain[at] >= 0xC0 {
+            if left == 0 {
+                return at
+            }
+            left -= 1
+        }
+        at += 1
+    }
+    at
+}

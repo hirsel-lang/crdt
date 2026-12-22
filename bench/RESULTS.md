@@ -267,28 +267,33 @@ condition the kernel relies on. Edit times did not change beyond the noise (pair
 
 ## Speed against Loro
 
-Replay time in milliseconds, best of five rounds on 2026-12-22. "Before" and "after" are the kernel
-without and with in-place index updates. All three programs were built beforehand in release mode
-and ran in turn on one pinned CPU of an i9-13900. Other work shared the machine (load 17 to 20),
-and the slowest round took up to four times the fastest, so read these as approximate ratios.
+Replay time in milliseconds on 2026-12-22, and the time over Loro's. "Before" is the kernel that kept
+its runs, text, index and sums in whole columns; "now" keeps them in leaves. Release builds, run in
+alternating pairs on one CPU per trace (0, 2, 8 and 10, four physical cores) of an i9-13900 that other
+work shared (load 80 to 113). Times are medians of 4 or 5 rounds, "before" of 3. The ratio is the median of
+the paired ratios with their range; it is steadier than the times.
 
 "Local" applies the trace's edits to one replica. "Remote" applies the resulting messages to another.
 
-| Trace | Edits | Local before | Local after | Local Loro | Remote before | Remote after | Remote Loro |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| sequential/automerge-paper | 259,778 | 3,106 | 2,304 | 592 | 4,611 | 2,208 | 3,510 |
-| sequential/seph-blog1 | 140,876 | 2,336 | 592 | 113 | 2,121 | 782 | 1,796 |
-| sequential/rustcode | 42,397 | 665 | 430 | 80 | 819 | 540 | 323 |
-| sequential/friendsforever_flat | 26,078 | 198 | 137 | 41 | 186 | 136 | 477 |
-| sequential/clownschool_flat | 23,182 | 126 | 138 | 47 | 134 | 108 | 432 |
-| sequential/json-crdt-blog-post | 21,676 | 66 | 60 | 35 | 66 | 57 | 218 |
-| sequential/sveltecomponent | 21,013 | 123 | 72 | 37 | 123 | 70 | 186 |
-| sequential/json-crdt-patch | 19,237 | 89 | 71 | 22 | 84 | 58 | 96 |
-| concurrent/friendsforever | 26,078 | 205 | 165 | - | 122 | 85 | 2,424 |
-| concurrent/clownschool | 23,182 | 173 | 133 | - | 66 | 54 | 2,125 |
+| Trace | Edits | Local before | Local now | Local Loro | Now / Loro | Remote before | Remote now | Remote Loro | Now / Loro |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| sequential/automerge-paper | 259,778 | 5,926 | 545 | 1,364 | 0.43 [0.23–0.56] | 5,842 | 1,373 | 14,223 | 0.11 [0.07–0.16] |
+| sequential/seph-blog1 | 140,876 | 1,815 | 177 | 326 | 0.50 [0.36–0.77] | 1,637 | 285 | 3,131 | 0.13 [0.09–0.15] |
+| sequential/rustcode | 42,397 | 1,894 | 177 | 281 | 0.55 [0.50–0.63] | 1,697 | 386 | 1,096 | 0.26 [0.25–0.36] |
+| sequential/friendsforever_flat | 26,078 | 203 | 27 | 49 | 0.55 [0.25–0.71] | 246 | 75 | 654 | 0.14 [0.07–0.25] |
+| sequential/clownschool_flat | 23,182 | 287 | 56 | 117 | 0.49 [0.29–0.54] | 291 | 136 | 952 | 0.15 [0.09–0.15] |
+| sequential/json-crdt-blog-post | 21,676 | 289 | 53 | 108 | 0.47 [0.43–0.65] | 279 | 121 | 729 | 0.16 [0.09–0.18] |
+| sequential/sveltecomponent | 21,013 | 705 | 80 | 124 | 0.68 [0.52–1.13] | 675 | 180 | 669 | 0.27 [0.20–0.50] |
+| sequential/json-crdt-patch | 19,237 | 449 | 53 | 106 | 0.42 [0.34–0.54] | 399 | 108 | 452 | 0.22 [0.15–0.24] |
+| concurrent/friendsforever | 26,078 | 342 | 71 | - | - | 123 | 51 | 5,570 | 0.01 [0.01–0.02] |
+| concurrent/clownschool | 23,182 | 356 | 88 | - | - | 131 | 39 | 1,940 | 0.02 [0.01–0.02] |
+| scattered, 100,000 places | 100,100 | 93,552 | 459 | 539 | 0.99 [0.57–1.27] | 99,107 | 654 | 1,690 | 0.41 [0.24–0.52] |
+| visits, 10,000 places | 120,790 | 16,950 | 309 | 312 | 0.86 [0.63–1.01] | 18,478 | 627 | 2,913 | 0.23 [0.15–0.26] |
 
-Local edits take 1.7 to 5.4 times as long as in Loro. Remote edits are faster than in Loro on
-every trace except `rustcode`, where they take 1.7 times as long.
+The last two traces edit all over a text that starts with 100,000 scalars (README, "loro-oracle",
+which uses shorter ones of the same shape). "Before" is one run there. The peak memory of the whole
+replay is 183 MB against 181 for `automerge-paper`, 43 against 39 for `rustcode` and 18 against 17
+for `json-crdt-patch`.
 
 The two do different work. The kernel sends one message per edit and returns the edits to display;
 Loro sends one update per transaction, and its remote time includes importing each one separately.

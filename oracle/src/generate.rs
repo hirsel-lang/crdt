@@ -1,5 +1,5 @@
-//! Seeded traces: the generated concurrent traces whose branches insert at the same index, and the
-//! mark steps of the augmented traces.
+//! Seeded traces: the generated concurrent traces whose branches insert at the same index, the long
+//! documents edited all over, and the mark steps of the augmented traces.
 
 use crate::replay::{critical, Replayer, KEYS};
 use crate::trace::{Family, MarkStep, Patch, Trace, Txn};
@@ -139,6 +139,60 @@ pub fn concurrent(seed: u64) -> Trace {
     let last = rng.below(agents);
     b.txn(&mut rng, last, heads, anywhere);
     Trace { id: format!("generated~seed-{seed:02}"), family: Family::Generated, agents, txns: b.txns, end: None }
+}
+
+/// One author fills a document with 100,000 scalars and then goes to random places in
+/// it. `scattered` makes one edit at each; `visits` stays for a burst of keystrokes, a fifth of
+/// them backspaces. The recorded traces mostly type at one place.
+pub fn long() -> Vec<Trace> {
+    let one = |id: &str, seed: u64, visits: usize, keys: usize| {
+        let mut rng = Rng::new(seed);
+        let mut patches: Vec<Patch> = Vec::new();
+        let mut len = 0;
+        for _ in 0..100 {
+            patches.push(Patch { pos: rng.below(len + 1), del: 0, ins: prose(&mut rng, 1000) });
+            len += 1000;
+        }
+        for _ in 0..visits {
+            let mut at = rng.below(len + 1);
+            if keys == 1 {
+                let n = 1 + rng.below(8);
+                if rng.chance(60) {
+                    patches.push(Patch { pos: at, del: 0, ins: prose(&mut rng, n) });
+                    len += n;
+                } else if at < len {
+                    let del = n.min(len - at);
+                    patches.push(Patch { pos: at, del, ins: String::new() });
+                    len -= del;
+                }
+                continue;
+            }
+            for _ in 0..1 + rng.below(keys) {
+                if at > 0 && rng.chance(20) {
+                    at -= 1;
+                    patches.push(Patch { pos: at, del: 1, ins: String::new() });
+                    len -= 1;
+                } else {
+                    patches.push(Patch { pos: at, del: 0, ins: prose(&mut rng, 1) });
+                    at += 1;
+                    len += 1;
+                }
+            }
+        }
+        let txns = patches
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| Txn { agent: 0, parents: i.checked_sub(1).into_iter().collect(), patches: vec![p], marks: vec![] })
+            .collect();
+        Trace { id: id.into(), family: Family::Sequential, agents: 1, txns, end: None }
+    };
+    vec![one("generated~scattered", 1, 10_000, 1), one("generated~visits", 2, 2_000, 24)]
+}
+
+/// `n` scalars of lowercase text with an accented letter now and then.
+fn prose(rng: &mut Rng, n: usize) -> String {
+    const LETTERS: &[u8] = b"etaoin shrdlu cmfwyp vbgkqjxz.,\n";
+    (0..n).map(|_| if rng.chance(2) { 'é' } else { LETTERS[rng.below(LETTERS.len())] as char }).collect()
 }
 
 /// The augmented trace: about `MARKS` mark and clear steps, each added at the end of a

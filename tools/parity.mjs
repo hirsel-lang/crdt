@@ -4,7 +4,7 @@
 //   node tools/parity.mjs SDK_DIR VECTORS.jsonl
 //
 // SDK_DIR is `hirsel sdk ts packages/crdt/tests --target wasm32-unknown-unknown --entry
-// local/crdt_laws@1/replay/replay --entry local/crdt_laws@1/sums/check -o SDK_DIR`;
+// local/crdt_laws@1/replay/replay --entry local/crdt_laws@1/leaves/check -o SDK_DIR`;
 // VECTORS.jsonl is the output of
 // `hirsel run packages/crdt/tests --grant Stdout`.
 import { readFileSync } from 'node:fs';
@@ -47,14 +47,14 @@ if (checked === 0) {
   process.exit(1);
 }
 console.log(`parity: ${checked - failed}/${checked} traces byte-equal`);
-let sumsPassed = 0;
+let leavesPassed = 0;
 for (let seed = 0n; seed < 16n; seed++) {
-  const out = binding.call.modules.sums.entries.check(seed, limits);
+  const out = binding.call.modules.leaves.entries.check(seed, limits);
   if (out.tag === 'Returned' && out.value === true) {
-    sumsPassed++;
+    leavesPassed++;
   } else {
-    console.error(`incremental sums seed ${seed}: ${JSON.stringify(out, (_, x) => typeof x === 'bigint' ? String(x) : x)}`);
+    console.error(`leaves seed ${seed}: ${JSON.stringify(out, (_, x) => typeof x === 'bigint' ? String(x) : x)}`);
   }
 }
-console.log(`incremental sums: ${sumsPassed}/16 seeds match full recomputation`);
-process.exit(failed === 0 && sumsPassed === 16 ? 0 : 1);
+console.log(`leaves: ${leavesPassed}/16 seeds read as the plain text`);
+process.exit(failed === 0 && leavesPassed === 16 ? 0 : 1);
