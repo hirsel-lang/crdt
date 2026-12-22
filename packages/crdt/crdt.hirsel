@@ -2863,25 +2863,31 @@ fn normalize(fresh: Bytes) -> Bytes {
 // Replaces runs lo..hi with `fresh` and brings `index` and `sums` up to date.
 fn replace(mut t: Text, lo: u64, hi: u64, fresh: Bytes) {
     rebuild_sums(mut t, lo, hi, fresh)
+    let m = list.len(fresh) / RUN
     let mut r = lo
     while r < hi {
         let y = run_at(t.runs, r)
-        let i = idx_upper(t, y.site, y.counter) - 1
-        splice(mut t.index, i * IDX, IDX, list.new())
+        if !starts_at(fresh, y.site, y.counter) {
+            let i = idx_upper(t, y.site, y.counter) - 1
+            splice(mut t.index, i * IDX, IDX, list.new())
+        }
         r += 1
     }
     splice(mut t.runs, lo * RUN, (hi - lo) * RUN, fresh)
-    let m = list.len(fresh) / RUN
     let old = hi - lo
     if m != old {
-        let n = list.len(t.index) / IDX
-        let mut i: u64 = 0
-        while i < n {
-            let ord = word(t.index, i * IDX + 12)
-            if ord >= hi {
-                put_word(mut t.index, i * IDX + 12, ord + m - old)
+        // A record's last eight bytes hold its ordinal in the high half, so one word serves the
+        // compare and the store.
+        let first = hi << 32
+        let by = int.wrapping_sub(m, old) << 32
+        let end = list.len(t.index)
+        let mut at: u64 = 8
+        while at < end {
+            let w: u64 = list.word_le(t.index, at)
+            if w >= first {
+                list.set_word_le(mut t.index, at, int.wrapping_add(w, by))
             }
-            i += 1
+            at += IDX
         }
     }
     let mut j: u64 = 0
@@ -2893,9 +2899,30 @@ fn replace(mut t: Text, lo: u64, hi: u64, fresh: Bytes) {
         push_word(mut rec, y.counter)
         push_word(mut rec, y.ids)
         push_word(mut rec, lo + j)
-        splice(mut t.index, i * IDX, 0, rec)
+        // A run that keeps its first ID keeps its record's place, so the tail stays put.
+        if i > 0
+            && word(t.index, (i - 1) * IDX) == widen(y.site)
+            && word(t.index, (i - 1) * IDX + 4) == y.counter {
+            splice(mut t.index, (i - 1) * IDX, IDX, rec)
+        } else {
+            splice(mut t.index, i * IDX, 0, rec)
+        }
         j += 1
     }
+}
+
+// Whether some run of `runs` starts with the ID `(site, counter)`.
+fn starts_at(runs: Bytes, site: u32, counter: u64) -> bool {
+    let n = list.len(runs) / RUN
+    let mut i: u64 = 0
+    while i < n {
+        let y = run_at(runs, i)
+        if y.site == site && y.counter == counter {
+            return true
+        }
+        i += 1
+    }
+    false
 }
 
 // Before splicing runs, translate each affected checkpoint from its old prefix. A suffix
@@ -2974,7 +3001,9 @@ fn splice(mut b: Bytes, at: u64, remove: u64, add: Bytes) {
     let old = list.len(b)
     let n = list.len(add)
     let rest = old - at - remove
-    if n > remove {
+    if n == remove {
+        list.copy_from_slice(mut b, at, add)
+    } else if n > remove {
         list.append(mut b, list.slice(add, 0, n - remove))
         list.copy_within(mut b, at + remove, at + n, rest)
         list.copy_from_slice(mut b, at, add)
