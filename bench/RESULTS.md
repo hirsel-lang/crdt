@@ -446,12 +446,12 @@ from matches: with zlib, Huffman codes alone make `lengths` 3 to 19% smaller tha
 
 A native load of `rustcode` took 16.0 million instructions, about 1,280 a run. Reading the columns into run
 records took half of them, the index of IDs a quarter, and Inflate and the leaves the rest. Three changes,
-each measured alone, leave the saved form and every answer as they were:
+each measured on top of the one before, leave the saved form and every answer as they were:
 
 - The two trails hold the IDs that a later origin may name, as those of a save do. An origin was put together
   again from the run records, and the second trail kept a list of positions that a stack does not need.
-- Two halves of a word are packed by a shift. A product and a sum are checked for overflow, which costs most
-  in Wasm.
+- Two halves of a word are packed by a shift. A product and a sum are checked for overflow, and a
+  shift is not. In Wasm this is just under 1% of a load.
 - The sort by ID looks up each bucket once, and the pages of the index are filled without computing the place
   of each record anew.
 
