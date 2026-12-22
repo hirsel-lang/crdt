@@ -266,6 +266,9 @@ pub fn save(t: Text, mut out: Bytes, pack: Pack) {
     let mut ends: List[u64] = list.new()
     list.fill(mut ends, list.len(sites), 0)
     let mut path = trail(nr)
+    // edges[i]: the ID of run path.runs[i] that a later origin names.
+    let mut edges: List[u64] = list.new()
+    list.fill(mut edges, nr, 0)
     let mut base = NOWHERE
     let mut site = NO_SITE
     let mut i: u64 = 0
@@ -286,7 +289,7 @@ pub fn save(t: Text, mut out: Bytes, pack: Pack) {
             let mut aim = nr
             let mut h = Some(path.n)
             if origin != NOWHERE {
-                h = near(path, runs, origin, false)
+                h = near(edges, path.n, origin)
                 match h {
                     Some(x) => {
                         aim = path.runs[path.n - 1 - x]
@@ -327,6 +330,7 @@ pub fn save(t: Text, mut out: Bytes, pack: Pack) {
                 },
             }
         }
+        list.set(mut edges, path.n, long(runs, at) + (ids - 1) * ROW)
         advance(mut path, k)
         let owner: u32 = list.word_le(runs, at)
         if owner != site {
@@ -364,7 +368,7 @@ pub fn save(t: Text, mut out: Bytes, pack: Pack) {
             let mut to: Option[(u64, u64)] = None
             let mut h = Some(path.n)
             if origin != NOWHERE {
-                h = near(path, runs, origin, true)
+                h = near(edges, path.n, origin)
                 if h == None {
                     to = seat(t, dense, origin_at(runs, at + 32))
                     if let Some((j, 0)) = to {
@@ -396,6 +400,7 @@ pub fn save(t: Text, mut out: Bytes, pack: Pack) {
                 let _ = list.set(mut tokens, k, low | high)
             }
         }
+        list.set(mut edges, path.n, long(runs, at))
         advance(mut path, k)
     }
     list.append(mut out, bytebuf.as_bytes(SAVED))
@@ -410,15 +415,15 @@ pub fn save(t: Text, mut out: Bytes, pack: Pack) {
     // A deeper search takes more time than its few bytes are worth (bench/RESULTS.md).
     let mut deflater = match pack {
         Plain => None,
-        Deflate => Some(std.flate.encoder(Raw, option.unwrap(std.flate.checked_level(5)))),
+        Deflate => Some(std.flate.encoder(Raw, option.unwrap(std.flate.checked_level(3)))),
     }
-    put_block(mut out, mut deflater, tokens, 5)
+    put_block(mut out, mut deflater, tokens, 3)
     put_block(mut out, mut deflater, lengths, 3)
     put_block(mut out, mut deflater, owners, 3)
     put_block(mut out, mut deflater, counters, 3)
     put_block(mut out, mut deflater, lefts, 3)
     put_block(mut out, mut deflater, rights, 3)
-    put_block(mut out, mut deflater, flat_text(t), 5)
+    put_block(mut out, mut deflater, flat_text(t), 3)
     put_block(mut out, mut deflater, saved_marks(t, sites), 6)
     let sum = std.crc32.hash(list.slice(out, start, list.len(out)))
     list.put_word_le(mut out, sum)
@@ -735,18 +740,11 @@ fn hops(p: Trail, aim: u64) -> Option[u64] {
     Some(n - 1 - p.at[aim])
 }
 
-// `hops` to the run that ends with `origin`, or starts with it, if it is among the last few.
-fn near(p: Trail, runs: Bytes, origin: u64, starts: bool) -> Option[u64] {
-    let n = p.n
+// `hops` to the run whose edge is `origin`, if it is among the last few of the `n` on the trail.
+fn near(edges: List[u64], n: u64, origin: u64) -> Option[u64] {
     let mut h: u64 = 0
     while h < NEAR && h < n {
-        let j = p.runs[n - 1 - h]
-        let edge = if starts {
-            long(runs, j * RUN)
-        } else {
-            last_of(runs, j)
-        }
-        if edge == origin {
+        if edges[n - 1 - h] == origin {
             return Some(h)
         }
         h += 1

@@ -298,8 +298,8 @@ traces where Loro is ahead, `rustcode` and `sveltecomponent`, are the two whose 
 most (table above).
 
 In a Deflate save, compression is most of what is left. The tables above are from saves at level 6. A
-save now searches less: level 5 for the tokens and the text, 3 for the number columns and 6 for the
-marks, all through one encoder. `Plain` saves are byte for byte what they were. `load` lost most of its
+save then searched less: level 5 for the tokens and the text, 3 for the number columns and 6 for the
+marks, all through one encoder. The tokens and the text are at level 3 since ("Where a save spends its time"). `Plain` saves are byte for byte what they were. `load` lost most of its
 loops over single bytes, in the numbers and at the end of each run's text.
 
 Against the kernel at `ce1d927`, thousands of instructions a call, which other work on the server does
@@ -354,6 +354,49 @@ function gets its optimized code in the second load without the reserve, and in 
 With `--wasm-tiering-budget=1000000` both builds get it in the same load, and the second and third loads are
 then faster with the reserve in all three traces tried. The time a page has spent loading, summed from its
 first load to any later one, has a median ratio of 0.70 to 0.97 in every trace, so the reserve stays.
+
+### Where a save spends its time
+
+A Deflate save of `rustcode` took 33.4 million instructions natively. Deflate took 21.4 of them and the
+kernel's own loops, which are all of a Plain save, 12.0. In cycles the search for matches alone was 51%, and
+56% in `automerge-paper`. In Wasm the same save takes 1.8 times the instructions, spread in much the same way.
+
+The tokens and the text now go through level 3, which takes the first match it finds, where level 5 also
+tries the next byte. Level 1 saves almost nothing more and adds 2 to 7% to the bytes. The run that a later
+origin names is found from a list of IDs and no longer from the run records, which takes 1 to 4% off a
+Plain save. Plain saves are byte for byte what they were, and each kernel loads the other's saves.
+
+Thousands of instructions a save, counted as above, and Deflate bytes beside Loro's state without history:
+
+| Trace | Native before | Now | Ratio | Wasm before | Now | Ratio | Bytes before | Now | Loro | Now / Loro |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| sequential/automerge-paper | 40,168 | 32,868 | 0.82 | 78,546 | 59,908 | 0.76 | 50,585 | 52,540 | 64,958 | 0.81 |
+| sequential/seph-blog1 | 44,882 | 38,239 | 0.85 | 79,626 | 67,092 | 0.84 | 56,063 | 57,041 | 52,721 | 1.08 |
+| sequential/rustcode | 33,439 | 28,473 | 0.85 | 61,558 | 50,412 | 0.82 | 41,135 | 42,288 | 36,836 | 1.15 |
+| sequential/json-crdt-patch | 14,892 | 11,927 | 0.80 | 28,066 | 23,216 | 0.83 | 17,086 | 17,716 | 22,608 | 0.78 |
+| sequential/sveltecomponent | 13,363 | 11,546 | 0.86 | 24,304 | 18,759 | 0.77 | 16,447 | 16,687 | 10,785 | 1.55 |
+| generated/scattered | 39,569 | 35,687 | 0.90 | 70,795 | 61,223 | 0.86 | 44,601 | 45,823 | | |
+
+In Chrome, 26 pairs a trace in two windows on two shared i9-13900 servers (load 33 to 77), the time now over
+the time before is 0.88 (0.85–0.94) over all 130 pairs. By trace only `seph-blog1` is conclusive. The first
+12 pairs of each trace are from a build without the list of IDs. A load of the larger saves is at 0.99
+(0.94–1.05), and takes up to 2% more instructions natively.
+
+| Trace | Save now, ms | Before | Loro | Now / before | Now / Loro | Before / Loro |
+|---|---:|---:|---:|---:|---:|---:|
+| sequential/automerge-paper | 9.89 | 10.30 | 5.85 | 0.89 (0.84–1.04) | 1.58 (1.32–2.01) | 1.62 (1.47–1.82) |
+| sequential/seph-blog1 | 9.19 | 10.82 | 4.98 | 0.87 (0.84–0.95) | 1.90 (1.71–2.03) | 2.13 (1.93–2.30) |
+| sequential/rustcode | 8.87 | 9.54 | 4.71 | 0.88 (0.77–1.22) | 2.11 (1.66–2.58) | 2.13 (1.74–2.63) |
+| sequential/json-crdt-patch | 4.86 | 6.06 | 2.69 | 0.79 (0.60–1.01) | 1.83 (1.43–2.44) | 2.78 (2.07–3.18) |
+| sequential/sveltecomponent | 4.53 | 4.09 | 0.91 | 0.94 (0.71–1.29) | 4.77 (3.83–6.35) | 4.46 (3.74–5.38) |
+
+These are the median of the first 9 saves after a replay, when V8 has not optimized all the code. In Node
+both libraries need 5 to 10 saves to settle.
+
+Two causes are left. The kernel's own loops are now two fifths of a native save, about 930 instructions a run in
+`rustcode`. The number columns gain nothing from matches: with zlib, Huffman codes alone make `lengths`
+3 to 19% smaller than level 3 in all six texts, and `counters` the same size to 5% larger. `std.flate` has
+no such mode.
 
 ## Browser size against Loro
 
