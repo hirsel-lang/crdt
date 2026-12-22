@@ -297,8 +297,25 @@ Loro's state has no deleted text, while a save keeps every tombstone until `comp
 traces where Loro is ahead, `rustcode` and `sveltecomponent`, are the two whose saves `compact` shrinks
 most (table above).
 
-In a Deflate save, compression is most of what is left. Level 4 instead of 6 would make the text block
-of `automerge-paper` 1.3% larger and the one of `json-crdt-patch` 1.4%, so saves stay at level 6.
+In a Deflate save, compression is most of what is left. The tables above are from saves at level 6. A
+save now searches less: level 5 for the tokens and the text, 3 for the number columns and 6 for the
+marks, all through one encoder. `Plain` saves are byte for byte what they were. `load` lost most of its
+loops over single bytes, in the numbers and at the end of each run's text.
+
+Against the kernel at `ce1d927`, thousands of instructions a call, which other work on the server does
+not disturb as it does times. "Native" is a release build. "Wasm" is `bench/editor` in Node 25.2.1 with
+V8's optimizing compiler alone (`--no-liftoff`); its baseline compiler alone gives ratios within 0.05
+of these.
+
+| Trace | Load native | Now | Ratio | Load Wasm | Now | Ratio | Save native | Now | Ratio | Save Wasm | Now | Ratio | Deflate bytes | Now |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| sequential/automerge-paper | 21,040 | 18,998 | 0.90 | 38,672 | 30,521 | 0.79 | 52,206 | 44,136 | 0.85 | 88,705 | 74,594 | 0.84 | 50,479 | 50,585 |
+| sequential/rustcode | 19,754 | 18,170 | 0.92 | 37,186 | 28,663 | 0.77 | 43,738 | 36,798 | 0.84 | 73,262 | 59,951 | 0.82 | 40,973 | 41,135 |
+| sequential/sveltecomponent | 9,320 | 8,665 | 0.93 | 16,979 | 14,957 | 0.88 | 17,304 | 14,700 | 0.85 | 28,966 | 23,055 | 0.80 | 16,563 | 16,447 |
+| generated/scattered | 27,524 | 24,644 | 0.90 | 53,105 | 37,914 | 0.71 | 55,781 | 43,532 | 0.78 | 93,239 | 67,767 | 0.73 | 43,721 | 44,601 |
+
+In Chrome the two builds, paired as below on three of the traces, differ by less than the noise: over 8 or 10
+pairs every range of load and save times spans 1. The browser tables below are from `ce1d927`'s kernel.
 
 ## Browser size against Loro
 

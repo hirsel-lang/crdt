@@ -279,12 +279,12 @@ pub fn save(t: Text, mut out: Bytes, pack: Pack) {
             let origin = long(runs, at + 24)
             let mut from: Option[(u64, u64)] = None
             let mut aim = nr
-            let mut h = Some(list.len(path.runs))
+            let mut h = Some(path.n)
             if origin != NOWHERE {
                 h = near(path, runs, origin, false)
                 match h {
                     Some(x) => {
-                        aim = path.runs[list.len(path.runs) - 1 - x]
+                        aim = path.runs[path.n - 1 - x]
                     },
                     None => {
                         aim = nr + 1
@@ -357,7 +357,7 @@ pub fn save(t: Text, mut out: Bytes, pack: Pack) {
         if word(runs, at + 20) & widen(SETTLED) == 0 {
             let origin = long(runs, at + 32)
             let mut to: Option[(u64, u64)] = None
-            let mut h = Some(list.len(path.runs))
+            let mut h = Some(path.n)
             if origin != NOWHERE {
                 h = near(path, runs, origin, true)
                 if h == None {
@@ -402,14 +402,19 @@ pub fn save(t: Text, mut out: Bytes, pack: Pack) {
         put_var(mut out, widen(s) - next)
         next = widen(s) + 1
     }
-    put_block(mut out, tokens, pack)
-    put_block(mut out, lengths, pack)
-    put_block(mut out, owners, pack)
-    put_block(mut out, counters, pack)
-    put_block(mut out, lefts, pack)
-    put_block(mut out, rights, pack)
-    put_block(mut out, flat_text(t), pack)
-    put_block(mut out, saved_marks(t, sites), pack)
+    // A deeper search takes more time than its few bytes are worth (bench/RESULTS.md).
+    let mut deflater = match pack {
+        Plain => None,
+        Deflate => Some(std.flate.encoder(Raw, option.unwrap(std.flate.checked_level(5)))),
+    }
+    put_block(mut out, mut deflater, tokens, 5)
+    put_block(mut out, mut deflater, lengths, 3)
+    put_block(mut out, mut deflater, owners, 3)
+    put_block(mut out, mut deflater, counters, 3)
+    put_block(mut out, mut deflater, lefts, 3)
+    put_block(mut out, mut deflater, rights, 3)
+    put_block(mut out, mut deflater, flat_text(t), 5)
+    put_block(mut out, mut deflater, saved_marks(t, sites), 6)
     let sum = std.crc32.hash(list.slice(out, start, list.len(out)))
     list.put_word_le(mut out, sum)
 }
@@ -485,13 +490,17 @@ fn load_runs(
     text: Bytes,
 ) -> Result[Bytes, LoadError] {
     let nr = list.len(tokens)
-    let mut runs: Bytes = list.with_capacity(nr * RUN)
+    let mut runs: Bytes = list.new()
+    list.fill(mut runs, nr * RUN, 0)
     // resumed[j]: the run that continues run j, or 0.
     let mut resumed: List[u64] = list.new()
     list.fill(mut resumed, nr, 0)
     let mut ends: List[u64] = list.new()
     list.fill(mut ends, list.len(sites), 0)
-    let mut path = trail(nr)
+    // The runs whose last ID a later left origin may name: the first `top`, nearest last.
+    let mut path: List[u64] = list.new()
+    list.fill(mut path, nr, 0)
+    let mut top: u64 = 0
     let mut base: Option[u64] = None
     let mut length_at: u64 = 0
     let mut owner_at: u64 = 0
@@ -503,6 +512,7 @@ fn load_runs(
     let mut octet: u64 = 0
     // Live scalars not yet given to a run, so that `walk` stays inside the text.
     let mut spare = measure(text).scalars
+    let ascii = spare == list.len(text)
     let mut k: u64 = 0
     while k < nr {
         let token: u64 = int.widen(tokens[k])
@@ -544,18 +554,19 @@ fn load_runs(
                     before = Some(k - d)
                 }
             } else {
-                if h > list.len(path.runs) {
+                if h > top {
                     return Error(Damaged)
                 }
-                retreat(mut path, h)
-                if list.len(path.runs) > 0 {
-                    let j = path.runs[list.len(path.runs) - 1]
+                top -= h
+                if top > 0 {
+                    let j = path[top - 1]
                     left = last_of(runs, j)
                     before = Some(j)
                 }
             }
         }
-        advance(mut path, k)
+        path[top] = k
+        top += 1
         let mut site: u32 = 0
         let mut counter: u64 = 0
         let mut i: u64 = 0
@@ -606,19 +617,23 @@ fn load_runs(
                 return Error(Damaged)
             }
             spare -= ids
-            let (wb, wu) = walk(text, octet, ids)
+            let (wb, wu) = if ascii {
+                (ids, ids)
+            } else {
+                walk(text, octet, ids)
+            }
             octets = wb
             units = wu
             octet += wb
         }
-        list.put_word_le(mut runs, widen(site) + counter * ROW)
-        list.put_word_le(mut runs, ids + units * ROW)
-        list.put_word_le(mut runs, octets + flags * ROW)
-        list.put_word_le(mut runs, left)
-        list.put_word_le(mut runs, NOWHERE)
+        let at = k * RUN
+        list.set_word_le(mut runs, at, widen(site) + counter * ROW)
+        list.set_word_le(mut runs, at + 8, ids + units * ROW)
+        list.set_word_le(mut runs, at + 16, octets + flags * ROW)
+        list.set_word_le(mut runs, at + 24, left)
         k += 1
     }
-    path = trail(nr)
+    let mut path = trail(nr)
     // aims[r]: the run whose first element is run r's right origin, as `hops` takes it.
     let mut aims: List[u64] = list.new()
     list.fill(mut aims, nr, nr + 1)
@@ -656,12 +671,12 @@ fn load_runs(
                     let _ = list.set(mut aims, k, k + d)
                 }
             } else {
-                if h > list.len(path.runs) {
+                if h > path.n {
                     return Error(Damaged)
                 }
                 retreat(mut path, h)
-                if list.len(path.runs) > 0 {
-                    let j = path.runs[list.len(path.runs) - 1]
+                if path.n > 0 {
+                    let j = path.runs[path.n - 1]
                     right = long(runs, j * RUN)
                     let _ = list.set(mut aims, k, j)
                 } else {
@@ -686,14 +701,17 @@ fn load_runs(
     Ok(runs)
 }
 
-// The runs whose edge a later origin may name, nearest last. at[r] is where run r stood.
+// The runs whose edge a later origin may name: the first `n` of `runs`, nearest last. at[r] is
+// where run r stood.
 type Trail {
     runs: List[u64],
-    at: List[u64]
+    at: List[u64],
+    n: u64
 }
 
 fn trail(nr: u64) -> Trail {
-    let mut p = Trail(runs: list.new(), at: list.new())
+    let mut p = Trail(runs: list.new(), at: list.new(), n: 0)
+    list.fill(mut p.runs, nr, 0)
     list.fill(mut p.at, nr, 0)
     p
 }
@@ -701,7 +719,7 @@ fn trail(nr: u64) -> Trail {
 // The runs of `p` past its run `aim`: all of them when `aim` is the run count, which stands for
 // an absent origin, and None when `aim` is not on the trail.
 fn hops(p: Trail, aim: u64) -> Option[u64] {
-    let n = list.len(p.runs)
+    let n = p.n
     let nr = list.len(p.at)
     if aim == nr {
         return Some(n)
@@ -714,7 +732,7 @@ fn hops(p: Trail, aim: u64) -> Option[u64] {
 
 // `hops` to the run that ends with `origin`, or starts with it, if it is among the last few.
 fn near(p: Trail, runs: Bytes, origin: u64, starts: bool) -> Option[u64] {
-    let n = list.len(p.runs)
+    let n = p.n
     let mut h: u64 = 0
     while h < NEAR && h < n {
         let j = p.runs[n - 1 - h]
@@ -732,13 +750,13 @@ fn near(p: Trail, runs: Bytes, origin: u64, starts: bool) -> Option[u64] {
 }
 
 fn retreat(mut p: Trail, h: u64) {
-    let n = list.len(p.runs)
-    list.truncate(mut p.runs, n - h)
+    p.n -= h
 }
 
 fn advance(mut p: Trail, r: u64) {
-    list.set(mut p.at, r, list.len(p.runs))
-    list.push(mut p.runs, r)
+    p.at[r] = p.n
+    p.runs[p.n] = r
+    p.n += 1
 }
 
 // The whole run and offset of an origin; `dense` is from `whole_runs`.
@@ -1017,18 +1035,24 @@ fn take_bytes(b: Bytes, mut at: u64) -> Result[Bytes, LoadError] {
 
 // A block is twice its length, plus one when deflated, then the deflated length if it is, then
 // its bytes. A block that deflate does not shrink is stored as it is, as any of up to 4 bytes is.
-fn put_block(mut out: Bytes, b: Bytes, pack: Pack) {
+fn put_block(mut out: Bytes, mut deflater: Option[std.flate.Encoder], b: Bytes, level: u8) {
     let n = list.len(b)
-    if let Deflate = pack {
-        if let Some(level) = std.flate.checked_level(6) && n > 4 {
-            let mut small: Bytes = list.new()
-            std.flate.encode(mut small, Raw, b, level)
-            if list.len(small) < n {
-                put_var(mut out, n * 2 + 1)
-                put_var(mut out, list.len(small))
-                list.append(mut out, small)
-                return
-            }
+    if let Some(mut e) = deflater && n > 4 {
+        std.flate.reset(mut e, Raw, option.unwrap(std.flate.checked_level(level)))
+        let mut small: Bytes = list.with_capacity(n)
+        let mut at: u64 = 0
+        while at < n {
+            list.reserve(mut small, 1)
+            at += std.flate.encode_step(mut e, mut small, b, at, n).consumed
+        }
+        while std.flate.finish_step(mut e, mut small).stop != Done {
+            list.reserve(mut small, 1)
+        }
+        if list.len(small) < n {
+            put_var(mut out, n * 2 + 1)
+            put_var(mut out, list.len(small))
+            list.append(mut out, small)
+            return
         }
     }
     put_var(mut out, n * 2)
@@ -1076,6 +1100,10 @@ fn put_var(mut out: Bytes, x: u64) {
 }
 
 fn var(b: Bytes, mut at: u64) -> Result[u64, LoadError] {
+    if at < list.len(b) && b[at] < 128 {
+        at += 1
+        return Ok(int.widen(b[at - 1]))
+    }
     let mut x: u64 = 0
     let mut shift: u64 = 0
     while at < list.len(b) {
@@ -3318,22 +3346,26 @@ fn index_of(take held: List[(u64, u64)]) -> Option[Index] {
     let mut ix = empty_index()
     list.reserve(mut ix.records, (list.len(sorted) / PAGE_FILL + 1) * PAGE * IDX)
     let mut end: u64 = 0
-    let mut n: u64 = 0
-    for rec in sorted {
-        let (key, x) = rec
-        if key < end {
-            return None
+    let mut q: u64 = 0
+    while q * PAGE_FILL < list.len(sorted) {
+        let from = q * PAGE_FILL
+        let n = std.order.min(list.len(sorted) - from, PAGE_FILL)
+        let (first, _) = sorted[from]
+        open_page(mut ix, q, first)
+        let mut i: u64 = 0
+        while i < n {
+            let (key, x) = sorted[from + i]
+            if key < end {
+                return None
+            }
+            end = key + x % ROW
+            let at = (q * PAGE + i) * IDX
+            list.set_word_le(mut ix.records, at, key)
+            list.set_word_le(mut ix.records, at + 8, x)
+            i += 1
         }
-        end = key + x % ROW
-        if n % PAGE_FILL == 0 {
-            open_page(mut ix, n / PAGE_FILL, key)
-        }
-        let q = n / PAGE_FILL
-        let at = (q * PAGE + n % PAGE_FILL) * IDX
-        list.set_word_le(mut ix.records, at, key)
-        list.set_word_le(mut ix.records, at + 8, x)
-        let _ = list.set(mut ix.counts, q, int.narrow(n % PAGE_FILL + 1))
-        n += 1
+        let _ = list.set(mut ix.counts, q, int.narrow(n))
+        q += 1
     }
     Some(ix)
 }
@@ -4733,11 +4765,14 @@ fn walk(text: Bytes, from: u64, n: u64) -> (u64, u64) {
     let mut u: u64 = 0
     let mut i: u64 = 0
     while i < n {
-        if n - i >= 8 && list.len(text) - at >= 8 && long(text, at) & NOT_ASCII == 0 {
-            at += 8
-            u += 8
-            i += 8
-            continue
+        if list.len(text) - at >= 8 {
+            let m = std.order.min(n - i, 8)
+            if (long(text, at) & NOT_ASCII) << (64 - 8 * m) == 0 {
+                at += m
+                u += m
+                i += m
+                continue
+            }
         }
         let w = width(text[at])
         at += w
