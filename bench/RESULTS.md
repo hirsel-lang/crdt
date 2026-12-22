@@ -326,8 +326,14 @@ of 9 in a page that has replayed the trace; the first and sixth are a fresh page
 | sequential/json-crdt-patch | 1.00 (0.95–1.08) | 0.94 (0.87–1.01) | 0.82 (0.58–0.91) | 0.75 (0.61–0.95) | 0.80 (0.56–1.08) | 1.02 (0.85–1.22) | 0.93 (0.80–1.36) |
 | sequential/sveltecomponent | 0.98 (0.93–1.07) | 0.94 (0.87–1.02) | 0.83 (0.73–0.87) | 0.87 (0.65–0.95) | 0.95 (0.87–1.17) | 0.98 (0.91–1.06) | 0.93 (0.72–1.23) |
 
-Edits and keys were not meant to change. Edits in `rustcode` and keys in `automerge-paper` are slower in
-this run, and nothing explains it yet.
+Edits and keys were not meant to change, and do the same work. In Node the edits of `rustcode` take 4.810
+billion instructions at `ce1d927` and 4.817 now, those of `automerge-paper` 13.943 and 13.935, and a key in
+`automerge-paper` 102 thousand in both. In 40 more pairs in Chrome the edits of `rustcode` are at 0.99
+(0.96–1.01). The keys follow nine rounds of loads, which make V8 discard optimized code of the generated
+JavaScript that every call shares. The first 2000 keys then take 102 thousand instructions each instead of
+56, in every build, and their time varies. Over three windows, 74 pairs, they are at 1.07 (1.02–1.19), and
+at 1.03 (0.93–1.10) with the reserve below, which does not touch them. The next two batches of 2000 keys, in
+32 pairs, are at 0.97 (0.81–1.16) and 0.95 (0.76–1.08), so no slowdown shows once that code is optimized again.
 
 A load now also reserves the inflated bytes before it decodes them, never more than 1032 for each byte
 that arrived. The buffer no longer grows and copies its way up, which costs most while a page's code is
@@ -342,6 +348,12 @@ order:
 | sequential/rustcode | 0.86 (0.81–0.89) | 0.75 (0.71–0.85) | 0.97 (0.83–1.24) | 1.28 (1.13–1.39) | 1.01 (0.92–1.16) | 0.98 (0.92–1.07) | 0.93 (0.80–1.04) |
 | sequential/json-crdt-patch | 0.87 (0.79–0.91) | 0.70 (0.66–0.78) | 1.10 (0.90–1.36) | 0.99 (0.84–1.32) | 1.06 (0.93–1.27) | 0.94 (0.83–1.02) | 0.87 (0.79–0.93) |
 | sequential/sveltecomponent | 0.91 (0.85–0.98) | 0.75 (0.68–0.90) | 1.05 (0.84–1.22) | 1.01 (0.92–1.19) | 0.99 (0.91–1.17) | 0.93 (0.82–0.99) | 0.86 (0.64–0.92) |
+
+The slower load is V8 optimizing later, not more work or memory, which stays at 1024 pages. In Node one large
+function gets its optimized code in the second load without the reserve, and in the fourth or fifth with it.
+With `--wasm-tiering-budget=1000000` both builds get it in the same load, and the second and third loads are
+then faster with the reserve in all three traces tried. The time a page has spent loading, summed from its
+first load to any later one, has a median ratio of 0.70 to 0.97 in every trace, so the reserve stays.
 
 ## Browser size against Loro
 
