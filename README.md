@@ -703,6 +703,20 @@ A generated trace has 2 to 4 agents and ten rounds:
 - their text equals Loro's;
 - their text equals `endContent`.
 
+**Faulty network.** Every job's operations, marks included, are also sent to a fresh replica over a
+network that delays each one, repeats one in eight and loses one in sixteen until a late resend.
+An operation refused as `Missing` waits for the insert that holds the ID it names, and one refused
+as `Ahead` waits for the next mark. The replica must end byte-equal to the ordered one. A repeat
+must change nothing, and `Missing` must name an ID that has not arrived. On the largest real trace
+that is a history of about 260,000 operations.
+
+**Encoded size.** The tool prints each recorded trace's encoded `Text` beside Loro's two exports:
+its state without history, which is what a `Text` holds, and its snapshot, which adds the history.
+
+**Speed.** `kernel-replay speed JOB...` and `crdt-oracle speed TRACES KERNEL.jsonl` time the same
+work on the same traces: typing, applying encoded operations one at a time, saving and loading.
+Both final texts are checked.
+
 The text comparison catches a wrong order. With the tie-break in `place` reversed (`site > y.site`),
 the kernel's text differs from Loro's on all 64 generated traces.
 

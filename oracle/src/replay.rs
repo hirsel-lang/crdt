@@ -44,6 +44,10 @@ pub struct Outcome {
     pub steps: Vec<Step>,
     pub replicas: usize,
     pub full: Vec<usize>,
+    /// Bytes of Loro's export without history (`state_only`), what the kernel's `Text` holds.
+    pub state: usize,
+    /// Bytes of Loro's snapshot, which also holds the whole history.
+    pub snapshot: usize,
 }
 
 pub struct Replayer {
@@ -228,6 +232,11 @@ impl Replayer {
         self.seal()
     }
 
+    /// Each transaction's exported update, in trace order.
+    pub fn into_updates(self) -> Vec<Vec<u8>> {
+        self.updates
+    }
+
     /// Delivers everything to the observer and reads both replicas that hold the whole history.
     pub fn finish(mut self) -> Result<Outcome, String> {
         let o = self.agents;
@@ -244,7 +253,9 @@ impl Replayer {
         if self.text(last).to_string() != text || self::spans(&self.text(last)) != spans {
             return Err("Loro's two full replicas differ".into());
         }
-        Ok(Outcome { text, spans, steps: self.steps, replicas: o + 1, full: vec![last, o] })
+        let size = |m: ExportMode| self.docs[o].export(m).map(|b| b.len()).map_err(|e| format!("Loro export: {e}"));
+        let (state, snapshot) = (size(ExportMode::state_only(None))?, size(ExportMode::Snapshot)?);
+        Ok(Outcome { text, spans, steps: self.steps, replicas: o + 1, full: vec![last, o], state, snapshot })
     }
 }
 

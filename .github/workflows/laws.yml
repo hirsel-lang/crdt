@@ -118,8 +118,11 @@ jobs:
         working-directory: ${{ runner.temp }}/work/jobs
         run: |
           set -euo pipefail
-          jobs=(*.json)
-          "$GITHUB_WORKSPACE/oracle/kernel/kernel-replay" "${jobs[@]}" > "$RUNNER_TEMP/work/kernel.jsonl"
+          mkdir ../kernel
+          export REPLAY="$GITHUB_WORKSPACE/oracle/kernel/kernel-replay"
+          # Largest first, so the longest replay doesn't start last.
+          ls -S *.json | xargs -P 4 -I{} sh -c '"$REPLAY" "$1" > "../kernel/$1"' replay {}
+          cat ../kernel/*.json > "$RUNNER_TEMP/work/kernel.jsonl"
       - name: Compare
         run: oracle/target/release/crdt-oracle compare "$RUNNER_TEMP/work" "$RUNNER_TEMP/work/kernel.jsonl"
       - name: Keep the generated traces, Loro's results and the kernel's
@@ -132,6 +135,7 @@ jobs:
             ${{ runner.temp }}/work/jobs/generated~*
             ${{ runner.temp }}/work/loro.json
             ${{ runner.temp }}/work/kernel.jsonl
+            oracle/target/release/crdt-oracle
           if-no-files-found: ignore
 
   consumer:

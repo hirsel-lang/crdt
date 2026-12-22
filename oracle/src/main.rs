@@ -7,9 +7,13 @@
 //!   crdt-oracle compare WORK KERNEL.jsonl
 //!     Compares the kernel's results (`oracle/kernel`, one JSON line per job, plain and augmented)
 //!     with Loro's and with `endContent`. Exits 1 on any red cell.
+//!   crdt-oracle speed TRACES KERNEL.jsonl
+//!     Times Loro on every recorded trace and prints it beside the kernel's times for the same
+//!     trace (`kernel-replay speed`). Exits 1 when a timed text is wrong.
 
 mod generate;
 mod replay;
+mod speed;
 mod trace;
 
 use std::collections::BTreeMap;
@@ -29,7 +33,8 @@ fn main() -> ExitCode {
     let r = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["prepare", traces, work] => prepare(Path::new(traces), Path::new(work)),
         ["compare", work, kernel] => compare(Path::new(work), Path::new(kernel)),
-        _ => Err("usage: crdt-oracle prepare TRACES WORK | compare WORK KERNEL.jsonl".into()),
+        ["speed", traces, kernel] => speed::speed(Path::new(traces), Path::new(kernel)),
+        _ => Err("usage: crdt-oracle prepare TRACES WORK | compare WORK KERNEL.jsonl | speed TRACES KERNEL.jsonl".into()),
     };
     match r {
         Ok(true) => ExitCode::SUCCESS,
@@ -118,6 +123,8 @@ fn prepare(traces: &Path, work: &Path) -> Result<bool, String> {
             "transactions": t.txns.len(),
             "end": t.end,
             "text": o.text,
+            "state": o.state,
+            "snapshot": o.snapshot,
             "augmented": {"id": a.id, "marks": marks, "text": ao.text, "spans": spans_json(&ao.spans)},
         }));
     }
@@ -156,6 +163,17 @@ fn spans_equal(kernel: &Value, loro: &Value) -> Result<(), String> {
 fn fail(reds: &mut Vec<String>, family: &str, id: &str, why: String) {
     println!("RED   {family:<10} {id}: {why}");
     reds.push(format!("{id}: {why}"));
+}
+
+/// The replica fed over the faulty network ended as the ordered one did, and some op did arrive
+/// before one it needs.
+fn faulty(reds: &mut Vec<String>, family: &str, id: &str, k: &Value) {
+    if k["faulty"] != "equal" {
+        fail(reds, family, id, format!("faulty network: {}", k["faulty"]));
+    }
+    if k["late"].as_u64().unwrap_or(0) == 0 {
+        fail(reds, family, id, "faulty network: no op arrived before one it needs".into());
+    }
 }
 
 fn compare(work: &Path, kernel: &Path) -> Result<bool, String> {
@@ -201,6 +219,7 @@ fn compare(work: &Path, kernel: &Path) -> Result<bool, String> {
                 if k["verified"] != true {
                     fail(&mut reds, family, id, "verify refused a full replica".into());
                 }
+                faulty(&mut reds, family, id, k);
                 match k["text"].as_str().and_then(unhex).map(String::from_utf8) {
                     Some(Ok(text)) => {
                         if text != loro_text {
@@ -225,6 +244,13 @@ fn compare(work: &Path, kernel: &Path) -> Result<bool, String> {
     println!("text: kernel = Loro = endContent where recorded");
     for (family, (n, green)) in &tally {
         println!("  {family:<10} {green}/{n} traces green");
+    }
+    println!();
+    println!("encoded bytes: the kernel's Text, Loro's state without history, Loro's snapshot with it");
+    for e in loro.iter().filter(|e| e["family"] != "generated") {
+        let id = e["id"].as_str().unwrap();
+        let kernel = got.get(id).map_or(&Value::Null, |k| &k["encoded"]);
+        println!("  {id}: {kernel} {} {}", e["state"], e["snapshot"]);
     }
     println!();
     // The traces left out of the span comparison for differences 3, 4 and 5 of DESIGN §7.3. A
@@ -260,6 +286,7 @@ fn compare(work: &Path, kernel: &Path) -> Result<bool, String> {
                 if k["equal"] != true || k["verified"] != true {
                     fail(&mut reds, family, id, "the kernel's full replicas are not byte-equal and verified".into());
                 }
+                faulty(&mut reds, family, id, k);
                 let text = k["text"].as_str().and_then(unhex).and_then(|b| String::from_utf8(b).ok());
                 if text.as_deref() != a["text"].as_str() {
                     fail(&mut reds, family, id, "kernel text differs from Loro".into());

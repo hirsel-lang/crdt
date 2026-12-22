@@ -10,5 +10,5 @@ pkg_v1.Package(
         ("crdt", Path(package: "hirsel.ai/crdt", major: 1, path: "../../packages/crdt", authority: [])),
         ("laws", Path(package: "local/crdt_laws", major: 1, path: "../../packages/crdt/tests", authority: [Stdout])),
     ],
-    program: Some(Program(module: Some("main"), grants: Some([Stdout, Dir(".")]))),
+    program: Some(Program(module: Some("main"), grants: Some([Stdout, Dir("."), Clock]))),
 )

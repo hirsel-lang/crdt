@@ -4,8 +4,9 @@
 // whole history, whether their encoded `Text` values are byte-equal and pass `verify`, and the
 // first refused step, the `spans` of the first of those replicas, whether some insert took a
 // dead left origin (difference 3 of DESIGN §7.3), and the replay's `clear_edge` and
-// `dead_mark_anchor` hooks (differences 4 and 5). The Rust tool compares the text with Loro's and
-// with `endContent`, and the spans with Loro's rich-text delta.
+// `dead_mark_anchor` hooks (differences 4 and 5), the outcome of `faulty_network` and the encoded
+// size. The Rust tool compares the text with Loro's and with `endContent`, and the spans with
+// Loro's rich-text delta. `speed` as the first argument times the jobs instead (`timed`).
 //
 // Job: {"name": s, "replicas": n, "full": [replica..], "steps": [step..]} where a step is
 // {"r": replica, "at": i, "ins": s} (typing), {"r": replica, "at": i, "del": n} (erasing),
@@ -32,15 +33,23 @@ type Raw {
     value: Option[String]
 }
 
-pub fn main(out: Stdout, d: Dir, argv: Args) -> Result[(), Exit] waits {
+pub fn main(out: Stdout, d: Dir, clock: Clock, argv: Args) -> Result[(), Exit] waits {
     let mut i: u64 = 0
+    let speed = args.get(argv, 0) == Some("speed")
+    if speed {
+        i = 1
+    }
     while i < args.len(argv) {
         let Some(path) = args.get(argv, i) else {
             return Error(Exit(status: 2))
         }
         let mut text = string.new()
         let line = match std.file.read_string(d, mut text, string.from(path)) {
-            Ok(()) => run(take text),
+            Ok(()) => if speed {
+                timed(clock, take text)
+            } else {
+                run(take text)
+            },
             Error(_) => refusal(string.from(path), "the job file cannot be read"),
         }
         match stdout.write(out, line) {
@@ -98,9 +107,20 @@ fn run(take src: String) -> String {
         }
         n += 1
     }
+    let mut late: u64 = 0
+    let faulty = match faulty_network(got.log, tr.epoch, first, mut late) {
+        Ok(()) => string.from("equal"),
+        Error(why) => why,
+    }
     let mut line = string.from("{\"name\":\"")
     string.push(mut line, name)
-    string.push(mut line, "\",\"refused\":")
+    string.push(mut line, "\",\"faulty\":\"")
+    string.push(mut line, faulty)
+    string.push(mut line, "\",\"late\":")
+    string.push(mut line, "\(late)")
+    string.push(mut line, ",\"encoded\":")
+    string.push(mut line, "\(list.len(first))")
+    string.push(mut line, ",\"refused\":")
     match refused {
         Some(at) => string.push(mut line, "\(at)"),
         None => string.push(mut line, "null"),
@@ -259,6 +279,215 @@ fn dead_left(tr: laws.trace.Trace, got: laws.trace.Replay) -> Option[bool] {
         Some(dead)
     } else {
         None
+    }
+}
+
+// Times a job without marks, in nanoseconds, against `crdt-oracle speed` on the same trace: the
+// first replica's local edits (only a sequential job has them all on one replica), every encoded
+// op decoded and applied by a fresh replica in log order, and the finished text encoded and
+// decoded. `hex` is what the fresh replica reads, for the caller to compare.
+fn timed(clock: Clock, take src: String) -> String waits {
+    let job = match std.json.decode(src, read_job) {
+        Ok(take j) => take j,
+        Error(_) => return refusal("?", "the job is not valid JSON"),
+    }
+    let mut texts: List[crdt.Text] = list.new()
+    let mut authors: List[crdt.Author] = list.new()
+    let mut r: u32 = 0
+    while r < job.replicas {
+        list.push(mut texts, crdt.new(1))
+        list.push(mut authors, crdt.Author(site: r + 1, counter: 0))
+        r += 1
+    }
+    let mut log: List[crdt.Op] = list.new()
+    let mut edits: List[crdt.Edit] = list.new()
+    let t0 = host.mono_ns(clock)
+    for s in job.steps {
+        let ok = match s {
+            Typing(
+                replica: a,
+                at: at,
+                text: x,
+            ) => result
+                .is_ok(crdt.insert(mut texts[wide(a)], mut authors[wide(a)], mut log, at, x)),
+            Erasing(
+                replica: a,
+                at: at,
+                count: n,
+            ) => result.is_ok(crdt.delete(mut texts[wide(a)], mut log, at, n)),
+            // The last replica is the observer, timed below.
+            Delivery(
+                replica: a,
+                op: k,
+            ) => a + 1 == job.replicas
+                || result.is_ok(crdt.apply(mut texts[wide(a)], mut edits, log[wide(k)])),
+            _ => false,
+        }
+        if !ok {
+            return refusal(job.name, "a timed step was refused")
+        }
+    }
+    let t1 = host.mono_ns(clock)
+    let c: std.codec.Codec[crdt.Op] = std.codec.of()
+    let mut wire: List[Bytes] = list.new()
+    let mut sent: u64 = 0
+    for op in log {
+        let b = laws.trace.encoded(op)
+        sent += list.len(b)
+        list.push(mut wire, take b)
+    }
+    let mut t = crdt.new(1)
+    let mut seen: List[crdt.Edit] = list.new()
+    let t2 = host.mono_ns(clock)
+    for b in wire {
+        match std.codec.decode(c, b) {
+            Ok(op) => if !result.is_ok(crdt.apply(mut t, mut seen, op)) {
+                return refusal(job.name, "a timed op was refused")
+            },
+            Error(_) => return refusal(job.name, "a timed op does not decode"),
+        }
+    }
+    let t3 = host.mono_ns(clock)
+    let saved = laws.trace.encoded(t)
+    let t4 = host.mono_ns(clock)
+    let ct: std.codec.Codec[crdt.Text] = std.codec.of()
+    let back = match std.codec.decode(ct, saved) {
+        Ok(take x) => take x,
+        Error(_) => return refusal(job.name, "the saved text does not decode"),
+    }
+    let mut text = string.new()
+    let _ = crdt.read(back, mut text, 0, crdt.len(back))
+    let t5 = host.mono_ns(clock)
+    let mut line = string.from("{\"name\":\"\(job.name)\",\"ops\":\(list.len(log))")
+    string.push(mut line, ",\"local_ns\":\(t1 - t0),\"remote_ns\":\(t3 - t2)")
+    string.push(mut line, ",\"save_ns\":\(t4 - t3),\"load_ns\":\(t5 - t4)")
+    string.push(mut line, ",\"wire_bytes\":\(sent),\"saved_bytes\":\(list.len(saved)),\"hex\":\"")
+    std.hex.encode_to(mut line, string.as_bytes(text))
+    string.push(mut line, "\"}\n")
+    line
+}
+
+// Delivers the log to a fresh replica over a network that delays every op, repeats one in eight
+// and loses one in sixteen until a late resend. An op refused as `Missing` waits for the insert of
+// the ID it names, one refused as `Ahead` for the next mark. The replica must end with exactly
+// `want`, a repeat must change nothing, and `Missing` must name an ID that has not arrived. `late`
+// counts the refusals.
+fn faulty_network(
+    log: List[crdt.Op],
+    at_epoch: u64,
+    want: Bytes,
+    mut late: u64,
+) -> Result[(), String] {
+    let n = list.len(log)
+    let mut inserts: List[(u64, u64)] = list.new()
+    let mut arrivals: List[u64] = list.new()
+    let mut waiting: List[List[u64]] = list.new()
+    let mut done: List[bool] = list.new()
+    let mut g = std.rand.new(n, 0x6e65_7477)
+    let mut k: u64 = 0
+    while k < n {
+        match log[k] {
+            Insert(x) => list.push(mut inserts, (packed(x.id.site, x.id.counter), k)),
+            _ => {},
+        }
+        let delay = if std.rand.below(mut g, 16) == 0 {
+            512 + std.rand.below(mut g, 4096)
+        } else {
+            std.rand.below(mut g, 64)
+        }
+        list.push(mut arrivals, (k + delay) * OPS + k)
+        if std.rand.below(mut g, 8) == 0 {
+            list.push(mut arrivals, (k + std.rand.below(mut g, 2048)) * OPS + k)
+        }
+        list.push(mut waiting, list.new())
+        list.push(mut done, false)
+        k += 1
+    }
+    list.sort(
+        mut inserts,
+        fn(a: (u64, u64), b: (u64, u64)) -> Order {
+            order.compare(a.0, b.0)
+        },
+    )
+    list.sort(
+        mut arrivals,
+        fn(a: u64, b: u64) -> Order {
+            order.compare(a, b)
+        },
+    )
+    let mut t = crdt.new(at_epoch)
+    let mut ahead: List[u64] = list.new()
+    let mut arrived: u64 = 0
+    for packet in arrivals {
+        let mut ready: List[u64] = list.new()
+        list.push(mut ready, packet % OPS)
+        while list.len(ready) > 0 {
+            let op = option.unwrap(list.pop(mut ready))
+            let mut edits: List[crdt.Edit] = list.new()
+            match crdt.apply(mut t, mut edits, log[op]) {
+                Ok(()) => {
+                    if done[op] {
+                        if list.len(edits) != 0 {
+                            return Error("a repeat of op \(op) changed the text")
+                        }
+                        continue
+                    }
+                    let _ = list.set(mut done, op, true)
+                    arrived += 1
+                    for w in list.set(mut waiting, op, list.new()) {
+                        list.push(mut ready, w)
+                    }
+                    match log[op] {
+                        Mark(_) => {
+                            for w in ahead {
+                                list.push(mut ready, w)
+                            }
+                            ahead = list.new()
+                        },
+                        _ => {},
+                    }
+                },
+                Error(Missing(id)) => {
+                    late += 1
+                    let from = inserted_by(inserts, packed(id.site, id.counter))
+                    if done[op] || done[from] {
+                        return Error("op \(op) was refused for an ID that had arrived")
+                    }
+                    list.push(mut waiting[from], op)
+                },
+                Error(Ahead(_)) => {
+                    late += 1
+                    list.push(mut ahead, op)
+                },
+                Error(_) => return Error("op \(op) was refused as stale or malformed"),
+            }
+        }
+    }
+    if arrived != n {
+        return Error("\(n - arrived) ops never applied")
+    }
+    if list.compare_bytes(laws.trace.encoded(t), want) != Equal {
+        return Error("the text differs from the ordered replica's")
+    }
+    Ok(())
+}
+
+// The op that inserts `id`: the last insert, sorted by first ID, that starts at or before it.
+fn inserted_by(inserts: List[(u64, u64)], id: u64) -> u64 {
+    let mut lo: u64 = 0
+    let mut hi = list.len(inserts)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if inserts[mid].0 <= id {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0 {
+        0
+    } else {
+        inserts[lo - 1].1
     }
 }
 
