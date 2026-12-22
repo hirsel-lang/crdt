@@ -296,8 +296,19 @@ fn sizes(saved: Bytes) -> (u64, u64) {
 
 // Times a job without marks, in nanoseconds, against `crdt-oracle speed` on the same trace: the
 // first replica's local edits (only a sequential job has them all on one replica), every encoded
-// op decoded and applied by a fresh replica in log order, and the finished text saved and
-// loaded. `hex` is what the fresh replica reads, for the caller to compare.
+// op decoded and applied by a fresh replica in log order, and the best of ROUNDS saves, loads,
+// loads with a read of the whole text and loads with an edit in its middle. `hex` is what the
+// fresh replica reads, for the caller to compare.
+const ROUNDS: u64 = 9
+
+fn best(times: List[u64]) -> u64 {
+    let mut least = times[0]
+    for x in times {
+        least = std.order.min(least, x)
+    }
+    least
+}
+
 fn timed(clock: Clock, take src: String) -> String waits {
     let job = match std.json.decode(src, read_job) {
         Ok(take j) => take j,
@@ -360,19 +371,62 @@ fn timed(clock: Clock, take src: String) -> String waits {
         }
     }
     let t3 = host.mono_ns(clock)
+    let mut text = string.new()
+    let _ = crdt.read(t, mut text, 0, crdt.len(t))
     let mut saved: Bytes = list.new()
     crdt.save(t, mut saved, Deflate)
-    let t4 = host.mono_ns(clock)
-    let back = match crdt.load(saved, 0xFFFF_FFFF) {
-        Ok(take x) => take x,
-        Error(_) => return refusal(job.name, "the saved text does not load"),
+    let middle = crdt.len(t) / 2
+    let mut author = crdt.Author(site: job.replicas + 1, counter: 0)
+    let mut loads: List[u64] = list.new()
+    let mut reads: List[u64] = list.new()
+    let mut firsts: List[u64] = list.new()
+    let mut saves: List[u64] = list.new()
+    let mut plains: List[u64] = list.new()
+    let mut round: u64 = 0
+    while round < ROUNDS {
+        let l0 = host.mono_ns(clock)
+        let Ok(take back) = crdt.load(saved, 0xFFFF_FFFF) else {
+            return refusal(job.name, "the saved text does not load")
+        }
+        let l1 = host.mono_ns(clock)
+        let mut got = string.new()
+        let _ = crdt.read(back, mut got, 0, crdt.len(back))
+        let l2 = host.mono_ns(clock)
+        if got != text {
+            return refusal(job.name, "the loaded text differs")
+        }
+        list.push(mut loads, l1 - l0)
+        list.push(mut reads, l2 - l0)
+        let mut fresh = author
+        let e0 = host.mono_ns(clock)
+        let Ok(take first) = crdt.load(saved, 0xFFFF_FFFF) else {
+            return refusal(job.name, "the saved text does not load")
+        }
+        let mut first = take first
+        let typed = result.is_ok(crdt.insert(mut first, mut fresh, mut log, middle, "x"))
+        let e1 = host.mono_ns(clock)
+        list.push(mut firsts, e1 - e0)
+        // Loro keeps the bytes of an unchanged text, so both save a text just changed.
+        if !typed || !result.is_ok(crdt.insert(mut t, mut author, mut log, middle, "x")) {
+            return refusal(job.name, "an edit to a loaded text was refused")
+        }
+        let mut again: Bytes = list.new()
+        let s0 = host.mono_ns(clock)
+        crdt.save(t, mut again, Deflate)
+        let s1 = host.mono_ns(clock)
+        list.clear(mut again)
+        let s2 = host.mono_ns(clock)
+        crdt.save(t, mut again, Plain)
+        let s3 = host.mono_ns(clock)
+        list.push(mut saves, s1 - s0)
+        list.push(mut plains, s3 - s2)
+        round += 1
     }
-    let mut text = string.new()
-    let _ = crdt.read(back, mut text, 0, crdt.len(back))
-    let t5 = host.mono_ns(clock)
-    let mut line = string.from("{\"name\":\"\(job.name)\",\"ops\":\(list.len(log))")
+    let mut line = string.from("{\"name\":\"\(job.name)\",\"ops\":\(list.len(wire))")
     string.push(mut line, ",\"local_ns\":\(t1 - t0),\"remote_ns\":\(t3 - t2)")
-    string.push(mut line, ",\"save_ns\":\(t4 - t3),\"load_ns\":\(t5 - t4)")
+    string.push(mut line, ",\"save_ns\":\(best(saves)),\"plain_ns\":\(best(plains))")
+    string.push(mut line, ",\"load_ns\":\(best(loads)),\"read_ns\":\(best(reads))")
+    string.push(mut line, ",\"edit_ns\":\(best(firsts))")
     string.push(mut line, ",\"wire_bytes\":\(sent),\"saved_bytes\":\(list.len(saved)),\"hex\":\"")
     std.hex.encode_to(mut line, string.as_bytes(text))
     string.push(mut line, "\"}\n")

@@ -72,6 +72,20 @@ pub fn check(seed: u64) -> bool {
         }
         i += 1
     }
+    // IDs far apart, out of order in the text and too many for one page of the index.
+    i = 600
+    while i > 0 {
+        i -= 1
+        let mut far = crdt.Author(
+            site: int.narrow(7 + i % 5 * 0x3001_0801),
+            counter: int.narrow(i * 0x10_0801),
+        )
+        let mut ops: List[crdt.Op] = list.new()
+        let at = std.rand.below(mut g, crdt.len(local) + 1)
+        let Ok(()) = put(mut local, mut far, mut ops, mut plain, at, "é") else {
+            return false
+        }
+    }
     divided(local, plain, std.rand.below(mut g, crdt.len(local)))
 }
 

@@ -2,7 +2,10 @@
 //!
 //! Local is every patch of a sequential trace typed into one document, committed per transaction.
 //! Remote is every transaction's encoded update imported by a fresh document, one at a time, in
-//! trace order. Save exports the state without history; load imports it and reads the text.
+//! trace order. Save exports the state without history, after an edit, because Loro keeps the
+//! bytes of a text that did not change. Loro's import only stores the bytes: reading the text
+//! decodes the string, and the first edit decodes the runs. So load is timed alone, with a read
+//! of the whole text and with an edit in its middle. Each is the best of `ROUNDS`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -16,11 +19,15 @@ use crate::generate;
 use crate::replay::Replayer;
 use crate::trace::{self, Trace};
 
+const ROUNDS: usize = 9;
+
 struct Times {
     local: Option<u128>,
     remote: u128,
     save: u128,
     load: u128,
+    read: u128,
+    edit: u128,
     wire: usize,
     saved: usize,
 }
@@ -60,17 +67,47 @@ fn times(t: &Trace) -> Result<(Times, String), String> {
         doc.import(u).map_err(|e| e.to_string())?;
     }
     let remote = start.elapsed().as_nanos();
-    let start = Instant::now();
+    let text = doc.get_text("text");
+    let whole = text.to_string();
+    let middle = text.len_unicode() / 2;
     let saved = doc.export(ExportMode::state_only(None)).map_err(|e| e.to_string())?;
-    let save = start.elapsed().as_nanos();
-    let start = Instant::now();
-    let back = LoroDoc::new();
-    back.import(&saved).map_err(|e| e.to_string())?;
-    let text = back.get_text("text").to_string();
-    let load = start.elapsed().as_nanos();
+    let (mut saves, mut loads, mut reads, mut edits) = (vec![], vec![], vec![], vec![]);
+    for _ in 0..ROUNDS {
+        let start = Instant::now();
+        let back = LoroDoc::new();
+        back.import(&saved).map_err(|e| e.to_string())?;
+        loads.push(start.elapsed().as_nanos());
+        let got = back.get_text("text").to_string();
+        reads.push(start.elapsed().as_nanos());
+        if got != whole {
+            return Err(format!("{}: Loro's loaded text is wrong", t.id));
+        }
+        let start = Instant::now();
+        let back = LoroDoc::new();
+        back.import(&saved).map_err(|e| e.to_string())?;
+        back.get_text("text").insert(middle, "x").map_err(|e| e.to_string())?;
+        back.commit();
+        edits.push(start.elapsed().as_nanos());
+        text.insert(middle, "x").map_err(|e| e.to_string())?;
+        doc.commit();
+        let start = Instant::now();
+        doc.export(ExportMode::state_only(None)).map_err(|e| e.to_string())?;
+        saves.push(start.elapsed().as_nanos());
+    }
+    let best = |xs: Vec<u128>| xs.into_iter().min().unwrap_or(0);
     let local = if t.agents == 1 { Some(local(t)?) } else { None };
     let wire = updates.iter().map(Vec::len).sum();
-    Ok((Times { local, remote, save, load, wire, saved: saved.len() }, text))
+    let times = Times {
+        local,
+        remote,
+        save: best(saves),
+        load: best(loads),
+        read: best(reads),
+        edit: best(edits),
+        wire,
+        saved: saved.len(),
+    };
+    Ok((times, whole))
 }
 
 pub fn speed(traces: &Path, kernel: &Path) -> Result<bool, String> {
@@ -81,8 +118,8 @@ pub fn speed(traces: &Path, kernel: &Path) -> Result<bool, String> {
     }
     let pins = trace::manifest(include_str!("../traces.txt"));
     let mut right = true;
-    println!("| Trace | Ops | Local ms, kernel / Loro | Remote ms, kernel / Loro | Save us | Load us | Wire bytes | Saved bytes |");
-    println!("|---|---|---|---|---|---|---|---|");
+    println!("| Trace | Ops | Local ms, kernel / Loro | Remote ms, kernel / Loro | Save us, deflated (plain) / Loro | Load us | Load and read us | Load and edit us | Wire bytes | Saved bytes |");
+    println!("|---|---|---|---|---|---|---|---|---|---|");
     for t in trace::recorded(traces, &pins)?.into_iter().chain(generate::long()) {
         let Some(k) = got.get(&t.id) else { continue };
         let (l, text) = times(&t)?;
@@ -98,11 +135,13 @@ pub fn speed(traces: &Path, kernel: &Path) -> Result<bool, String> {
             None => "-".into(),
         };
         println!(
-            "| {} | {} | {local} | {:.1} / {:.1} | {:.0} / {:.0} | {:.0} / {:.0} | {} / {} | {} / {} |",
+            "| {} | {} | {local} | {:.1} / {:.1} | {:.0} ({:.0}) / {:.0} | {:.0} / {:.0} | {:.0} / {:.0} | {:.0} / {:.0} | {} / {} | {} / {} |",
             t.id, k["ops"],
             ns("remote_ns", 1e6), l.remote as f64 / 1e6,
-            ns("save_ns", 1e3), l.save as f64 / 1e3,
+            ns("save_ns", 1e3), ns("plain_ns", 1e3), l.save as f64 / 1e3,
             ns("load_ns", 1e3), l.load as f64 / 1e3,
+            ns("read_ns", 1e3), l.read as f64 / 1e3,
+            ns("edit_ns", 1e3), l.edit as f64 / 1e3,
             k["wire_bytes"], l.wire, k["saved_bytes"], l.saved,
         );
     }

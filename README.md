@@ -800,8 +800,10 @@ that is a history of about 260,000 operations.
 history.
 
 **Speed.** `kernel-replay speed JOB...` and `crdt-oracle speed TRACES KERNEL.jsonl` time the same
-work on the same traces: typing, applying encoded operations one at a time, saving and loading.
-Both final texts are checked.
+work on the same traces: typing, applying encoded operations one at a time, saving after an edit, and
+loading. Both final texts are checked. Loro's import only stores the bytes and decodes them when they
+are first needed, while `load` decodes and checks everything, so loading is timed alone, with a read
+of the whole text and with a first edit.
 
 The text comparison catches a wrong order. With the tie-break in `place` reversed (`site > y.site`),
 the kernel's text differs from Loro's on all 64 generated traces.

@@ -244,26 +244,34 @@ neighbouring run implies.
 
 ### Time to save and load
 
-Median of 4 to 12 pairs in old, new, new, old order, with the range in brackets. Release builds,
-CPUs 0, 2, 8 and 10 of a shared i9-13900 (load about 30), Deflate. Load includes reading the whole
-text back.
+Milliseconds on 2026-12-22. "Before" is the kernel at `57595c0`; both write the same saves. Each run
+takes the best of 9 rounds, and a time here is the best of 4 runs. The ratio is the median of 4 paired
+ratios with their range, in old, new, new, old order. Release builds, CPUs 0, 2, 8 and 10 of a shared
+server (load 90 to 180), so trust the ratios more than the times.
 
-| Trace | Save before (ms) | Save (ms) | Load before (ms) | Load (ms) |
-|---|---:|---:|---:|---:|
-| sequential/automerge-paper | 0.66 | 20.1 [19.4–53.1] | 2.55 | 17.5 [8.3–25.3] |
-| sequential/seph-blog1 | 1.13 | 23.7 [18.8–41.3] | 0.30 | 19.1 [14.7–29.1] |
-| sequential/rustcode | 0.58 | 26.2 [11.6–32.3] | 0.25 | 17.6 [10.7–26.1] |
-| sequential/friendsforever_flat | 0.22 | 7.9 [6.0–11.4] | 0.09 | 5.0 [3.7–8.2] |
-| sequential/clownschool_flat | 0.24 | 7.0 [5.9–11.3] | 0.03 | 5.8 [5.3–10.7] |
-| sequential/json-crdt-blog-post | 0.18 | 8.2 [5.9–10.8] | 0.06 | 3.7 [1.9–7.1] |
-| sequential/sveltecomponent | 0.33 | 8.9 [6.4–13.6] | 0.04 | 5.8 [2.1–15.1] |
-| sequential/json-crdt-patch | 0.22 | 6.5 [6.2–9.5] | 0.06 | 4.6 [1.6–5.5] |
-| concurrent/friendsforever | 0.09 | 5.6 [5.4–9.6] | 0.03 | 0.8 [0.8–1.3] |
-| concurrent/clownschool | 0.06 | 5.2 [2.1–6.4] | 0.03 | 1.2 [0.7–3.9] |
+| Trace | Load before | Load | Ratio | Load and first edit | Deflate save before | Save | Ratio | Plain save before | Save | Ratio |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| sequential/automerge-paper | 6.63 | 2.43 | 0.37 (0.20–0.90) | 3.04 | 12.8 | 8.07 | 0.52 (0.34–0.65) | 6.51 | 1.52 | 0.21 (0.13–0.28) |
+| sequential/seph-blog1 | 10.2 | 4.22 | 0.41 (0.28–0.49) | 4.38 | 16.2 | 8.43 | 0.49 (0.36–0.57) | 10.3 | 2.55 | 0.22 (0.18–0.25) |
+| sequential/rustcode | 11.3 | 2.10 | 0.21 (0.17–0.29) | 2.22 | 22.3 | 11.8 | 0.54 (0.53–0.67) | 11.6 | 1.29 | 0.13 (0.08–0.15) |
+| sequential/friendsforever_flat | 1.91 | 0.74 | 0.42 (0.30–0.43) | 0.68 | 3.60 | 2.10 | 0.42 (0.32–0.60) | 1.64 | 0.40 | 0.24 (0.19–0.26) |
+| sequential/clownschool_flat | 3.98 | 0.69 | 0.15 (0.12–0.23) | 0.89 | 4.29 | 2.03 | 0.37 (0.33–0.55) | 2.18 | 0.33 | 0.22 (0.15–0.24) |
+| sequential/json-crdt-blog-post | 0.88 | 0.46 | 0.46 (0.37–0.52) | 0.46 | 2.90 | 1.45 | 0.24 (0.21–0.65) | 0.93 | 0.21 | 0.21 (0.18–0.33) |
+| sequential/sveltecomponent | 2.61 | 1.05 | 0.40 (0.37–0.45) | 1.10 | 4.47 | 2.08 | 0.31 (0.24–0.50) | 2.77 | 0.64 | 0.19 (0.11–0.25) |
+| sequential/json-crdt-patch | 2.30 | 0.98 | 0.41 (0.40–0.44) | 0.93 | 7.57 | 2.68 | 0.58 (0.23–0.79) | 1.87 | 0.46 | 0.24 (0.21–0.29) |
+| concurrent/friendsforever | 1.07 | 0.62 | 0.57 (0.53–0.61) | 0.58 | 3.64 | 1.70 | 0.31 (0.29–0.47) | 1.05 | 0.25 | 0.25 (0.23–0.25) |
+| concurrent/clownschool | 0.60 | 0.46 | 0.55 (0.53–0.77) | 0.42 | 1.70 | 1.41 | 0.71 (0.68–0.84) | 0.48 | 0.16 | 0.24 (0.23–0.34) |
+| scattered, 100,000 places | 151 | 76.7 | 0.45 (0.43–0.68) | 75.5 | 295 | 158 | 0.51 (0.48–0.68) | 185 | 39.7 | 0.23 (0.18–0.35) |
+| visits, 10,000 places | 67.9 | 37.9 | 0.55 (0.37–0.57) | 35.9 | 126 | 95.0 | 0.66 (0.61–0.75) | 65.0 | 17.5 | 0.27 (0.19–0.31) |
 
-The old codec copied its columns and checked nothing. `load` now rebuilds the index and checks every
-condition the kernel relies on. Edit times did not change beyond the noise (paired medians 0.85 to
-1.08), and peak memory of the whole run rose by 0 to 4%.
+`load` decodes and checks everything, so a first edit after it costs no more. Loro postpones that
+work: importing a state without history keeps each container's bytes, reading the text decodes only
+the string at their front, and the first edit decodes the runs. Loading therefore compares fairly
+with Loro only up to the first edit, which `speed` now times on both sides. Loro also keeps the bytes
+of a text that has not changed, so `speed` edits before each save.
+
+In a Deflate save, compression is most of what is left. Level 4 instead of 6 would make the text block
+of `automerge-paper` 1.3% larger and the one of `json-crdt-patch` 1.4%, so saves stay at level 6.
 
 ## Speed against Loro
 
