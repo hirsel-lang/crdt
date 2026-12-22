@@ -397,17 +397,17 @@ The kernel's own loops were then two fifths of a native save, about 930 instruct
 now take about 550. One pass forward and one back build all the number columns. An origin is looked for by
 its ID among the last few entries of a trail, and by position only when it is not there. Runs are copied a
 stretch at a time. Every save is byte for byte what it was: 67,680 saves of random edits by three replicas are
-equal, and each kernel loads the other's files. Thousands of instructions a save, in Wasm the median of five
-interleaved counts:
+equal, and each kernel loads the other's files. Thousands of instructions a save, in Wasm the median of
+three interleaved counts of 60 saves after 40 others:
 
 | Trace | Plain, now / before | Deflate before | Now | Ratio | Wasm before | Now | Ratio |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| sequential/automerge-paper | 0.63 | 32,651 | 28,271 | 0.87 | 59,405 | 52,512 | 0.88 |
-| sequential/seph-blog1 | 0.61 | 37,940 | 31,319 | 0.83 | 66,851 | 61,154 | 0.91 |
-| sequential/rustcode | 0.61 | 28,265 | 23,621 | 0.84 | 50,388 | 41,686 | 0.83 |
-| sequential/json-crdt-patch | 0.64 | 11,833 | 10,299 | 0.87 | 22,816 | 20,680 | 0.91 |
-| sequential/sveltecomponent | 0.60 | 11,475 | 9,322 | 0.81 | 19,932 | 14,796 | 0.74 |
-| generated/scattered | 0.60 | 35,406 | 29,013 | 0.82 | 60,479 | 49,367 | 0.82 |
+| sequential/automerge-paper | 0.63 | 32,651 | 28,271 | 0.87 | 61,533 | 53,337 | 0.87 |
+| sequential/seph-blog1 | 0.61 | 37,940 | 31,319 | 0.83 | 67,758 | 55,328 | 0.82 |
+| sequential/rustcode | 0.61 | 28,265 | 23,621 | 0.84 | 51,109 | 42,451 | 0.83 |
+| sequential/json-crdt-patch | 0.64 | 11,833 | 10,299 | 0.87 | 23,149 | 20,302 | 0.88 |
+| sequential/sveltecomponent | 0.60 | 11,475 | 9,322 | 0.81 | 20,734 | 16,632 | 0.80 |
+| generated/scattered | 0.60 | 35,406 | 29,013 | 0.82 | 61,747 | 50,168 | 0.81 |
 
 CPU time of the calling thread in Node 25.2.1, for the median of the first 9 saves of a loaded document. 30
 interleaved pairs a trace on a shared i9-13900 (load 30 to 35):
@@ -441,6 +441,51 @@ Deflate is now most of what is left of a save. No smaller layout came for free. 
 from matches: with zlib, Huffman codes alone make `lengths` 3 to 19% smaller than level 3 in all six texts, and
 `counters` the same size to 5% larger. `std.flate` has no such mode, and its compact encoder makes `tokens`,
 `lengths` and `counters` larger. Text at level 4 is 1.8% smaller in `rustcode`, for 29% more time on the text.
+
+### Where a load spends its time
+
+A native load of `rustcode` took 16.0 million instructions, about 1,280 a run. Reading the columns into run
+records took half of them, the index of IDs a quarter, and Inflate and the leaves the rest. Three changes,
+each measured alone, leave the saved form and every answer as they were:
+
+- The two trails hold the IDs that a later origin may name, as those of a save do. An origin was put together
+  again from the run records, and the second trail kept a list of positions that a stack does not need.
+- Two halves of a word are packed by a shift. A product and a sum are checked for overflow, which costs most
+  in Wasm.
+- The sort by ID looks up each bucket once, and the pages of the index are filled without computing the place
+  of each record anew.
+
+Thousands of instructions a load. Wasm is Node 25.2.1 with the optimizing compiler alone, the median of three
+interleaved counts of 60 loads after 40 others, which are within 0.5% of each other. The files are from an
+older version, at level 6:
+
+| Trace | Native before | Now | Ratio | Wasm before | Now | Ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| sequential/automerge-paper | 16,698 | 15,128 | 0.91 | 29,802 | 28,032 | 0.94 |
+| sequential/seph-blog1 | 22,665 | 20,388 | 0.90 | 38,634 | 36,091 | 0.93 |
+| sequential/rustcode | 16,038 | 14,505 | 0.90 | 28,346 | 26,649 | 0.94 |
+| sequential/json-crdt-patch | 6,136 | 5,603 | 0.91 | 12,033 | 11,431 | 0.95 |
+| sequential/sveltecomponent | 7,550 | 6,832 | 0.90 | 13,849 | 13,024 | 0.94 |
+| generated/scattered | 21,721 | 19,767 | 0.91 | 37,429 | 35,221 | 0.94 |
+
+CPU time of the calling thread in Node, now over before, 20 interleaved pairs a trace on a shared i9-13900.
+"First" is the median of the first 9 loads, "settled" the mean of loads 41 to 60:
+
+| Trace | First loads | Settled loads |
+|---|---:|---:|
+| sequential/automerge-paper | 0.95 (0.93–0.98) | 0.95 (0.92–0.97) |
+| sequential/seph-blog1 | 0.94 (0.91–0.97) | 0.94 (0.91–0.97) |
+| sequential/rustcode | 0.93 (0.92–0.97) | 0.96 (0.90–1.00) |
+| sequential/json-crdt-patch | 0.92 (0.88–0.96) | 0.96 (0.93–1.08) |
+| sequential/sveltecomponent | 0.96 (0.94–0.98) | 0.95 (0.91–1.01) |
+| All 100 pairs | 0.95 (0.93–0.96) | 0.95 (0.93–0.97) |
+
+Saves in the same runs are at 0.99 (0.99–1.00). Both kernels gave the same verdict, and the same text, on
+548,794 damaged saves under a right checksum. The browser module is 1.3% smaller.
+
+Placing each record of the index by the count of lower IDs, from a set of bits, needs no sort but took 5 to 8%
+more native instructions a load than the sort did: it passes over the records three times, and a native build
+counts bits in about a dozen instructions.
 
 ## Browser size against Loro
 
