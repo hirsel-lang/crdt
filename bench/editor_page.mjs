@@ -1,7 +1,8 @@
-// One arm on one trace, for bench/editor.mjs: ?arm=hirsel or ?arm=loro, &trace=FILE.json. The arm's
-// code is fetched, compiled and used for the first time inside this page.
+// One arm on one trace, for bench/editor.mjs: ?page=edit or ?page=open, &arm=NAME, &trace=NAME. The
+// arm's code is fetched, compiled and used for the first time inside this page.
 const ROUNDS = 9;
 const KEYS = 2000;
+const OPENS = 6;
 const LIMITS = { bytes: 1n << 30n, steps: 1n << 50n };
 
 const got = (o, what) => {
@@ -16,9 +17,9 @@ const some = (o, what) => {
 
 // Every arm: `blank` and `load` open a document; `insert` and `erase` make one local edit;
 // `sent` ends a transaction.
-async function hirsel() {
-  const { load } = await import('./hirsel/index.js');
-  const binding = await load(await fetch('./hirsel/compute.wasm'));
+async function hirsel(name) {
+  const { load } = await import(`./${name}/index.js`);
+  const binding = await load(await fetch(`./${name}/compute.wasm`));
   const open = binding.open.modules.doc.entries;
   const doc = m => {
     const step = m.step.modules.doc.entries, view = m.view.modules.doc.entries;
@@ -31,7 +32,8 @@ async function hirsel() {
       close: () => m.close(),
     };
   };
-  let site = 1;
+  // A site must be new to the text, and the saves hold the edit page's.
+  let site = q.get('page') === 'open' ? 1000 : 1;
   return {
     blank: () => doc(got(open.blank(site++, LIMITS), 'blank')),
     load: saved => {
@@ -66,10 +68,13 @@ const median = xs => xs.sort((a, b) => a - b)[xs.length >> 1];
 // Between rounds, a turn of the event loop for what the arm does in the background.
 const turn = () => new Promise(r => setTimeout(r, 5));
 
-async function measure() {
-  const q = new URL(location.href).searchParams;
+const q = new URL(location.href).searchParams;
+const code = () => q.get('arm') === 'loro' ? loro() : hirsel(q.get('arm'));
+const trace = async () => (await fetch(`./traces/${q.get('trace')}.json`)).json();
+
+async function edit() {
   const t0 = performance.now();
-  const arm = await { hirsel, loro }[q.get('arm')]();
+  const arm = await code();
   const first = arm.blank();
   first.insert(0, 'x');
   first.sent();
@@ -77,7 +82,7 @@ async function measure() {
   const start = performance.now() - t0;
   first.close();
 
-  const { txns, end } = await (await fetch(`./traces/${q.get('trace')}`)).json();
+  const { txns, end } = await trace();
   await turn();
   const d = arm.blank();
   const e0 = performance.now();
@@ -140,12 +145,40 @@ async function measure() {
     load_read_ms: median(times.read),
     load_edit_ms: median(times.edit),
     saved_bytes: saved.length,
+    saved: btoa(Array.from(saved, b => String.fromCharCode(b)).join('')),
   };
+}
+
+// The first loads of a page that has run nothing else.
+async function open() {
+  const t0 = performance.now();
+  const arm = await code();
+  const saved = new Uint8Array(await (await fetch(`./traces/${q.get('trace')}.${q.get('arm')}`)).arrayBuffer());
+  const row = {}, texts = [];
+  for (let i = 1; i <= OPENS; i++) {
+    const a = performance.now();
+    const x = arm.load(saved);
+    const b = performance.now();
+    const text = x.read();
+    const c = performance.now();
+    x.insert(text.length >> 1, 'x');
+    x.sent();
+    const e = performance.now();
+    texts.push(text);
+    x.close();
+    if (i === 1) row.open_ms = c - t0;
+    row[`load${i}_ms`] = b - a;
+    row[`load${i}_edit_ms`] = e - a;
+    await turn();
+  }
+  const { end } = await trace();
+  if (texts.some(t => t !== end)) throw new Error('a loaded text is wrong');
+  return row;
 }
 
 const done = body => fetch('/done', { method: 'POST', body: JSON.stringify(body) });
 try {
-  await done(await measure());
+  await done(await { edit, open }[q.get('page')]());
 } catch (err) {
   await done({ error: String(err && err.stack || err) });
 }

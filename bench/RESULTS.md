@@ -314,8 +314,34 @@ of these.
 | sequential/sveltecomponent | 9,320 | 8,665 | 0.93 | 16,979 | 14,957 | 0.88 | 17,304 | 14,700 | 0.85 | 28,966 | 23,055 | 0.80 | 16,563 | 16,447 |
 | generated/scattered | 27,524 | 24,644 | 0.90 | 53,105 | 37,914 | 0.71 | 55,781 | 43,532 | 0.78 | 93,239 | 67,767 | 0.73 | 43,721 | 44,601 |
 
-In Chrome the two builds, paired as below on three of the traces, differ by less than the noise: over 8 or 10
-pairs every range of load and save times spans 1. The browser tables below are from `ce1d927`'s kernel.
+In Chrome, paired as in the next section, a page's first load falls in three of the five traces and its sixth
+in four; the save is conclusive only in `rustcode`. Ratios to the kernel at `ce1d927`. "Load" is the median
+of 9 in a page that has replayed the trace; the first and sixth are a fresh page's:
+
+| Trace | Open | First load | Sixth load | Load | Save | Edits | Key |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| sequential/automerge-paper | 0.94 (0.89–1.00) | 0.89 (0.80–0.95) | 0.89 (0.82–0.95) | 0.92 (0.76–1.02) | 0.86 (0.77–1.01) | 1.01 (0.92–1.06) | 1.10 (1.02–1.28) |
+| sequential/seph-blog1 | 0.91 (0.83–0.99) | 0.85 (0.77–0.94) | 0.76 (0.67–0.86) | 0.92 (0.85–1.02) | 0.88 (0.78–1.03) | 1.04 (0.93–1.21) | 1.02 (0.96–1.09) |
+| sequential/rustcode | 1.00 (0.93–1.04) | 0.86 (0.81–0.97) | 0.95 (0.85–1.07) | 0.85 (0.78–1.14) | 0.75 (0.65–0.84) | 1.10 (1.04–1.17) | 0.80 (0.64–0.97) |
+| sequential/json-crdt-patch | 1.00 (0.95–1.08) | 0.94 (0.87–1.01) | 0.82 (0.58–0.91) | 0.75 (0.61–0.95) | 0.80 (0.56–1.08) | 1.02 (0.85–1.22) | 0.93 (0.80–1.36) |
+| sequential/sveltecomponent | 0.98 (0.93–1.07) | 0.94 (0.87–1.02) | 0.83 (0.73–0.87) | 0.87 (0.65–0.95) | 0.95 (0.87–1.17) | 0.98 (0.91–1.06) | 0.93 (0.72–1.23) |
+
+Edits and keys were not meant to change. Edits in `rustcode` and keys in `automerge-paper` are slower in
+this run, and nothing explains it yet.
+
+A load now also reserves the inflated bytes before it decodes them, never more than 1032 for each byte
+that arrived. The buffer no longer grows and copies its way up, which costs most while a page's code is
+new. The first load falls in four of the five traces, by 21% to 30%. One later load, the second or the
+third, is slower in three. The time with the reserve over the time without, for the loads of a fresh page in
+order:
+
+| Trace | Open | First load | Second | Third | Fourth | Fifth | Sixth |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| sequential/automerge-paper | 0.90 (0.83–0.98) | 0.79 (0.74–0.87) | 1.16 (0.92–1.32) | 1.06 (1.02–1.16) | 0.97 (0.91–1.04) | 0.87 (0.78–0.94) | 1.01 (0.92–1.13) |
+| sequential/seph-blog1 | 0.92 (0.86–1.02) | 0.88 (0.78–1.02) | 1.35 (1.15–1.57) | 1.07 (0.98–1.25) | 0.91 (0.85–1.04) | 1.00 (0.86–1.19) | 0.86 (0.84–0.96) |
+| sequential/rustcode | 0.86 (0.81–0.89) | 0.75 (0.71–0.85) | 0.97 (0.83–1.24) | 1.28 (1.13–1.39) | 1.01 (0.92–1.16) | 0.98 (0.92–1.07) | 0.93 (0.80–1.04) |
+| sequential/json-crdt-patch | 0.87 (0.79–0.91) | 0.70 (0.66–0.78) | 1.10 (0.90–1.36) | 0.99 (0.84–1.32) | 1.06 (0.93–1.27) | 0.94 (0.83–1.02) | 0.87 (0.79–0.93) |
+| sequential/sveltecomponent | 0.91 (0.85–0.98) | 0.75 (0.68–0.90) | 1.05 (0.84–1.22) | 1.01 (0.92–1.19) | 0.99 (0.91–1.17) | 0.93 (0.82–0.99) | 0.86 (0.64–0.92) |
 
 ## Browser size against Loro
 
@@ -326,45 +352,58 @@ receive, read, and a Deflate save. `bench/editor.mjs` runs it beside the web bui
 
 ```
 hirsel sdk ts bench/editor --target wasm32-unknown-unknown -o SDK_DIR
-node bench/editor.mjs SDK_DIR LORO_DIR TRACES_DIR CHROME_DIR 4 [TRACE...]
+node bench/editor.mjs SDK_DIR[,SDK_DIR...] LORO_DIR TRACES_DIR CHROME_DIR 8 40 [TRACE...]
 ```
 
 | Bytes | Wasm | gzip | brotli | JavaScript | gzip | brotli |
 |---|---:|---:|---:|---:|---:|---:|
-| Hirsel | 459,430 | 143,409 | 102,285 | 32,710 | 10,394 | 9,349 |
+| Hirsel | 463,750 | 143,970 | 103,244 | 32,710 | 10,398 | 9,340 |
 | Loro | 4,201,224 | 1,413,644 | 980,455 | 348,097 | 47,665 | 37,378 |
 
 Loro's build holds its whole library, with lists, maps, trees and history; the kernel's holds one text.
 
 The script also times start-up, edits, save and load. Milliseconds, or microseconds a key, on
-2026-12-22 in Chrome for Testing 158.0.8127.88 on an i9-13900 that other work shared (load 97 to 112).
-Each figure is the median of 4 runs, each in a new browser, and the ratio is the median of the 4 paired
-ratios with their range, in the order A B B A. Each trace kept to two physical cores: CPUs 0 and 2, 4
-and 6, or 8 and 10. Every run ended with the trace's text. The ranges are wide: where one spans 1, as in
-"Edits" for three traces and "Load, edit" for `json-crdt-patch`, the result is inconclusive.
+2026-12-22 in Chrome for Testing 158.0.8127.88 on two i9-13900 servers that other work shared (load 48 to
+160). Every run is a new browser and ends with the trace's text. Each server ran 8 rounds of the page that
+edits and 40 of the page that only opens a save. A round runs every build once, every second round in reverse
+order, so the builds compared, the two older kernels among them, share the same minutes. Each trace kept to
+two physical cores. Times are medians, and a ratio is the median of the 16 or 80 paired ratios with its 95%
+interval by the sign test. An interval that spans 1 is inconclusive.
 
 "Start" runs from fetching the code to the first edit read back. "Edits" replays the trace, "Key" is one
 insert at a random place in the finished text, and "Save" is Deflate here and state without history in
 Loro. "Load, edit" ends after the first edit, which is where the two are comparable (see "Time to save
-and load").
+and load"). These loads are the median of 9 in a page that has replayed the trace.
 
 | Trace | Start | Loro | Ratio | Edits | Loro | Ratio | Key, µs | Loro | Ratio |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| sequential/automerge-paper | 42.9 | 132 | 0.34 (0.18–0.54) | 3082 | 1977 | 1.49 (0.89–3.49) | 21.7 | 10.6 | 2.31 (1.36–3.74) |
-| sequential/seph-blog1 | 45.6 | 99.9 | 0.47 (0.35–0.57) | 1670 | 1114 | 1.73 (1.33–1.82) | 15.9 | 8.17 | 2.27 (1.58–2.91) |
-| sequential/rustcode | 58.1 | 120 | 0.48 (0.25–0.64) | 800 | 701 | 1.04 (0.90–1.82) | 27.0 | 10.4 | 3.13 (1.64–5.13) |
-| sequential/json-crdt-patch | 47.1 | 96.1 | 0.46 (0.40–0.51) | 354 | 333 | 1.07 (0.95–1.18) | 22.8 | 8.76 | 2.49 (2.12–2.77) |
-| sequential/sveltecomponent | 42.0 | 92.9 | 0.45 (0.41–0.84) | 338 | 260 | 1.32 (1.29–1.41) | 20.4 | 9.24 | 2.21 (1.58–2.73) |
+| sequential/automerge-paper | 31.4 | 58.7 | 0.54 (0.49–0.68) | 1746 | 1156 | 1.68 (1.63–1.80) | 14.2 | 6.14 | 2.30 (1.74–2.61) |
+| sequential/seph-blog1 | 34.4 | 71.0 | 0.43 (0.41–0.58) | 1199 | 627 | 1.75 (1.59–1.87) | 12.8 | 5.43 | 2.45 (1.50–2.85) |
+| sequential/rustcode | 38.3 | 72.4 | 0.49 (0.43–0.59) | 549 | 380 | 1.37 (1.23–1.45) | 16.2 | 8.33 | 2.17 (1.92–2.99) |
+| sequential/json-crdt-patch | 47.1 | 89.7 | 0.61 (0.44–0.75) | 351 | 313 | 1.21 (1.12–1.39) | 26.8 | 15.5 | 2.00 (1.62–2.47) |
+| sequential/sveltecomponent | 40.9 | 81.5 | 0.42 (0.40–0.51) | 381 | 252 | 1.31 (1.08–1.64) | 24.6 | 12.0 | 1.78 (1.56–2.56) |
 
 | Trace | Save | Loro | Ratio | Load, read | Loro | Ratio | Load, edit | Loro | Ratio |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| sequential/automerge-paper | 21.9 | 9.34 | 2.33 (1.15–6.42) | 8.38 | 0.90 | 9.50 (7.33–15.79) | 11.2 | 4.28 | 2.07 (1.29–6.97) |
-| sequential/seph-blog1 | 15.1 | 10.9 | 1.57 (1.22–1.79) | 7.59 | 0.68 | 11.05 (10.57–15.68) | 10.6 | 3.19 | 3.24 (1.71–3.57) |
-| sequential/rustcode | 21.0 | 8.93 | 2.81 (1.41–4.42) | 9.31 | 0.80 | 11.89 (7.22–13.77) | 10.9 | 1.79 | 6.14 (4.09–6.69) |
-| sequential/json-crdt-patch | 8.16 | 6.17 | 1.49 (1.05–2.52) | 3.38 | 0.62 | 5.61 (4.56–9.08) | 2.44 | 2.13 | 1.38 (0.80–1.87) |
-| sequential/sveltecomponent | 5.99 | 1.08 | 4.97 (3.90–5.70) | 3.20 | 0.49 | 5.62 (3.24–7.70) | 2.50 | 1.09 | 2.91 (1.78–3.29) |
+| sequential/automerge-paper | 11.4 | 4.76 | 2.28 (2.00–2.62) | 5.32 | 0.88 | 6.93 (4.71–8.67) | 5.62 | 3.10 | 1.21 (1.14–1.46) |
+| sequential/seph-blog1 | 12.1 | 5.05 | 2.25 (2.02–2.85) | 7.04 | 0.71 | 10.85 (7.36–12.71) | 6.43 | 3.28 | 1.62 (1.37–1.80) |
+| sequential/rustcode | 9.53 | 5.16 | 2.32 (1.89–2.98) | 4.87 | 0.79 | 6.75 (4.70–8.81) | 5.13 | 1.89 | 2.97 (2.24–3.99) |
+| sequential/json-crdt-patch | 7.70 | 5.98 | 1.51 (1.24–1.93) | 2.30 | 0.65 | 3.44 (3.16–4.09) | 2.24 | 1.91 | 1.11 (1.04–1.39) |
+| sequential/sveltecomponent | 6.83 | 1.11 | 6.01 (4.58–6.72) | 2.37 | 0.53 | 4.61 (4.14–6.13) | 2.27 | 0.87 | 2.65 (2.53–2.78) |
 
-Hirsel starts in about half the time or less. It is slower in every other conclusive row.
+A page that opens a saved text pays for the first load, with its code still cold. "Open" runs from fetching
+the code to the text read, and "First load" is the load alone.
+
+| Trace | Open | Loro | Ratio | First load | Loro | Ratio | First load, edit | Loro | Ratio |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| sequential/automerge-paper | 62.9 | 82.0 | 0.77 (0.72–0.84) | 28.2 | 17.0 | 1.70 (1.59–1.81) | 34.2 | 31.0 | 1.09 (1.04–1.21) |
+| sequential/seph-blog1 | 74.7 | 83.7 | 0.84 (0.80–0.90) | 37.4 | 16.4 | 2.34 (2.15–2.73) | 42.6 | 33.2 | 1.40 (1.22–1.53) |
+| sequential/rustcode | 85.0 | 108 | 0.80 (0.74–0.87) | 37.8 | 17.2 | 1.97 (1.67–2.15) | 45.6 | 32.2 | 1.30 (1.19–1.40) |
+| sequential/json-crdt-patch | 73.4 | 102 | 0.71 (0.68–0.77) | 29.2 | 17.3 | 1.54 (1.44–1.68) | 37.0 | 32.5 | 1.07 (1.01–1.16) |
+| sequential/sveltecomponent | 77.3 | 102 | 0.72 (0.67–0.79) | 28.8 | 16.0 | 1.54 (1.29–1.77) | 37.1 | 23.7 | 1.33 (1.17–1.59) |
+
+Hirsel starts in about half the time and opens a saved text sooner, because its code is a tenth of the size.
+Once both are running, Loro is faster in every row.
 
 ## Speed against Loro
 

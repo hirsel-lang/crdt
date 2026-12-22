@@ -1080,6 +1080,8 @@ fn take_block(b: Bytes, mut at: u64, most: u64, over: LoadError) -> Result[Bytes
         list.append(mut out, raw)
         return Ok(out)
     }
+    // Deflate makes at most 1032 bytes of one.
+    list.reserve(mut out, std.order.min(n, held * 1032))
     match std.flate.decode(mut out, Raw, raw, n) {
         Ok(()) => {},
         Error(_) => return Error(Damaged),
