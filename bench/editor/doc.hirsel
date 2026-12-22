@@ -1,0 +1,54 @@
+// What a page needs from one text: the generated binding keeps a `Doc` in Wasm memory, and each
+// edit returns the messages to send.
+pub type Doc {
+    text: crdt.Text,
+    author: crdt.Author
+}
+
+pub fn blank(site: u32) -> Doc {
+    Doc(text: crdt.new(0), author: crdt.Author(site, counter: 0))
+}
+
+// `site` must be new to the text, since its counter starts at 0.
+pub fn restore(saved: Bytes, site: u32) -> Result[Doc, ()] {
+    match crdt.load(saved, 0xFFFF_FFFF) {
+        Ok(take text) => Ok(Doc(text: take text, author: crdt.Author(site, counter: 0))),
+        Error(_) => Error(()),
+    }
+}
+
+pub fn insert(mut d: Doc, at: u64, text: String) -> Option[List[crdt.Op]] {
+    let mut ops: List[crdt.Op] = list.new()
+    match crdt.insert(mut d.text, mut d.author, mut ops, at, text) {
+        Ok(()) => Some(ops),
+        Error(_) => None,
+    }
+}
+
+pub fn erase(mut d: Doc, at: u64, count: u64) -> Option[List[crdt.Op]] {
+    let mut ops: List[crdt.Op] = list.new()
+    match crdt.delete(mut d.text, mut ops, at, count) {
+        Ok(()) => Some(ops),
+        Error(_) => None,
+    }
+}
+
+pub fn receive(mut d: Doc, op: crdt.Op) -> Option[List[crdt.Edit]] {
+    let mut edits: List[crdt.Edit] = list.new()
+    match crdt.apply(mut d.text, mut edits, op) {
+        Ok(()) => Some(edits),
+        Error(_) => None,
+    }
+}
+
+pub fn read(d: Doc) -> String {
+    let mut text = string.new()
+    let _ = crdt.read(d.text, mut text, 0, crdt.len(d.text))
+    text
+}
+
+pub fn saved(d: Doc) -> Bytes {
+    let mut out: Bytes = list.new()
+    crdt.save(d.text, mut out, Deflate)
+    out
+}

@@ -565,7 +565,8 @@ after every sample against the 320 KiB benchmark limit. The browser arm holds a 
 between calls, so each of its calls loads and saves the text.
 
 The native program also replays the editing traces (`bench/traces.mjs`) to report runs
-and saved bytes per live scalar. Commands and measurements are in
+and saved bytes per live scalar. `bench/editor.mjs` compares the Wasm build with Loro's in Chrome:
+size, start-up, edits, save and load. Commands and measurements are in
 [`bench/RESULTS.md`](bench/RESULTS.md).
 
 ## Laws

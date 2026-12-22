@@ -270,8 +270,54 @@ the string at their front, and the first edit decodes the runs. Loading therefor
 with Loro only up to the first edit, which `speed` now times on both sides. Loro also keeps the bytes
 of a text that has not changed, so `speed` edits before each save.
 
+Beside Loro 1.19.1, in its own Rust build, on the same server (load 30 to 90): milliseconds, each the
+best of 3 runs, and the median of 3 paired ratios with their range. Loro saves its state without
+history. "Generated" are the oracle's own long traces, with as long a text as those above and fewer
+edits.
+
+| Trace | Load | Loro | Load and first edit | Loro | Now / Loro | Deflate save | Loro | Now / Loro | Plain save / Loro |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| sequential/automerge-paper | 2.84 | 0.09 | 2.77 | 10.2 | 0.23 (0.11–0.29) | 7.43 | 14.3 | 0.39 (0.18–0.54) | 0.09 (0.04–0.12) |
+| sequential/seph-blog1 | 2.76 | 0.07 | 2.68 | 4.96 | 0.78 (0.54–0.81) | 5.68 | 8.74 | 0.84 (0.65–0.89) | 0.25 (0.19–0.28) |
+| sequential/rustcode | 1.68 | 0.04 | 1.62 | 0.57 | 2.82 (1.87–2.95) | 4.30 | 0.99 | 4.34 (2.68–4.53) | 1.07 (0.65–1.13) |
+| sequential/friendsforever_flat | 0.70 | 0.06 | 0.71 | 2.32 | 0.30 (0.30–0.34) | 1.86 | 3.69 | 0.52 (0.49–0.57) | 0.11 (0.10–0.12) |
+| sequential/clownschool_flat | 0.88 | 0.05 | 0.88 | 2.07 | 0.36 (0.35–0.43) | 2.18 | 2.62 | 0.65 (0.61–0.83) | 0.14 (0.14–0.18) |
+| sequential/json-crdt-blog-post | 0.40 | 0.04 | 0.40 | 1.44 | 0.35 (0.28–0.44) | 1.21 | 1.52 | 0.78 (0.77–1.21) | 0.12 (0.11–0.19) |
+| sequential/sveltecomponent | 1.12 | 0.02 | 1.10 | 0.26 | 4.22 (4.10–4.31) | 2.18 | 0.38 | 5.57 (5.06–5.71) | 1.69 (1.52–1.71) |
+| sequential/json-crdt-patch | 0.86 | 0.05 | 0.84 | 1.40 | 0.65 (0.60–0.65) | 2.41 | 2.08 | 1.17 (1.16–1.18) | 0.22 (0.22–0.22) |
+| concurrent/friendsforever | 0.36 | 0.04 | 0.35 | 2.15 | 0.16 (0.14–0.26) | 1.04 | 2.69 | 0.37 (0.30–0.57) | 0.05 (0.04–0.08) |
+| concurrent/clownschool | 0.29 | 0.05 | 0.28 | 2.21 | 0.11 (0.10–0.19) | 0.92 | 3.36 | 0.23 (0.13–0.27) | 0.03 (0.01–0.03) |
+| generated/scattered | 2.88 | 0.12 | 3.07 | 1.99 | 1.54 (1.30–1.63) | 8.07 | 2.58 | 2.90 (2.19–3.73) | 0.50 (0.38–0.75) |
+| generated/visits | 2.10 | 0.12 | 2.03 | 2.38 | 0.91 (0.85–0.92) | 6.82 | 3.37 | 2.02 (1.90–3.77) | 0.26 (0.13–0.26) |
+
+Loro's state has no deleted text, while a save keeps every tombstone until `compact`. The recorded
+traces where Loro is ahead, `rustcode` and `sveltecomponent`, are the two whose saves `compact` shrinks
+most (table above).
+
 In a Deflate save, compression is most of what is left. Level 4 instead of 6 would make the text block
 of `automerge-paper` 1.3% larger and the one of `json-crdt-patch` 1.4%, so saves stay at level 6.
+
+## Browser size against Loro
+
+`bench/editor` (`local/crdt_editor`) puts the kernel behind a Hirsel compute machine: insert, erase,
+receive, read, and a Deflate save. `bench/editor.mjs` runs it beside the web build of the npm package
+`loro-crdt` 1.19.1, whose integrity value is
+`sha512-i0CO94+fJEbmdsl2FrJQXmH/5MzvsTmzH8nrHK6BU0IZSZlbnFaWQ7nzZPKAGxUW3avTzxCVN8w1MJ6lrtIkmQ==`.
+
+```
+hirsel sdk ts bench/editor --target wasm32-unknown-unknown -o SDK_DIR
+node bench/editor.mjs SDK_DIR LORO_DIR TRACES_DIR CHROME_DIR
+```
+
+| Bytes | Wasm | gzip | brotli | JavaScript | gzip | brotli |
+|---|---:|---:|---:|---:|---:|---:|
+| Hirsel | 459,430 | 143,409 | 102,285 | 32,710 | 10,394 | 9,349 |
+| Loro | 4,201,224 | 1,413,644 | 980,455 | 348,097 | 47,665 | 37,378 |
+
+Loro's build holds its whole library, with lists, maps, trees and history; the kernel's holds one text.
+
+The script also times start-up, edits, save and load. Both arms reach the text of each of its five
+traces. No times are given here: it has not yet run on a machine fit for timing.
 
 ## Speed against Loro
 

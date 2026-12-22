@@ -21,6 +21,7 @@ jobs:
         packages/crdt/tests
         oracle/kernel
         bench
+        bench/editor
       tests: packages/crdt/tests
       add-paths: packages/crdt
       test-timeout: 600

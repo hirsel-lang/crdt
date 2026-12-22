@@ -1,0 +1,23 @@
+pkg_v1.Package(
+    name: "local/crdt_editor",
+    version: "1.0.0",
+    min_hirsel: "0.4.4",
+    description: Some("One replica of hirsel.ai/crdt held in a page between calls, for bench/editor.mjs."),
+    charge: ChargeV1,
+    sources: [("doc.hirsel", "doc")],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("crdt", Path(package: "hirsel.ai/crdt", major: 1, path: "../../packages/crdt", authority: [])),
+    ],
+    compute: Some(Compute(memory_pages: 1024)),
+    compute_state: Some("doc.Doc"),
+    compute_exports: Some([
+        "doc.blank",
+        "doc.restore",
+        "doc.insert",
+        "doc.erase",
+        "doc.receive",
+        "doc.read",
+        "doc.saved",
+    ]),
+)
