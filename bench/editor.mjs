@@ -1,6 +1,6 @@
 // The kernel's Wasm build beside Loro's, in Chrome for Testing: size, start-up, edits, save and load.
 //
-//   node bench/editor.mjs SDK_DIR LORO_DIR TRACES_DIR CHROME_DIR [PAIRS]
+//   node bench/editor.mjs SDK_DIR LORO_DIR TRACES_DIR CHROME_DIR [PAIRS] [TRACE...]
 //
 // SDK_DIR is `hirsel sdk ts bench/editor --target wasm32-unknown-unknown -o SDK_DIR`. LORO_DIR is
 // `web/` of the unpacked loro-crdt package, whose digest is in bench/RESULTS.md. TRACES_DIR is
@@ -12,12 +12,17 @@ import { extname, join } from 'node:path';
 import { brotliCompressSync, gunzipSync, gzipSync } from 'node:zlib';
 import { serve, chrome } from './chrome.mjs';
 
-const [sdk, loro, traces, chromeDir, pairs = '4'] = process.argv.slice(2);
+const [sdk, loro, traces, chromeDir, pairs = '4', ...only] = process.argv.slice(2);
 if (!chromeDir) {
-  console.error('usage: node bench/editor.mjs SDK_DIR LORO_DIR TRACES_DIR CHROME_DIR [PAIRS]');
+  console.error('usage: node bench/editor.mjs SDK_DIR LORO_DIR TRACES_DIR CHROME_DIR [PAIRS] [TRACE...]');
   process.exit(2);
 }
-const TRACES = ['automerge-paper', 'ascii_only/seph-blog1', 'ascii_only/rustcode', 'ascii_only/json-crdt-patch', 'sveltecomponent'];
+const ALL = ['automerge-paper', 'ascii_only/seph-blog1', 'ascii_only/rustcode', 'ascii_only/json-crdt-patch', 'sveltecomponent'];
+const TRACES = only.length ? only.map(n => {
+  const t = ALL.find(t => t.split('/').at(-1) === n);
+  if (!t) throw new Error(`no trace ${n}`);
+  return t;
+}) : ALL;
 const ARMS = ['hirsel', 'loro'];
 
 // What a page downloads: the Wasm module and the JavaScript its entry imports.

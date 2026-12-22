@@ -178,6 +178,9 @@ hirsel sdk ts bench --locked --target wasm32-unknown-unknown \
 node bench/browser.mjs SDK OUT ~/.local/share/hirsel-browser/current PROFILE --d-cap
 ```
 
+Those are the arguments of that commit. `browser.mjs` now takes a document and a sample count in place
+of `PROFILE --d-cap`, and its SDK also needs `--entry local/crdt_bench@1/calls/length`.
+
 The two random-index fixtures each encode to 327,552 bytes. The ASCII fixture has
 5,000 runs and 46,572 scalars. The wide fixture has four settled runs and 109,096 scalars.
 The typing fixtures start at 317,552 and 307,552 bytes, respectively, and use the reserved
@@ -306,7 +309,7 @@ receive, read, and a Deflate save. `bench/editor.mjs` runs it beside the web bui
 
 ```
 hirsel sdk ts bench/editor --target wasm32-unknown-unknown -o SDK_DIR
-node bench/editor.mjs SDK_DIR LORO_DIR TRACES_DIR CHROME_DIR
+node bench/editor.mjs SDK_DIR LORO_DIR TRACES_DIR CHROME_DIR 4 [TRACE...]
 ```
 
 | Bytes | Wasm | gzip | brotli | JavaScript | gzip | brotli |
@@ -316,8 +319,35 @@ node bench/editor.mjs SDK_DIR LORO_DIR TRACES_DIR CHROME_DIR
 
 Loro's build holds its whole library, with lists, maps, trees and history; the kernel's holds one text.
 
-The script also times start-up, edits, save and load. Both arms reach the text of each of its five
-traces. No times are given here: it has not yet run on a machine fit for timing.
+The script also times start-up, edits, save and load. Milliseconds, or microseconds a key, on
+2026-12-22 in Chrome for Testing 158.0.8127.88 on an i9-13900 that other work shared (load 97 to 112).
+Each figure is the median of 4 runs, each in a new browser, and the ratio is the median of the 4 paired
+ratios with their range, in the order A B B A. Each trace kept to two physical cores: CPUs 0 and 2, 4
+and 6, or 8 and 10. Every run ended with the trace's text. The ranges are wide: where one spans 1, as in
+"Edits" for three traces and "Load, edit" for `json-crdt-patch`, the result is inconclusive.
+
+"Start" runs from fetching the code to the first edit read back. "Edits" replays the trace, "Key" is one
+insert at a random place in the finished text, and "Save" is Deflate here and state without history in
+Loro. "Load, edit" ends after the first edit, which is where the two are comparable (see "Time to save
+and load").
+
+| Trace | Start | Loro | Ratio | Edits | Loro | Ratio | Key, µs | Loro | Ratio |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| sequential/automerge-paper | 42.9 | 132 | 0.34 (0.18–0.54) | 3082 | 1977 | 1.49 (0.89–3.49) | 21.7 | 10.6 | 2.31 (1.36–3.74) |
+| sequential/seph-blog1 | 45.6 | 99.9 | 0.47 (0.35–0.57) | 1670 | 1114 | 1.73 (1.33–1.82) | 15.9 | 8.17 | 2.27 (1.58–2.91) |
+| sequential/rustcode | 58.1 | 120 | 0.48 (0.25–0.64) | 800 | 701 | 1.04 (0.90–1.82) | 27.0 | 10.4 | 3.13 (1.64–5.13) |
+| sequential/json-crdt-patch | 47.1 | 96.1 | 0.46 (0.40–0.51) | 354 | 333 | 1.07 (0.95–1.18) | 22.8 | 8.76 | 2.49 (2.12–2.77) |
+| sequential/sveltecomponent | 42.0 | 92.9 | 0.45 (0.41–0.84) | 338 | 260 | 1.32 (1.29–1.41) | 20.4 | 9.24 | 2.21 (1.58–2.73) |
+
+| Trace | Save | Loro | Ratio | Load, read | Loro | Ratio | Load, edit | Loro | Ratio |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| sequential/automerge-paper | 21.9 | 9.34 | 2.33 (1.15–6.42) | 8.38 | 0.90 | 9.50 (7.33–15.79) | 11.2 | 4.28 | 2.07 (1.29–6.97) |
+| sequential/seph-blog1 | 15.1 | 10.9 | 1.57 (1.22–1.79) | 7.59 | 0.68 | 11.05 (10.57–15.68) | 10.6 | 3.19 | 3.24 (1.71–3.57) |
+| sequential/rustcode | 21.0 | 8.93 | 2.81 (1.41–4.42) | 9.31 | 0.80 | 11.89 (7.22–13.77) | 10.9 | 1.79 | 6.14 (4.09–6.69) |
+| sequential/json-crdt-patch | 8.16 | 6.17 | 1.49 (1.05–2.52) | 3.38 | 0.62 | 5.61 (4.56–9.08) | 2.44 | 2.13 | 1.38 (0.80–1.87) |
+| sequential/sveltecomponent | 5.99 | 1.08 | 4.97 (3.90–5.70) | 3.20 | 0.49 | 5.62 (3.24–7.70) | 2.50 | 1.09 | 2.91 (1.78–3.29) |
+
+Hirsel starts in about half the time or less. It is slower in every other conclusive row.
 
 ## Speed against Loro
 

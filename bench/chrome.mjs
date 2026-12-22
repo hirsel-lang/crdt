@@ -51,9 +51,9 @@ export async function serve(script, mounts, line) {
   };
 }
 
-// `visit(url)` opens a page in a new browser with a profile of its own, or in `profile`, and
-// returns what ends that browser.
-export async function chrome(dir, profile) {
+// `visit(url)` opens a page in a new browser with a profile of its own, and returns what ends that
+// browser.
+export async function chrome(dir) {
   const port = 9515 + Math.floor(Math.random() * 1000);
   const driver = spawn(join(dir, 'chromedriver'), [`--port=${port}`], { stdio: 'ignore' });
   const wd = async (method, path, body) => {
@@ -70,7 +70,7 @@ export async function chrome(dir, profile) {
   return {
     close: () => driver.kill(),
     visit: async url => {
-      const own = profile ?? mkdtempSync(join(tmpdir(), 'crdt-chrome-'));
+      const own = mkdtempSync(join(tmpdir(), 'crdt-chrome-'));
       const session = await wd('POST', '/session', {
         capabilities: { alwaysMatch: { browserName: 'chrome', 'goog:chromeOptions': {
           binary: join(dir, 'chrome'),
@@ -82,7 +82,7 @@ export async function chrome(dir, profile) {
       await wd('POST', `/session/${id}/url`, { url });
       return async () => {
         await wd('DELETE', `/session/${id}`);
-        if (!profile) rmSync(own, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+        rmSync(own, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
       };
     },
   };

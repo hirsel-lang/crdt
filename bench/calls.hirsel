@@ -61,6 +61,11 @@ pub fn pass(saved: Bytes) -> Bytes {
     saved_of(opened(saved))
 }
 
+// The scalars a saved text shows, for a page that picks places in it.
+pub fn length(saved: Bytes) -> u64 {
+    crdt.len(opened(saved))
+}
+
 fn opened(saved: Bytes) -> crdt.Text {
     match crdt.load(saved, 0xFFFF_FFFF) {
         Ok(t) => t,

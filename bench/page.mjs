@@ -9,17 +9,18 @@
 // Two times per sample:
 //   whole call  writing the arguments after the `Text`, plus `rawInto`;
 //   in-guest    `hc_run`, which decodes the tuple, runs the call and encodes the result.
-// `hc_run` is timed by wrapping `WebAssembly.Instance`, so the generated binding is used
+// `hc_run` is timed by wrapping what makes an instance, so the generated binding is used
 // unchanged.
-const SAMPLES = 10000;
+const query = new URL(location.href).searchParams;
+const SAMPLES = Number(query.get('samples') ?? 10000);
+const wanted = doc => !query.has('doc') || query.get('doc') === doc;
 const D_CAP = 320 * 1024;
 const LIMITS = { bytes: 1n << 31n, steps: 1n << 44n };
 const LOCAL = 100, REMOTE = 101;
 
 let guestMs = 0;
-const RealInstance = WebAssembly.Instance;
-WebAssembly.Instance = function (module, imports) {
-  const exports = new RealInstance(module, imports).exports;
+const RealInstance = WebAssembly.Instance, instantiate = WebAssembly.instantiate;
+function timed({ exports }) {
   const wrapped = Object.create(null);
   for (const k of Object.keys(exports)) wrapped[k] = exports[k];
   wrapped.hc_run = (...a) => {
@@ -27,7 +28,9 @@ WebAssembly.Instance = function (module, imports) {
     try { return exports.hc_run(...a); } finally { guestMs = performance.now() - t0; }
   };
   return { exports: wrapped };
-};
+}
+WebAssembly.Instance = function (module, imports) { return timed(new RealInstance(module, imports)); };
+WebAssembly.instantiate = async (module, imports) => timed(await instantiate(module, imports));
 
 const post = (path, body) => fetch(path, { method: 'POST', body: JSON.stringify(body) });
 const log = line => post('/line', line);
@@ -67,7 +70,7 @@ function keystroke(b, r, site, counter, at, ch) {
   r.view.setBigUint64(p, BigInt(at), true); p += 8;
   r.view.setUint32(p, ch.length, true); p += 4;
   r.buf.set(ch, p); p += ch.length;
-  const n = check(b.rawInto.calls.keystroke(r.buf, r.buf.subarray(0, p), LIMITS), 'keystroke');
+  const n = check(b.rawInto.modules.calls.entries.keystroke(r.buf, r.buf.subarray(0, p), LIMITS), 'keystroke');
   const whole = performance.now() - t0;
   const guest = guestMs;
   r.len = textLen(r.buf, 0);
@@ -78,20 +81,18 @@ function keystroke(b, r, site, counter, at, ch) {
 function remote(b, r, op) {
   const t0 = performance.now();
   r.buf.set(op, r.len);
-  check(b.rawInto.calls.remote(r.buf, r.buf.subarray(0, r.len + op.length), LIMITS), 'remote');
+  check(b.rawInto.modules.calls.entries.remote(r.buf, r.buf.subarray(0, r.len + op.length), LIMITS), 'remote');
   const whole = performance.now() - t0;
   const guest = guestMs;
   r.len = textLen(r.buf, 0);
   return { whole, guest };
 }
 
-// Live scalars of an encoded `Text`: the live ids of its run records.
-function scalars(b) {
-  const v = new DataView(b.buffer, b.byteOffset);
-  const runs = v.getUint32(12, true);
-  let n = 0;
-  for (let at = 16; at < 16 + runs; at += 40) if ((v.getUint32(at + 20, true) & 1) === 0) n += v.getUint32(at + 8, true);
-  return n;
+// Live scalars of a replica's bytes: the u32 length, then the saved `Text`.
+function scalars(b, bytes) {
+  const o = b.call.modules.calls.entries.length(bytes.subarray(4), LIMITS);
+  if (o.tag !== 'Returned') throw new Error(`length: ${o.tag}`);
+  return Number(o.value);
 }
 
 function split(all) {
@@ -129,7 +130,7 @@ async function measure(b, doc, bases, ch, next, typingBases = bases, cap) {
   };
   const big = Math.max(...bases.map(x => x.length));
   const work = replica(new Uint8Array(big)), other = replica(new Uint8Array(big));
-  const len = bases.map(scalars);
+  const len = bases.map(x => scalars(b, x));
   let counter = 0;
   const pickRandom = () => { const k = next(bases.length); return [k, next(len[k] + 1)]; };
   await cell(doc, 'keystroke', 'random', () => {
@@ -150,7 +151,7 @@ async function measure(b, doc, bases, ch, next, typingBases = bases, cap) {
   });
   for (const call of ['keystroke', 'apply']) {
     const mine = typingBases.map(replica), theirs = typingBases.map(replica);
-    const cursor = typingBases.map(x => next(scalars(x) + 1));
+    const cursor = typingBases.map(x => next(scalars(b, x) + 1));
     const counters = typingBases.map(() => 0);
     await cell(doc, call, 'typing', () => {
       const k = next(bases.length);
@@ -178,7 +179,7 @@ function heapPeak(b, base, at, ch) {
     let p = r.len;
     r.view.setUint32(p, LOCAL, true); r.view.setUint32(p + 4, 0, true); r.view.setBigUint64(p + 8, BigInt(at), true);
     r.view.setUint32(p + 16, ch.length, true); r.buf.set(ch, p + 20); p += 20 + ch.length;
-    return typeof b.rawInto.calls.keystroke(r.buf, r.buf.subarray(0, p), { bytes: BigInt(bytes), steps: LIMITS.steps }) === 'number';
+    return typeof b.rawInto.modules.calls.entries.keystroke(r.buf, r.buf.subarray(0, p), { bytes: BigInt(bytes), steps: LIMITS.steps }) === 'number';
   };
   let lo = 0, hi = 1 << 30;
   if (!attempt(hi)) throw new Error('keystroke fails at 1 GiB');
@@ -193,17 +194,18 @@ try {
   await log({ kind: 'env', userAgent: navigator.userAgent, crossOriginIsolated, hardwareConcurrency: navigator.hardwareConcurrency });
   const next = rng(0x5A2);
   const x = enc.encode('x');
-  if (new URL(location.href).searchParams.get('mode') !== 'd-cap') {
+  if (wanted('D-blocks')) {
     await measure(b, 'D-blocks', split(await get('blocks.bin')), x, next);
   }
   for (const [doc, ch] of [['D-cap-ascii', x], ['D-cap-wide', enc.encode('é')]]) {
+    if (!wanted(doc)) continue;
     const base = await get(`${doc}.bin`);
     const typing = await get(`${doc}-typing.bin`);
-    if (base.length !== D_CAP - 128 || typing.length !== base.length - SAMPLES * ch.length) {
+    if (base.length > D_CAP || typing.length >= base.length) {
       throw new Error(`${doc} fixture sizes are wrong: ${base.length}, ${typing.length}`);
     }
     await measure(b, doc, [base], ch, next, [typing], D_CAP);
-    const at = next(scalars(base) + 1);
+    const at = next(scalars(b, base) + 1);
     await log({ kind: 'heap', doc, call: 'keystroke', at, peak_bytes: heapPeak(b, base, at, ch), encoded_bytes: base.length });
   }
   await post('/done', {});
