@@ -207,3 +207,25 @@ Wide random edits missed both browser latency targets, marked in bold above.
 The seeded edit law matched the full recomputation on Cranelift, LLVM, and wasm32.
 Cranelift and LLVM each passed all 35 laws. Wasm32 also matched all 256 native parity
 traces byte for byte.
+
+## Encoded size against Loro
+
+Loro 1.19.1 from crates.io, locked in `oracle/Cargo.lock`, unmodified. Both columns come from the
+`loro-oracle` CI job (run 51092922594), which also checks that the two texts are equal. "State" is
+`ExportMode::state_only`, which holds no history, like a `Text`. "Snapshot" adds the history.
+
+| Trace | Kernel `Text` | Loro state | Loro snapshot |
+|---|---:|---:|---:|
+| sequential/automerge-paper | 800,884 | 68,500 | 308,782 |
+| sequential/clownschool_flat | 274,872 | 23,250 | 73,981 |
+| sequential/friendsforever_flat | 235,306 | 23,017 | 70,896 |
+| sequential/json-crdt-blog-post | 176,944 | 22,037 | 73,994 |
+| sequential/json-crdt-patch | 290,832 | 25,791 | 106,793 |
+| sequential/rustcode | 767,882 | 36,909 | 390,936 |
+| sequential/seph-blog1 | 1,080,653 | 58,462 | 417,500 |
+| sequential/sveltecomponent | 345,103 | 11,110 | 128,847 |
+| concurrent/clownschool | 101,032 | 20,324 | 72,048 |
+| concurrent/friendsforever | 142,874 | 22,559 | 72,271 |
+
+A `Text` is 5 to 31 times the size of Loro's state and 1.4 to 3.7 times its snapshot. It is
+canonical and uncompressed, and keeps every dead run until `compact`; no trace is compacted here.
