@@ -9,23 +9,37 @@ const got = (o, what) => {
   if (o.tag !== 'Returned') throw new Error(`${what}: ${o.tag}`);
   return o.value;
 };
-const some = (o, what) => {
-  const v = got(o, what);
-  if (v.tag !== 'Some') throw new Error(`${what} was refused`);
-  return v.value;
-};
 
 // Every arm: `blank` and `load` open a document; `insert` and `erase` make one local edit;
 // `sent` ends a transaction.
+//
+// The kernel's edits are the binding's encoded calls: a page writes the arguments into one frame and
+// gets the operations as the bytes it sends to other sites.
 async function hirsel(name) {
   const { load } = await import(`./${name}/index.js`);
   const binding = await load(await fetch(`./${name}/compute.wasm`));
   const open = binding.open.modules.doc.entries;
+  const utf8 = new TextEncoder(), ops = new Uint8Array(1 << 20);
+  const frame = new Uint8Array(1 << 20), word = new DataView(frame.buffer), text = frame.subarray(12);
+  const edited = (n, what) => {
+    if (typeof n !== 'number') throw new Error(`${what}: ${n.tag}`);
+    if (ops[0] !== 1) throw new Error(`${what} was refused`);
+  };
   const doc = m => {
-    const step = m.step.modules.doc.entries, view = m.view.modules.doc.entries;
+    const step = m.rawInto.step.modules.doc.entries, view = m.view.modules.doc.entries;
     return {
-      insert: (at, s) => some(step.insert(BigInt(at), s, LIMITS), 'insert'),
-      erase: (at, n) => some(step.erase(BigInt(at), BigInt(n), LIMITS), 'erase'),
+      insert: (at, s) => {
+        const { read, written } = utf8.encodeInto(s, text);
+        if (read !== s.length) throw new Error('an insert is longer than the frame');
+        word.setBigUint64(0, BigInt(at), true);
+        word.setUint32(8, written, true);
+        edited(step.insert(ops, frame.subarray(0, 12 + written), LIMITS), 'insert');
+      },
+      erase: (at, n) => {
+        word.setBigUint64(0, BigInt(at), true);
+        word.setBigUint64(8, BigInt(n), true);
+        edited(step.erase(ops, frame.subarray(0, 16), LIMITS), 'erase');
+      },
       sent: () => {},
       read: () => got(view.read(LIMITS), 'read'),
       save: () => got(view.saved(LIMITS), 'save'),

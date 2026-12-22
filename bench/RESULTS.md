@@ -369,7 +369,7 @@ node bench/editor.mjs SDK_DIR[,SDK_DIR...] LORO_DIR TRACES_DIR CHROME_DIR 8 40 [
 
 | Bytes | Wasm | gzip | brotli | JavaScript | gzip | brotli |
 |---|---:|---:|---:|---:|---:|---:|
-| Hirsel | 463,750 | 143,970 | 103,244 | 32,710 | 10,398 | 9,340 |
+| Hirsel | 454,355 | 143,779 | 103,274 | 32,710 | 10,398 | 9,340 |
 | Loro | 4,201,224 | 1,413,644 | 980,455 | 348,097 | 47,665 | 37,378 |
 
 Loro's build holds its whole library, with lists, maps, trees and history; the kernel's holds one text.
@@ -387,13 +387,18 @@ insert at a random place in the finished text, and "Save" is Deflate here and st
 Loro. "Load, edit" ends after the first edit, which is where the two are comparable (see "Time to save
 and load"). These loads are the median of 9 in a page that has replayed the trace.
 
+The first table is a later run on the same day, after "Cost of a key in the browser" below: 12 rounds of each
+trace on one of the two servers (load 24 to 50). The other two tables are from before it. In the later run
+saves and loads in a page that has replayed the trace are at 0.84 to 1.10 of the older kernel's, and every
+interval spans 1.
+
 | Trace | Start | Loro | Ratio | Edits | Loro | Ratio | Key, µs | Loro | Ratio |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| sequential/automerge-paper | 31.4 | 58.7 | 0.54 (0.49–0.68) | 1746 | 1156 | 1.68 (1.63–1.80) | 14.2 | 6.14 | 2.30 (1.74–2.61) |
-| sequential/seph-blog1 | 34.4 | 71.0 | 0.43 (0.41–0.58) | 1199 | 627 | 1.75 (1.59–1.87) | 12.8 | 5.43 | 2.45 (1.50–2.85) |
-| sequential/rustcode | 38.3 | 72.4 | 0.49 (0.43–0.59) | 549 | 380 | 1.37 (1.23–1.45) | 16.2 | 8.33 | 2.17 (1.92–2.99) |
-| sequential/json-crdt-patch | 47.1 | 89.7 | 0.61 (0.44–0.75) | 351 | 313 | 1.21 (1.12–1.39) | 26.8 | 15.5 | 2.00 (1.62–2.47) |
-| sequential/sveltecomponent | 40.9 | 81.5 | 0.42 (0.40–0.51) | 381 | 252 | 1.31 (1.08–1.64) | 24.6 | 12.0 | 1.78 (1.56–2.56) |
+| sequential/automerge-paper | 42.3 | 75.9 | 0.54 (0.39–0.77) | 1019 | 1058 | 0.94 (0.90–1.00) | 7.26 | 5.77 | 1.18 (1.09–1.32) |
+| sequential/seph-blog1 | 44.1 | 99.4 | 0.51 (0.36–0.62) | 772 | 730 | 1.08 (1.01–1.16) | 8.52 | 5.88 | 1.53 (0.79–1.68) |
+| sequential/rustcode | 33.5 | 69.4 | 0.45 (0.38–0.64) | 274 | 290 | 0.97 (0.82–1.04) | 8.43 | 5.45 | 1.59 (1.34–1.72) |
+| sequential/json-crdt-patch | 33.1 | 61.8 | 0.55 (0.43–0.71) | 136 | 148 | 0.97 (0.66–1.15) | 8.16 | 5.66 | 1.44 (0.93–2.20) |
+| sequential/sveltecomponent | 35.0 | 71.7 | 0.53 (0.37–0.69) | 146 | 190 | 0.82 (0.71–1.17) | 9.21 | 6.63 | 1.46 (1.00–2.16) |
 
 | Trace | Save | Loro | Ratio | Load, read | Loro | Ratio | Load, edit | Loro | Ratio |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -415,7 +420,41 @@ the code to the text read, and "First load" is the load alone.
 | sequential/sveltecomponent | 77.3 | 102 | 0.72 (0.67–0.79) | 28.8 | 16.0 | 1.54 (1.29–1.77) | 37.1 | 23.7 | 1.33 (1.17–1.59) |
 
 Hirsel starts in about half the time and opens a saved text sooner, because its code is a tenth of the size.
-Once both are running, Loro is faster in every row.
+Once both are running, a replayed trace takes about as long as in Loro. One key takes 1.2 to 1.6 times as long, and
+Loro saves and loads faster.
+
+### Cost of a key in the browser
+
+One insert at a random place in the finished `automerge-paper`, in thousands of user instructions, Node 25.2.1
+on an i9-13900: 8000 keys after 4000 to warm up, and the first 2000 keys after nine rounds of loads and saves.
+"Typed" is `machine.step`, "encoded" is `machine.rawInto.step`, and "exports" calls the module with no
+generated JavaScript. Loro takes about 31.
+
+| Kernel | Typed | Encoded | Exports | Typed, after loads | Encoded, after loads | Exports, after loads |
+|---|---:|---:|---:|---:|---:|---:|
+| Before | 55, twice 73–75 | 45 | 40.2 | 100–127 | 72–74 | 49 |
+| Now | 45.7 | 35.8 | 30.9 | 101–123 | 59–68 | 40 |
+
+Of the 40.2 before, 5.8 were the compiler's count of steps, a call made 404 times a key. The kernel changed in
+three ways. The Fenwick tree now covers blocks of 16 leaves over a plain list of weights, so a divided leaf no
+longer rebuilds a tree entry per leaf. Records go into a leaf without a temporary list. Two fields that lie
+side by side are read as one word. Natively a key falls from 12.4 to 8.8 thousand instructions in
+`automerge-paper` and from 11.6 to 8.3 in `rustcode`.
+
+The page of `bench/editor.mjs` now makes its edits with encoded calls. It gets the operations as bytes, which is
+what it sends to other sites, and most of what the typed call loses after a load is gone. The time now over the
+time before, 12 pairs in Chrome:
+
+| Trace | Edits, kernel | Edits, kernel and calls | Key, kernel | Key, kernel and calls |
+|---|---:|---:|---:|---:|
+| sequential/automerge-paper | 0.88 (0.82–0.99) | 0.61 (0.55–0.67) | 0.74 (0.67–0.89) | 0.53 (0.42–0.70) |
+| sequential/seph-blog1 | 0.94 (0.85–1.01) | 0.62 (0.55–0.68) | 0.79 (0.64–1.00) | 0.63 (0.41–0.68) |
+| sequential/rustcode | 0.98 (0.89–1.31) | 0.66 (0.57–0.74) | 1.00 (0.76–1.49) | 0.59 (0.43–0.92) |
+| sequential/json-crdt-patch | 0.84 (0.78–0.99) | 0.64 (0.56–0.82) | 0.75 (0.68–1.13) | 0.65 (0.52–0.89) |
+| sequential/sveltecomponent | 0.95 (0.77–1.11) | 0.71 (0.56–0.96) | 0.93 (0.71–1.24) | 0.79 (0.67–0.99) |
+
+"Kernel" compares two builds that both use encoded calls. "Kernel and calls" compares with the older build and
+typed calls, which is what the tables measured before.
 
 ## Speed against Loro
 

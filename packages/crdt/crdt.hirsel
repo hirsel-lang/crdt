@@ -55,7 +55,9 @@ pub opaque type Text: send {
     // Leaf handles in document order, and the inverse.
     order: List[u32],
     places: List[u32],
-    // A Fenwick tree over `order`: live scalars in the high half, UTF-16 units in the low.
+    // By position in `order`: live scalars in the high half, UTF-16 units in the low.
+    weights: List[u64],
+    // A Fenwick tree over the weights, by BLOCK of them.
     sums: List[u64],
     index: Index,
     marks: Bytes,
@@ -114,6 +116,8 @@ const IDX: u64 = 16
 const LEAF: u64 = 64
 
 const FULL: u64 = 63
+
+const BLOCK: u64 = 16
 
 const FILL: u64 = 60
 
@@ -223,6 +227,7 @@ pub fn new(at_epoch: u64) -> Text {
         texts: list.new(),
         order: list.new(),
         places: list.new(),
+        weights: list.new(),
         sums: list.new(),
         index: empty_index(),
         marks: list.new(),
@@ -3235,7 +3240,7 @@ fn rebuild(mut t: Text, runs: Bytes, text: Bytes) -> bool {
     t.texts = list.new()
     t.order = list.new()
     t.places = list.new()
-    t.sums = list.new()
+    t.weights = list.new()
     let nr = list.len(runs) / RUN
     list.reserve(mut t.runs, (nr / FILL + 1) * LEAF * RUN)
     let mut held: List[(u64, u64)] = list.with_capacity(nr)
@@ -3304,7 +3309,7 @@ fn rebuild(mut t: Text, runs: Bytes, text: Bytes) -> bool {
         list.append(mut t.runs, list.slice(runs, kept * RUN, nr * RUN))
         close_leaf(mut t, n, list.slice(text, from, at), sum)
     }
-    let whole = roll(mut t.sums)
+    let whole = total_up(mut t)
     t.scalars = whole / ROW
     t.units = whole % ROW
     match index_of(take held) {
@@ -3325,7 +3330,7 @@ fn close_leaf(mut t: Text, n: u64, text: Bytes, sum: u64) {
     list.push(mut t.texts, clone(text))
     list.push(mut t.order, h)
     list.push(mut t.places, h)
-    list.push(mut t.sums, sum)
+    list.push(mut t.weights, sum)
 }
 
 // Appends n IDs in leaf h, as part of the last record when they follow on from it. The second
@@ -3652,7 +3657,8 @@ pub fn verify(t: Text) -> bool {
     if list.len(t.counts) != nl
         || list.len(t.texts) != nl
         || list.len(t.places) != nl
-        || list.len(t.sums) != nl
+        || list.len(t.weights) != nl
+        || list.len(t.sums) != (nl + BLOCK - 1) / BLOCK
         || list.len(t.runs) != nl * LEAF * RUN {
         return false
     }
@@ -3661,7 +3667,7 @@ pub fn verify(t: Text) -> bool {
     let mut p: u64 = 0
     while p < nl {
         let h = widen(t.order[p])
-        if h >= nl || widen(t.places[h]) != p || ahead(t.sums, p) != total {
+        if h >= nl || widen(t.places[h]) != p || ahead(t, p) != total {
             return false
         }
         let n = widen(t.counts[h])
@@ -3722,7 +3728,7 @@ pub fn verify(t: Text) -> bool {
         }
         p += 1
     }
-    if total != t.scalars * ROW + t.units {
+    if total != t.scalars * ROW + t.units || ahead(t, nl) != total {
         return false
     }
     list.sort_ordered(mut keys)
@@ -3968,9 +3974,8 @@ fn put_piece(mut t: Text, mut at: u64, mut octets: u64, x: Run, b: Bytes) {
     make_room(mut t, mut at, mut octets, 1, n, false)
     let p = at / LEAF
     let h = widen(t.order[p])
-    let mut rec: Bytes = list.new()
-    put_run(mut rec, x)
-    put_records(mut t, h, at % LEAF, 0, rec)
+    make_records(mut t, h, at % LEAF, 0, 1)
+    set_run(mut t.runs, h * LEAF + at % LEAF, x)
     splice(mut t.texts[h], octets, 0, b)
     index_add(mut t.index, key_of(x.site, x.counter), x.ids, h)
     tally(mut t, p, x)
@@ -3981,10 +3986,10 @@ fn put_piece(mut t: Text, mut at: u64, mut octets: u64, x: Run, b: Bytes) {
 // Divides run y at place r before its element k > 0, which has kb octets and ku units before
 // it. Its leaf has room.
 fn divide_run(mut t: Text, r: u64, y: Run, k: u64, kb: u64, ku: u64) {
-    let mut fresh: Bytes = list.new()
-    put_run(mut fresh, piece(y, 0, k, kb, ku))
-    put_run(mut fresh, piece(y, k, y.ids, y.octets - kb, y.units - ku))
-    put_records(mut t, widen(t.order[r / LEAF]), r % LEAF, 1, fresh)
+    let h = widen(t.order[r / LEAF])
+    make_records(mut t, h, r % LEAF, 1, 2)
+    set_run(mut t.runs, h * LEAF + r % LEAF, piece(y, 0, k, kb, ku))
+    set_run(mut t.runs, h * LEAF + r % LEAF + 1, piece(y, k, y.ids, y.octets - kb, y.units - ku))
 }
 
 // Kills elements k0..k1 of the live run at place r, `c` being the totals before it; returns
@@ -4002,9 +4007,9 @@ fn kill(mut t: Text, r: u64, k0: u64, k1: u64, c: Cum) -> (u64, u64, u64) {
     let mut hi = lo + 1
     let mut gone = piece(y, k0, k1, 0, 0)
     gone.flags = y.flags | DEAD
-    let mut fresh: Bytes = list.new()
+    let mut m: u64 = 1
     if k0 > 0 {
-        put_run(mut fresh, piece(y, 0, k0, b0, u0))
+        m += 1
     } else if lo > 0 {
         let a = run_at(t.runs, h * LEAF + lo - 1)
         if mergeable(a, gone) {
@@ -4013,22 +4018,27 @@ fn kill(mut t: Text, r: u64, k0: u64, k1: u64, c: Cum) -> (u64, u64, u64) {
         }
     }
     if k1 < y.ids {
-        put_run(mut fresh, gone)
-        put_run(mut fresh, piece(y, k1, y.ids, y.octets - b1, y.units - u1))
-    } else {
-        if hi < widen(t.counts[h]) {
-            let a = run_at(t.runs, h * LEAF + hi)
-            if mergeable(gone, a) {
-                gone = joined(gone, a)
-                hi += 1
-            }
+        m += 1
+    } else if hi < widen(t.counts[h]) {
+        let a = run_at(t.runs, h * LEAF + hi)
+        if mergeable(gone, a) {
+            gone = joined(gone, a)
+            hi += 1
         }
-        put_run(mut fresh, gone)
     }
-    put_records(mut t, h, lo, hi - lo, fresh)
+    make_records(mut t, h, lo, hi - lo, m)
+    let mut i = h * LEAF + lo
+    if k0 > 0 {
+        set_run(mut t.runs, i, piece(y, 0, k0, b0, u0))
+        i += 1
+    }
+    set_run(mut t.runs, i, gone)
+    if k1 < y.ids {
+        set_run(mut t.runs, i + 1, piece(y, k1, y.ids, y.octets - b1, y.units - u1))
+    }
     splice(mut t.texts[h], octets + b0, b1 - b0, list.new())
     let lost = (k1 - k0) * ROW + u1 - u0
-    add_weight(mut t.sums, p, int.wrapping_neg(lost))
+    add_weight(mut t, p, int.wrapping_neg(lost))
     t.scalars -= k1 - k0
     t.units -= u1 - u0
     (c.scalars + k0, c.units + u0, u1 - u0)
@@ -4081,12 +4091,11 @@ fn normalize(fresh: Bytes) -> Bytes {
     out
 }
 
-// Replaces `remove` records at `i` of leaf h with `fresh`.
-fn put_records(mut t: Text, h: u64, i: u64, remove: u64, fresh: Bytes) {
-    let n = widen(t.counts[h])
-    let m = list.len(fresh) / RUN
-    let base = h * LEAF
+// Turns `remove` records at `i` of leaf h into m, which the caller then sets.
+fn make_records(mut t: Text, h: u64, i: u64, remove: u64, m: u64) {
     if m != remove {
+        let n = widen(t.counts[h])
+        let base = h * LEAF
         list.copy_within(
             mut t.runs,
             (base + i + remove) * RUN,
@@ -4095,7 +4104,6 @@ fn put_records(mut t: Text, h: u64, i: u64, remove: u64, fresh: Bytes) {
         )
         let _ = list.set(mut t.counts, h, int.narrow(n + m - remove))
     }
-    list.copy_from_slice(mut t.runs, (base + i) * RUN, fresh)
 }
 
 // Makes room for `records` more and `text` more octets in the leaf of place `at`, dividing it
@@ -4171,8 +4179,8 @@ fn divide_leaf(mut t: Text, p: u64, cut: u64) -> u64 {
         index_move(mut t.index, key_of(y.site, y.counter), y.ids, to)
         i += 1
     }
-    add_weight(mut t.sums, p, int.wrapping_neg(moved))
-    add_weight(mut t.sums, p + 1, moved)
+    add_weight(mut t, p, int.wrapping_neg(moved))
+    add_weight(mut t, p + 1, moved)
     kept.octets
 }
 
@@ -4189,8 +4197,26 @@ fn open_leaf(mut t: Text, p: u64) {
         let _ = list.set(mut t.places, widen(t.order[q]), int.narrow(q))
         q += 1
     }
+    put_at(mut t.weights, p, 0)
+    // From p's block on, each block hands its last weight to the next.
     unroll(mut t.sums)
-    put_at(mut t.sums, p, 0)
+    let n = list.len(t.weights)
+    if (n - 1) % BLOCK == 0 {
+        list.push(mut t.sums, 0)
+    }
+    let mut b = p / BLOCK
+    let mut taken: u64 = 0
+    while b < list.len(t.sums) {
+        let next = (b + 1) * BLOCK
+        let given = if next < n {
+            t.weights[next]
+        } else {
+            0
+        }
+        let _ = list.set(mut t.sums, b, t.sums[b] + taken - given)
+        taken = given
+        b += 1
+    }
     let _ = roll(mut t.sums)
 }
 
@@ -4212,17 +4238,34 @@ fn weight(y: Run) -> u64 {
 }
 
 fn tally(mut t: Text, p: u64, x: Run) {
-    add_weight(mut t.sums, p, weight(x))
+    add_weight(mut t, p, weight(x))
     t.scalars += x.ids
     t.units += x.units
 }
 
-fn add_weight(mut sums: List[u64], p: u64, by: u64) {
-    let mut i = p + 1
-    while i <= list.len(sums) {
-        let _ = list.set(mut sums, i - 1, int.wrapping_add(sums[i - 1], by))
+fn add_weight(mut t: Text, p: u64, by: u64) {
+    let _ = list.set(mut t.weights, p, int.wrapping_add(t.weights[p], by))
+    let mut i = p / BLOCK + 1
+    while i <= list.len(t.sums) {
+        let _ = list.set(mut t.sums, i - 1, int.wrapping_add(t.sums[i - 1], by))
         i += i & int.wrapping_neg(i)
     }
+}
+
+// Makes `sums` from `weights`, and returns the total.
+fn total_up(mut t: Text) -> u64 {
+    t.sums = list.with_capacity((list.len(t.weights) + BLOCK - 1) / BLOCK)
+    let mut sum: u64 = 0
+    let mut p: u64 = 0
+    while p < list.len(t.weights) {
+        sum += t.weights[p]
+        p += 1
+        if p % BLOCK == 0 || p == list.len(t.weights) {
+            list.push(mut t.sums, sum)
+            sum = 0
+        }
+    }
+    roll(mut t.sums)
 }
 
 // Turns plain weights into the tree and returns their total; `unroll` is the inverse.
@@ -4255,12 +4298,17 @@ fn unroll(mut sums: List[u64]) {
 }
 
 // The weight of the leaves before position p.
-fn ahead(sums: List[u64], p: u64) -> u64 {
+fn ahead(t: Text, p: u64) -> u64 {
     let mut total: u64 = 0
-    let mut i = p
+    let mut i = p / BLOCK
+    let mut q = i * BLOCK
     while i > 0 {
-        total += sums[i - 1]
+        total += t.sums[i - 1]
         i -= i & int.wrapping_neg(i)
+    }
+    while q < p {
+        total += t.weights[q]
+        q += 1
     }
     total
 }
@@ -4285,7 +4333,15 @@ fn descend(t: Text, at: u64, shift: u64) -> (u64, u64) {
         }
         step /= 2
     }
-    (p, total)
+    p *= BLOCK
+    loop {
+        let sum = total + t.weights[p]
+        if (sum >> shift) % ROW > at {
+            return (p, total)
+        }
+        total = sum
+        p += 1
+    }
 }
 
 fn sum_runs(runs: Bytes, lo: u64, hi: u64, base: Cum) -> Cum {
@@ -4563,7 +4619,7 @@ fn before(t: Text, r: u64) -> Cum {
     if p == list.len(t.order) {
         return Cum(scalars: 0, units: 0, octets: 0)
     }
-    let sum = ahead(t.sums, p)
+    let sum = ahead(t, p)
     let base = widen(t.order[p]) * LEAF
     sum_runs(t.runs, base, base + r % LEAF, Cum(scalars: sum / ROW, units: sum % ROW, octets: 0))
 }
@@ -4575,15 +4631,15 @@ fn seek(t: Text, at: u64) -> (u64, u64, Cum) {
     let base = widen(t.order[p]) * LEAF * RUN
     let mut i = base
     loop {
-        let flags: u32 = list.word_le(t.runs, i + 20)
-        if flags & DEAD == 0 {
-            let ids = word(t.runs, i + 8)
-            if c.scalars + ids > at {
+        let rest = long(t.runs, i + 16)
+        if rest / ROW & widen(DEAD) == 0 {
+            let size = long(t.runs, i + 8)
+            if c.scalars + size % ROW > at {
                 return (p * LEAF + (i - base) / RUN, at - c.scalars, c)
             }
-            c.scalars += ids
-            c.units += word(t.runs, i + 12)
-            c.octets += word(t.runs, i + 16)
+            c.scalars += size % ROW
+            c.units += size / ROW
+            c.octets += rest % ROW
         }
         i += RUN
     }
@@ -4633,51 +4689,59 @@ fn plus(c: Cum, y: Run) -> Cum {
 // ---- Records -----------------------------------------------------------------------------
 fn run_at(runs: Bytes, r: u64) -> Run {
     let at = r * RUN
-    let site: u32 = list.word_le(runs, at)
-    let flags: u32 = list.word_le(runs, at + 20)
+    let id = long(runs, at)
+    let size = long(runs, at + 8)
+    let rest = long(runs, at + 16)
     Run(
-        site,
-        counter: word(runs, at + 4),
-        ids: word(runs, at + 8),
-        units: word(runs, at + 12),
-        octets: word(runs, at + 16),
-        flags,
+        site: int.narrow(id % ROW),
+        counter: id / ROW,
+        ids: size % ROW,
+        units: size / ROW,
+        octets: rest % ROW,
+        flags: int.narrow(rest / ROW),
         left: origin_at(runs, at + 24),
         right: origin_at(runs, at + 32),
     )
 }
 
 fn origin_at(runs: Bytes, at: u64) -> Option[Id] {
-    let site: u32 = list.word_le(runs, at)
-    let counter: u32 = list.word_le(runs, at + 4)
+    let x = long(runs, at)
+    let site: u32 = int.narrow(x % ROW)
     if site == NO_SITE {
         None
     } else {
-        Some(Id(site, counter))
+        Some(Id(site, counter: int.narrow(x / ROW)))
     }
 }
 
+// Adds a record to a column.
 fn put_run(mut out: Bytes, y: Run) {
-    list.put_word_le(mut out, y.site)
-    push_word(mut out, y.counter)
-    push_word(mut out, y.ids)
-    push_word(mut out, y.units)
-    push_word(mut out, y.octets)
-    list.put_word_le(mut out, y.flags)
-    put_origin(mut out, y.left)
-    put_origin(mut out, y.right)
+    list.put_word_le(mut out, pair(widen(y.site), y.counter))
+    list.put_word_le(mut out, pair(y.ids, y.units))
+    list.put_word_le(mut out, pair(y.octets, widen(y.flags)))
+    list.put_word_le(mut out, origin(y.left))
+    list.put_word_le(mut out, origin(y.right))
 }
 
-fn put_origin(mut out: Bytes, x: Option[Id]) {
+// Writes record r of a column.
+fn set_run(mut runs: Bytes, r: u64, y: Run) {
+    let at = r * RUN
+    list.set_word_le(mut runs, at, pair(widen(y.site), y.counter))
+    list.set_word_le(mut runs, at + 8, pair(y.ids, y.units))
+    list.set_word_le(mut runs, at + 16, pair(y.octets, widen(y.flags)))
+    list.set_word_le(mut runs, at + 24, origin(y.left))
+    list.set_word_le(mut runs, at + 32, origin(y.right))
+}
+
+// Two u32 fields as one word.
+fn pair(low: u64, high: u64) -> u64 {
+    high * ROW + low
+}
+
+fn origin(x: Option[Id]) -> u64 {
     match x {
-        Some(i) => {
-            list.put_word_le(mut out, i.site)
-            list.put_word_le(mut out, i.counter)
-        },
-        None => {
-            list.put_word_le(mut out, NO_SITE)
-            push_word(mut out, 0)
-        },
+        Some(i) => pair(widen(i.site), widen(i.counter)),
+        None => widen(NO_SITE),
     }
 }
 

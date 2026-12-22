@@ -125,7 +125,7 @@ pub fn verify(t: Text) -> bool
 - **`verify`** checks every invariant of the layout, in time linear in the value. It returns
   `true` only when all of the conditions below hold.
   - Every leaf and index page is within its bounds and has one position.
-  - `index`, `sums`, `scalars` and `units` are exactly what the runs imply.
+  - `index`, `weights`, `sums`, `scalars` and `units` are exactly what the runs imply.
   - Each leaf's text is valid UTF-8, its length is the sum of its runs' `bytes`, and each live
     run's UTF-8 matches its `ids` and `units16`.
   - Every dead run has zero `bytes` and `units16`.
@@ -481,7 +481,8 @@ Leaves are named by a **handle** that never changes, and their document order is
 | `counts` | The runs in use in each leaf, by handle. |
 | `texts` | The UTF-8 of each leaf's live scalars, by handle. |
 | `order`, `places` | The handles in document order, and each handle's position there. |
-| `sums` | A Fenwick tree over `order`: each leaf's live scalars in the high 32 bits and its UTF-16 units in the low. |
+| `weights` | Each leaf's live scalars in the high 32 bits and its UTF-16 units in the low, in document order. |
+| `sums` | A Fenwick tree over the totals of each 16 `weights`. |
 | `index` | 16-byte records in ascending `(site, counter)`: the first ID as one word, a count of IDs and the handle of the leaf that holds them. They lie in pages of at most 128, with a sorted list of the pages' first IDs. |
 | `marks` | Empty when no mark is held. Otherwise a `u32` piece count, then one 52-byte record per piece, then a byte area. A record is thirteen `u32` fields: `site`, `counter`, `stamp`, `start.kind`, `start.site`, `start.counter`, `end.kind`, `end.site`, `end.counter`, `key_at`, `value_at`, `end_at`, `valued`. An anchor kind is 0 `Start`, 1 `Before`, 2 `After`, 3 `End`; `Start` and `End` have site `0xFFFF_FFFF` and counter 0. The area holds each piece's key and then its value, in record order; the three offsets are into the area. `valued` is 1 for a value and 0 for a clearing mark, whose value is empty. Pieces are sorted by `(key, stamp, site, counter, start)`, keys by their bytes. One mark ID may have several pieces. |
 
