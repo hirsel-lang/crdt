@@ -23,7 +23,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@531e32a566fcea47c5e1476d6097e4b40a23de1a
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@d79357e1803a2e467b1b305fddef380dac0c26b2
       - name: Configure the preview registry
         run: |
           XDG_CONFIG_HOME="$RUNNER_TEMP/xdg-config"
@@ -46,7 +46,7 @@ jobs:
       - name: Run the laws
         run: hirsel test packages/crdt/tests --all --frozen --rerun --test-timeout 600 -j 2
       - id: oidc
-        uses: hirsel-lang/.github/.github/actions/oidc-token-command@531e32a566fcea47c5e1476d6097e4b40a23de1a
+        uses: hirsel-lang/.github/.github/actions/oidc-token-command@d79357e1803a2e467b1b305fddef380dac0c26b2
         with:
           environment: release
       - name: Publish the release

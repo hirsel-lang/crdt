@@ -32,7 +32,7 @@ for (const line of readFileSync(vectors, 'utf8').split('\n')) {
     failed++;
     continue;
   }
-  const out = binding.call.replay.replay(unhex(v.trace), limits);
+  const out = binding.call.modules.replay.entries.replay(unhex(v.trace), limits);
   if (out.tag !== 'Returned') {
     console.error(`${v.law} seed ${v.seed}: wasm32 ${out.tag} ${JSON.stringify(out, (_, x) => typeof x === 'bigint' ? String(x) : x)}`);
     failed++;
@@ -49,7 +49,7 @@ if (checked === 0) {
 console.log(`parity: ${checked - failed}/${checked} traces byte-equal`);
 let sumsPassed = 0;
 for (let seed = 0n; seed < 16n; seed++) {
-  const out = binding.call.sums.check(seed, limits);
+  const out = binding.call.modules.sums.entries.check(seed, limits);
   if (out.tag === 'Returned' && out.value === true) {
     sumsPassed++;
   } else {
