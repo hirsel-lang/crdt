@@ -501,12 +501,9 @@ pub fn load(b: Bytes, limit: u64) -> Result[Text, LoadError] {
     if at != end || !string.is_utf8(text) {
         return Error(Damaged)
     }
-    let runs = load_runs(sites, tokens, lengths, owners, counters, lefts, rights, text)?
     let mut t = new(at_epoch)
     t.clock = int.narrow(clock)
-    if !rebuild(mut t, runs, text) {
-        return Error(Damaged)
-    }
+    load_runs(mut t, sites, tokens, lengths, owners, counters, lefts, rights, text)?
     t.marks = load_marks(sites, pieces, room)?
     if !marks_ok(t) {
         return Error(Damaged)
@@ -514,7 +511,10 @@ pub fn load(b: Bytes, limit: u64) -> Result[Text, LoadError] {
     Ok(t)
 }
 
+// Lays out the runs of the columns in `t`, which is new: the leaves in one pass forwards, then the
+// right origins in one backwards.
 fn load_runs(
+    mut t: Text,
     sites: List[u32],
     tokens: Bytes,
     lengths: Bytes,
@@ -523,10 +523,11 @@ fn load_runs(
     lefts: Bytes,
     rights: Bytes,
     text: Bytes,
-) -> Result[Bytes, LoadError] {
+) -> Result[(), LoadError] {
     let nr = list.len(tokens)
-    let mut runs: Bytes = list.new()
-    list.fill(mut runs, nr * RUN, 0)
+    let mut w = open_layout(mut t, nr)
+    // By run: its first ID, then how many it has and, in the high half, its first record.
+    let mut rows: List[(u64, u64)] = list.with_capacity(nr)
     // resumed[j]: the run that continues run j, 0 if none does, or `nr` if j is settled.
     let mut resumed: List[u64] = list.new()
     list.fill(mut resumed, nr, 0)
@@ -582,12 +583,12 @@ fn load_runs(
                 if d == 0 {
                     return Error(Damaged)
                 }
-                let from = (k - d) * RUN
-                if o >= word(runs, from + 8) {
+                let (first, x) = rows[k - d]
+                if o >= x % ROW {
                     return Error(Damaged)
                 }
-                left = long(runs, from) + (o << 32)
-                if o + 1 == word(runs, from + 8) {
+                left = first + (o << 32)
+                if o + 1 == x % ROW {
                     before = left
                     j = k - d
                 }
@@ -668,12 +669,12 @@ fn load_runs(
             units = wu
             octet += wb
         }
-        let at = k * RUN
-        list.set_word_le(mut runs, at, id)
-        list.set_word_le(mut runs, at + 8, pair(ids, units))
-        list.set_word_le(mut runs, at + 16, pair(octets, flags))
-        list.set_word_le(mut runs, at + 24, left)
+        let r = lay(mut t, mut w, text, id, pair(ids, units), pair(octets, flags), left, NOWHERE)
+        list.push(mut rows, (id, pair(ids, r)))
         k += 1
+    }
+    if w.n > 0 {
+        close_leaf(mut t, mut w, text)
     }
     top = 1
     path[0] = Edge(id: NOWHERE, run: nr)
@@ -681,9 +682,13 @@ fn load_runs(
     // trail with it, or 0 when it is not on the trail.
     let mut aims: List[(u64, u64)] = list.new()
     list.fill(mut aims, nr, (0, 0))
+    // The first ID and the first record of run k + 1.
+    let mut after: u64 = 0
+    let mut after_at: u64 = 0
     while k > 0 {
         k -= 1
-        let at = k * RUN
+        let (id, x) = rows[k]
+        let ids = x % ROW
         let r = resumed[k]
         let mut right = NOWHERE
         if r == 0 {
@@ -698,10 +703,11 @@ fn load_runs(
             if far {
                 let d = var_in(rights, mut right_at, nr - 1 - k)?
                 let o = var_in(rights, mut right_at, LAST_COUNTER)?
-                if d == 0 || o >= word(runs, (k + d) * RUN + 8) {
+                let (first, y) = rows[k + d]
+                if d == 0 || o >= y % ROW {
                     return Error(Damaged)
                 }
-                right = long(runs, (k + d) * RUN) + (o << 32)
+                right = first + (o << 32)
                 if o == 0 {
                     aims[k] = (k + d, depth(path, top, k + d))
                 }
@@ -718,18 +724,30 @@ fn load_runs(
             if tokens[k] >= 32 {
                 return Error(Damaged)
             }
-            right = long(runs, r * RUN + 32)
+            let (_, y) = rows[r]
+            right = long(t.runs, (y >> 32) * RUN + 32)
             let (aim, n) = aims[r]
             aims[k] = (aim, n)
             if n > 0 && n <= top && path[n - 1].run == aim {
                 top = n
             }
         }
-        list.set_word_le(mut runs, at + 32, right)
-        if k + 1 < nr && extends(runs, at, runs, at + RUN) {
+        let mut at = x >> 32
+        list.set_word_le(mut t.runs, at * RUN + 32, right)
+        if ids > LONGEST && tokens[k] & 1 == 0 {
+            let mut more = (ids - 1) / LONGEST
+            while more > 0 {
+                at = next(t, at)
+                list.set_word_le(mut t.runs, at * RUN + 32, right)
+                more -= 1
+            }
+        }
+        if id + (ids << 32) == after && extends(t.runs, at * RUN, t.runs, after_at * RUN) {
             return Error(Damaged)
         }
-        path[top] = Edge(id: long(runs, at), run: k)
+        after = id
+        after_at = x >> 32
+        path[top] = Edge(id, run: k)
         top += 1
     }
     if length_at != list.len(lengths)
@@ -737,10 +755,11 @@ fn load_runs(
         || counter_at != list.len(counters)
         || left_at != list.len(lefts)
         || right_at != list.len(rights)
-        || octet != list.len(text) {
+        || octet != list.len(text)
+        || !close_layout(mut t, take w) {
         return Error(Damaged)
     }
-    Ok(runs)
+    Ok(())
 }
 
 // How many of the first `top` entries of a trail end with run `aim`, or 0 when it is not among
@@ -3293,84 +3312,178 @@ fn settled(runs: Bytes) -> Bytes {
     normalize(out)
 }
 
+// The leaves of a `Text` under construction: the index records so far, then the records in the open
+// leaf, their weight, and where its text starts and ends.
+type Layout {
+    held: List[(u64, u64)],
+    n: u64,
+    sum: u64,
+    from: u64,
+    at: u64,
+}
+
 // Lays out the runs and the text of a whole `Text`; false when two runs share an ID.
 fn rebuild(mut t: Text, runs: Bytes, text: Bytes) -> bool {
-    t.scalars = 0
-    t.units = 0
+    let mut w = open_layout(mut t, list.len(runs) / RUN)
+    // Runs from `kept` to `at` are in the open leaf but not yet copied to it.
+    let mut kept: u64 = 0
+    let mut at: u64 = 0
+    while at < list.len(runs) {
+        let id = long(runs, at)
+        let size = long(runs, at + 8)
+        let rest = long(runs, at + 16)
+        if is_long(size, rest) {
+            list.append(mut t.runs, list.slice(runs, kept, at))
+            kept = at + RUN
+            let _ = lay_long(
+                mut t,
+                mut w,
+                text,
+                id,
+                size,
+                rest,
+                long(runs, at + 24),
+                long(runs, at + 32),
+            )
+        } else {
+            if is_full(w, rest) {
+                list.append(mut t.runs, list.slice(runs, kept, at))
+                kept = at
+                close_leaf(mut t, mut w, text)
+            }
+            count_run(mut w, id, size, rest, list.len(t.counts))
+        }
+        at += RUN
+    }
+    list.append(mut t.runs, list.slice(runs, kept, at))
+    if w.n > 0 {
+        close_leaf(mut t, mut w, text)
+    }
+    close_layout(mut t, take w)
+}
+
+// Empties `t` for about nr runs.
+fn open_layout(mut t: Text, nr: u64) -> Layout {
     t.runs = list.new()
     t.counts = list.new()
     t.texts = list.new()
     t.order = list.new()
     t.places = list.new()
     t.weights = list.new()
-    let nr = list.len(runs) / RUN
     list.reserve(mut t.runs, (nr / FILL + 1) * LEAF * RUN)
-    let mut held: List[(u64, u64)] = list.with_capacity(nr)
-    // Runs from `kept` to r are in the open leaf but not yet copied to it.
-    let mut kept: u64 = 0
-    let mut n: u64 = 0
-    let mut from: u64 = 0
-    let mut at: u64 = 0
-    let mut sum: u64 = 0
-    let mut r: u64 = 0
-    while r < nr {
-        let rec = r * RUN
-        let ids = word(runs, rec + 8)
-        let octets = word(runs, rec + 16)
-        let live = word(runs, rec + 20) & widen(DEAD) == 0
-        if live && ids > LONGEST {
-            list.append(mut t.runs, list.slice(runs, kept * RUN, rec))
-            kept = r + 1
-            let y = run_at(runs, r)
-            let mut units = y.units
-            let mut left = octets
-            let mut k: u64 = 0
-            while k < ids {
-                let m = std.order.min(ids - k, LONGEST)
-                let (kb, ku) = if left == ids - k {
-                    (m, m)
-                } else if m == ids - k {
-                    (left, units)
-                } else {
-                    walk(text, at, m)
-                }
-                if n == FILL || (n > 0 && at + kb - from > LEAF_TEXT) {
-                    close_leaf(mut t, n, list.slice(text, from, at), sum)
-                    n = 0
-                    from = at
-                    sum = 0
-                }
-                put_run(mut t.runs, piece(y, k, k + m, kb, ku))
-                hold(mut held, key_of(y.site, y.counter + k), m, list.len(t.counts))
-                n += 1
-                at += kb
-                sum += pair(ku, m)
-                left -= kb
-                units -= ku
-                k += m
-            }
+    Layout(held: list.with_capacity(nr), n: 0, sum: 0, from: 0, at: 0)
+}
+
+// Adds a run, given as the words of its record, whose text comes next in `text`. Returns the place
+// of its first record.
+fn lay(
+    mut t: Text,
+    mut w: Layout,
+    text: Bytes,
+    id: u64,
+    size: u64,
+    rest: u64,
+    left: u64,
+    right: u64,
+) -> u64 {
+    if is_long(size, rest) {
+        return lay_long(mut t, mut w, text, id, size, rest, left, right)
+    }
+    if is_full(w, rest) {
+        close_leaf(mut t, mut w, text)
+    }
+    let h = list.len(t.counts)
+    let r = h * LEAF + w.n
+    list.put_word_le(mut t.runs, id)
+    list.put_word_le(mut t.runs, size)
+    list.put_word_le(mut t.runs, rest)
+    list.put_word_le(mut t.runs, left)
+    list.put_word_le(mut t.runs, right)
+    count_run(mut w, id, size, rest, h)
+    r
+}
+
+// Whether a run is live and has more than LONGEST IDs, which `lay_long` divides.
+fn is_long(size: u64, rest: u64) -> bool noalloc {
+    size % ROW > LONGEST && (rest >> 32) & widen(DEAD) == 0
+}
+
+// Whether a run with `rest` begins a new leaf.
+fn is_full(w: Layout, rest: u64) -> bool noalloc {
+    w.n == FILL || (w.n > 0 && w.at + rest % ROW - w.from > LEAF_TEXT)
+}
+
+// Counts a record of leaf h.
+fn count_run(mut w: Layout, id: u64, size: u64, rest: u64, h: u64) {
+    hold(mut w.held, int.rotate_left(id, 32), size % ROW, h)
+    w.n += 1
+    w.at += rest % ROW
+    if (rest >> 32) & widen(DEAD) == 0 {
+        w.sum += pair(size >> 32, size % ROW)
+    }
+}
+
+// `lay` for a live run of more than LONGEST IDs, in pieces of that many.
+fn lay_long(
+    mut t: Text,
+    mut w: Layout,
+    text: Bytes,
+    id: u64,
+    size: u64,
+    rest: u64,
+    left: u64,
+    right: u64,
+) -> u64 {
+    let ids = size % ROW
+    let flags = rest >> 32
+    let mut units = size >> 32
+    let mut octets = rest % ROW
+    let mut first: u64 = 0
+    let mut k: u64 = 0
+    while k < ids {
+        let m = std.order.min(ids - k, LONGEST)
+        let (kb, ku) = if octets == ids - k {
+            (m, m)
+        } else if m == ids - k {
+            (octets, units)
         } else {
-            if n == FILL || (n > 0 && at + octets - from > LEAF_TEXT) {
-                list.append(mut t.runs, list.slice(runs, kept * RUN, rec))
-                kept = r
-                close_leaf(mut t, n, list.slice(text, from, at), sum)
-                n = 0
-                from = at
-                sum = 0
-            }
-            hold(mut held, int.rotate_left(long(runs, rec), 32), ids, list.len(t.counts))
-            n += 1
-            at += octets
-            if live {
-                sum += pair(word(runs, rec + 12), ids)
-            }
+            walk(text, w.at, m)
         }
-        r += 1
+        let origin = if k == 0 {
+            left
+        } else if flags & widen(SETTLED) != 0 {
+            NOWHERE
+        } else {
+            id + ((k - 1) << 32)
+        }
+        let r = lay(mut t, mut w, text, id + (k << 32), pair(m, ku), pair(kb, flags), origin, right)
+        if k == 0 {
+            first = r
+        }
+        octets -= kb
+        units -= ku
+        k += m
     }
-    if n > 0 {
-        list.append(mut t.runs, list.slice(runs, kept * RUN, nr * RUN))
-        close_leaf(mut t, n, list.slice(text, from, at), sum)
-    }
+    first
+}
+
+// Ends the open leaf. `sums` holds plain weights until `roll`.
+fn close_leaf(mut t: Text, mut w: Layout, text: Bytes) {
+    let h: u32 = int.narrow(list.len(t.counts))
+    list.fill(mut t.runs, (LEAF - w.n) * RUN, 0)
+    list.push(mut t.counts, int.narrow(w.n))
+    list.push(mut t.texts, clone(list.slice(text, w.from, w.at)))
+    list.push(mut t.order, h)
+    list.push(mut t.places, h)
+    list.push(mut t.weights, w.sum)
+    w.n = 0
+    w.sum = 0
+    w.from = w.at
+}
+
+// Totals and indexes the leaves; false when two runs share an ID.
+fn close_layout(mut t: Text, take w: Layout) -> bool {
+    let Layout(take held, ..) = take w
     let whole = total_up(mut t)
     t.scalars = whole / ROW
     t.units = whole % ROW
@@ -3381,18 +3494,6 @@ fn rebuild(mut t: Text, runs: Bytes, text: Bytes) -> bool {
         },
         None => false,
     }
-}
-
-// Makes a leaf, after the last, of the n records past the others in `runs`. `sums` holds plain
-// weights until `roll`.
-fn close_leaf(mut t: Text, n: u64, text: Bytes, sum: u64) {
-    let h: u32 = int.narrow(list.len(t.counts))
-    list.fill(mut t.runs, (LEAF - n) * RUN, 0)
-    list.push(mut t.counts, int.narrow(n))
-    list.push(mut t.texts, clone(text))
-    list.push(mut t.order, h)
-    list.push(mut t.places, h)
-    list.push(mut t.weights, sum)
 }
 
 // Appends n IDs in leaf h, as part of the last record when they follow on from it. The second

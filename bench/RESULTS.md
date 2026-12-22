@@ -445,7 +445,7 @@ from matches: with zlib, Huffman codes alone make `lengths` 3 to 19% smaller tha
 ### Where a load spends its time
 
 A native load of `rustcode` took 16.0 million instructions, about 1,280 a run. Reading the columns into run
-records took half of them, the index of IDs a quarter, and Inflate and the leaves the rest. Three changes,
+records took half of them, the index of IDs a quarter, and Inflate and the leaves the rest. Four changes,
 each measured on top of the one before, leave the saved form and every answer as they were:
 
 - The two trails hold the IDs that a later origin may name, as those of a save do. An origin was put together
@@ -454,6 +454,9 @@ each measured on top of the one before, leave the saved form and every answer as
   shift is not. In Wasm this is just under 1% of a load.
 - The sort by ID looks up each bucket once, and the pages of the index are filled without computing the place
   of each record anew.
+- The pass that reads a run writes its record into the leaf, and the pass backwards adds the right origin there.
+  The records used to go to a list of their own first, 40 bytes a run, which was read again and copied. A leaf
+  is part of no text until every column, origin and ID has been checked.
 
 Thousands of instructions a load. Wasm is Node 25.2.1 with the optimizing compiler alone, the median of three
 interleaved counts of 60 loads after 40 others, which are within 0.5% of each other. The files are from an
@@ -461,27 +464,28 @@ older version, at level 6:
 
 | Trace | Native before | Now | Ratio | Wasm before | Now | Ratio |
 |---|---:|---:|---:|---:|---:|---:|
-| sequential/automerge-paper | 16,698 | 15,128 | 0.91 | 29,802 | 28,032 | 0.94 |
-| sequential/seph-blog1 | 22,665 | 20,388 | 0.90 | 38,634 | 36,091 | 0.93 |
-| sequential/rustcode | 16,038 | 14,505 | 0.90 | 28,346 | 26,649 | 0.94 |
-| sequential/json-crdt-patch | 6,136 | 5,603 | 0.91 | 12,033 | 11,431 | 0.95 |
-| sequential/sveltecomponent | 7,550 | 6,832 | 0.90 | 13,849 | 13,024 | 0.94 |
-| generated/scattered | 21,721 | 19,767 | 0.91 | 37,429 | 35,221 | 0.94 |
+| sequential/automerge-paper | 16,692 | 14,352 | 0.86 | 29,799 | 26,530 | 0.89 |
+| sequential/seph-blog1 | 22,645 | 19,197 | 0.85 | 38,659 | 33,857 | 0.88 |
+| sequential/rustcode | 16,037 | 13,665 | 0.85 | 28,384 | 25,113 | 0.88 |
+| sequential/json-crdt-patch | 6,136 | 5,316 | 0.87 | 12,044 | 10,866 | 0.90 |
+| sequential/sveltecomponent | 7,540 | 6,427 | 0.85 | 13,832 | 12,316 | 0.89 |
+| generated/scattered | 21,706 | 18,408 | 0.85 | 37,462 | 32,758 | 0.87 |
 
 CPU time of the calling thread in Node, now over before, 20 interleaved pairs a trace on a shared i9-13900.
 "First" is the median of the first 9 loads, "settled" the mean of loads 41 to 60:
 
 | Trace | First loads | Settled loads |
 |---|---:|---:|
-| sequential/automerge-paper | 0.95 (0.93–0.98) | 0.95 (0.92–0.97) |
-| sequential/seph-blog1 | 0.94 (0.91–0.97) | 0.94 (0.91–0.97) |
-| sequential/rustcode | 0.93 (0.92–0.97) | 0.96 (0.90–1.00) |
-| sequential/json-crdt-patch | 0.92 (0.88–0.96) | 0.96 (0.93–1.08) |
-| sequential/sveltecomponent | 0.96 (0.94–0.98) | 0.95 (0.91–1.01) |
-| All 100 pairs | 0.95 (0.93–0.96) | 0.95 (0.93–0.97) |
+| sequential/automerge-paper | 0.92 (0.90–0.97) | 0.90 (0.83–0.94) |
+| sequential/seph-blog1 | 0.89 (0.87–0.91) | 0.88 (0.87–0.91) |
+| sequential/rustcode | 0.92 (0.90–0.93) | 0.89 (0.85–0.92) |
+| sequential/json-crdt-patch | 0.94 (0.88–1.00) | 0.92 (0.88–0.96) |
+| sequential/sveltecomponent | 0.91 (0.86–0.94) | 0.90 (0.83–0.98) |
+| All 100 pairs | 0.92 (0.90–0.92) | 0.90 (0.88–0.91) |
 
-Saves in the same runs are at 0.99 (0.99–1.00). Both kernels gave the same verdict, and the same text, on
-548,794 damaged saves under a right checksum. The browser module is 1.3% smaller.
+Saves in the same runs are at 1.00 (0.99–1.02). Both kernels gave the same verdict, and the same text, on
+548,792 damaged saves under a right checksum. The browser module is 1.4% smaller. `compact`, `split` and `join`
+take within 1% of the instructions that they took before the last of the four.
 
 Placing each record of the index by the count of lower IDs, from a set of bits, needs no sort but took 5 to 8%
 more native instructions a load than the sort did: it passes over the records three times, and a native build
