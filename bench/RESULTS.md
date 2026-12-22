@@ -229,3 +229,33 @@ Loro 1.19.1 from crates.io, locked in `oracle/Cargo.lock`, unmodified. Both colu
 
 A `Text` is 5 to 31 times the size of Loro's state and 1.4 to 3.7 times its snapshot. It is
 canonical and uncompressed, and keeps every dead run until `compact`; no trace is compacted here.
+
+## Speed against Loro
+
+Replay time in milliseconds, best of five rounds on 2026-12-22. "Before" and "after" are the kernel
+without and with in-place index updates. All three programs were built beforehand in release mode
+and ran in turn on one pinned CPU of an i9-13900. Other work shared the machine (load 17 to 20),
+and the slowest round took up to four times the fastest, so read these as approximate ratios.
+
+"Local" applies the trace's edits to one replica. "Remote" applies the resulting messages to another.
+
+| Trace | Edits | Local before | Local after | Local Loro | Remote before | Remote after | Remote Loro |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| sequential/automerge-paper | 259,778 | 3,106 | 2,304 | 592 | 4,611 | 2,208 | 3,510 |
+| sequential/seph-blog1 | 140,876 | 2,336 | 592 | 113 | 2,121 | 782 | 1,796 |
+| sequential/rustcode | 42,397 | 665 | 430 | 80 | 819 | 540 | 323 |
+| sequential/friendsforever_flat | 26,078 | 198 | 137 | 41 | 186 | 136 | 477 |
+| sequential/clownschool_flat | 23,182 | 126 | 138 | 47 | 134 | 108 | 432 |
+| sequential/json-crdt-blog-post | 21,676 | 66 | 60 | 35 | 66 | 57 | 218 |
+| sequential/sveltecomponent | 21,013 | 123 | 72 | 37 | 123 | 70 | 186 |
+| sequential/json-crdt-patch | 19,237 | 89 | 71 | 22 | 84 | 58 | 96 |
+| concurrent/friendsforever | 26,078 | 205 | 165 | - | 122 | 85 | 2,424 |
+| concurrent/clownschool | 23,182 | 173 | 133 | - | 66 | 54 | 2,125 |
+
+Local edits take 1.7 to 5.4 times as long as in Loro. Remote edits are faster than in Loro on
+every trace except `rustcode`, where they take 1.7 times as long.
+
+The two do different work. The kernel sends one message per edit and returns the edits to display;
+Loro sends one update per transaction, and its remote time includes importing each one separately.
+Loro also keeps the full history, which the kernel does not. The kernel's messages total about half
+the bytes of Loro's updates (11.1 MB against 24.4 MB for `automerge-paper`).
