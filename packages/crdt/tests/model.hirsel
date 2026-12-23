@@ -47,7 +47,7 @@ pub fn new(at_epoch: u64) -> Model {
     Model(epoch: at_epoch, nodes: list.new(), marks: list.new(), clock: 0)
 }
 
-// ---- Local edits (DESIGN §2: origins chosen at the author) ------------------------------
+// Origins are chosen at the author (DESIGN §2).
 // Inserts `text` before visible index `at` as `site`, using counters from `counter`.
 // The visible gap at `at` holds the tombstones between the live elements on either side.
 // The text takes one of the places among them: the one on the wrong side of the fewest fixed
@@ -251,7 +251,6 @@ pub fn erase(mut m: Model, at: u64, count: u64) -> crdt.Op {
     Delete(crdt.Delete(epoch: m.epoch, spans))
 }
 
-// ---- Remote operations -------------------------------------------------------------------
 pub fn apply(mut m: Model, op: crdt.Op) -> Result[List[crdt.Edit], trace.Refusal] {
     match op {
         Insert(x) => apply_insert(mut m, x),
@@ -511,7 +510,6 @@ fn apply_mark(mut m: Model, x: crdt.Mark) -> Result[List[crdt.Edit], trace.Refus
     Ok(edits)
 }
 
-// ---- Marks, by brute force ---------------------------------------------------------------
 // Each node's place in list order.
 pub fn ranks(m: Model) -> List[u64] {
     let mut out: List[u64] = list.new()
@@ -762,7 +760,6 @@ fn gives(a: Option[Bytes], v: Bytes) -> bool {
     }
 }
 
-// ---- The tree ----------------------------------------------------------------------------
 // Algorithm 1's placement, decided from the op's origins at delivery.
 fn attach(
     mut m: Model,
@@ -863,7 +860,6 @@ fn sorted_push(m: Model, mut xs: List[u64], k: u64) {
     list.insert(mut xs, at, k)
 }
 
-// ---- Reading -----------------------------------------------------------------------------
 pub fn live(m: Model) -> List[u64] {
     let mut out: List[u64] = list.new()
     for k in order(m) {

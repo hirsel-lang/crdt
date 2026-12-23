@@ -499,7 +499,6 @@ fn a_pending_end_at_the_split_point_leaves_a_growing_piece_on_the_right() -> Res
     fixed(take s, 2, 3, "Xbc[0,1)b")
 }
 
-// ---- The generated law --------------------------------------------------------------------
 const CASES: u64 = 512
 
 @test
@@ -1160,7 +1159,6 @@ fn painted(c: gen.Epochs, t: crdt.Text, live: List[crdt.Id]) -> Result[(), Strin
     Ok(())
 }
 
-// ---- The second generator: a refusal in the same epoch ------------------------------------
 // One pending operation is refused and dropped, and the client rebases the list that is left
 // onto its confirmed text. `apply` accepts every op that comes out, in order, on a fresh copy
 // of the confirmed text, which ends byte-equal to the rebased one. The rebased text's
@@ -1257,7 +1255,6 @@ fn a_pending_insert_whose_origin_was_rebased_stays_next_to_it() -> Result[(), St
     fixed(take s, 4, 2, "ahZYb")
 }
 
-// ---- (f) Text typed at a junction ---------------------------------------------------------
 // A committed history is split at a random index and joined again, and text is typed at the
 // junction. The text and every span are the model's, which typed the same text with no
 // epoch change.

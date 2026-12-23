@@ -262,7 +262,6 @@ fn mark_refuses_when_the_clock_is_exhausted() -> Result[(), String] {
     }
 }
 
-// ---- Fixed-case steps --------------------------------------------------------------------
 fn abc() -> List[trace.Step] {
     let mut s: List[trace.Step] = list.new()
     typing(mut s, 0, 0, "A")
@@ -350,7 +349,6 @@ fn fixed(
     Ok(())
 }
 
-// ---- The law -----------------------------------------------------------------------------
 fn check(tr: trace.Trace, e: gen.Expect, name: String) -> Result[(), String] {
     let got = trace.run(tr)
     let n = list.len(e.outcomes)

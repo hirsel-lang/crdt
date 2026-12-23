@@ -1,6 +1,6 @@
 # §6.2 spike: results
 
-One run of each arm, with no re-runs. The kernel measured is main at S3 (`9f453cd`).
+One run of each arm, with no re-runs, recorded on 2026-12-01. The kernel measured is main at S3 (`9f453cd`).
 "Encoded bytes" in the document, trace and size-cap tables use the derived codec of that commit, which
 `save` has since replaced.
 
@@ -9,9 +9,8 @@ One run of each arm, with no re-runs. The kernel measured is main at S3 (`9f453c
 - **Host:** `turbo2-sam`, AMD Ryzen 9 5950X (16 cores, 32 threads), 125 GiB, Linux 7.0.
 - **Load:** the host was shared with other build lanes the whole time. The load average was
   50–70 on 32 threads, so p99 and max include scheduling noise. Medians are less affected.
-- **Toolchain:** Hirsel main at `59b7cd64`, built as `//:hirsel-toolchain-base` with
-  `--target-platforms //tools/buck2:release` (it reports `0.0.0-dev`). Both arms are release
-  builds. v0.4.2-pre has no `rawInto` and refuses `crdt.Op` at the SDK boundary, so main was
+- **Toolchain:** a release build of Hirsel main at `59b7cd64` (it reports `0.0.0-dev`). Both
+  arms are release builds. v0.4.2-pre has no `rawInto` and refuses `crdt.Op` at the SDK boundary, so main was
   needed for the browser arm. Main needs two changes to the bench:
   - `min_hirsel: "0.4.4"` in each `hirsel.hdata`;
   - the sink forms of `std.file.read_string` and `std.hex.decode`.
@@ -71,8 +70,8 @@ Times are median / p99. **Bold** marks a miss against the §6.2 target.
 | D-one | guest heap peak | | | | not measured: refused | | none |
 
 **The browser arm cannot carry D-one or D-wide.** The compute ABI's wire limit is 1 MiB: the
-descriptor in `compute.wasm` has `wireBytes: 1048576`, from the constant in Hirsel's
-`crates/hirsel-cli/src/request/compute.rs:227`. The binding refuses a tuple larger than that
+descriptor in `compute.wasm` has `wireBytes: 1048576`, a constant in Hirsel at that
+commit. The binding refuses a tuple larger than that
 before it reaches the guest. D-one (7.75 MB) and D-wide (5.75 MB) are refused on the first
 call, and the run stopped there. No `Text` over 1 MiB encoded crosses a compute call, and
 neither does its result. One real trace below, `seph-blog1`, is already over that size at
@@ -164,13 +163,12 @@ than every real trace.
 
 ## S2b capacity run
 
-Hirsel `cbd2113e9d06eea98bcbdc820895dbcaf799c010` on turbo2-sam (AMD Ryzen 9 5950X).
-Kiln RE built the release toolchain. The native arm used LLVM release code. The browser arm
+Hirsel `cbd2113e9d06eea98bcbdc820895dbcaf799c010` on turbo2-sam (AMD Ryzen 9 5950X), recorded on 2026-12-02.
+The toolchain was a release build. The native arm used LLVM release code. The browser arm
 used Chrome for Testing 158.0.8127.88 on shielded CPUs 16–19. The first browser attempt was
 interrupted. The table uses the one completed browser run.
 
 ```sh
-./.buck2/bin/buck2 build --target-platforms //tools/buck2:release //:hirsel-toolchain-base
 hirsel run bench --release --locked --set build.root_limit=1073741824 \
   --dir OUT --grant Clock --grant Stdout -- d-cap
 hirsel sdk ts bench --locked --target wasm32-unknown-unknown \

@@ -221,7 +221,6 @@ type Cum {
     octets: u64
 }
 
-// ---- State -------------------------------------------------------------------------------
 pub fn new(at_epoch: u64) -> Text {
     Text(
         epoch: at_epoch,
@@ -252,7 +251,6 @@ pub fn len16(t: Text) -> u64 {
     t.units
 }
 
-// ---- Saving ------------------------------------------------------------------------------
 // Appends the saved form of `t` (README "Saved form").
 pub fn save(t: Text, mut out: Bytes, pack: Pack) {
     let start = list.len(out)
@@ -1217,7 +1215,6 @@ fn var_in(b: Bytes, mut at: u64, most: u64) -> Result[u64, LoadError] {
     Ok(x)
 }
 
-// ---- Local edits -------------------------------------------------------------------------
 pub fn insert(
     mut t: Text,
     mut a: Author,
@@ -1433,7 +1430,6 @@ pub fn mark(
     Ok(())
 }
 
-// ---- Remote operations -------------------------------------------------------------------
 pub fn apply(mut t: Text, mut out: List[Edit], op: Op) -> Result[(), ApplyError] {
     match op {
         Insert(x) => apply_insert(mut t, mut out, x),
@@ -1661,7 +1657,6 @@ fn push_deleted(mut out: List[Edit], base: u64, at: u64, at16: u64, count: u64, 
     }
 }
 
-// ---- Reading -----------------------------------------------------------------------------
 pub fn read(t: Text, mut out: String, from: u64, to: u64) -> bool {
     if from > to || to > len(t) {
         return false
@@ -1835,7 +1830,6 @@ pub fn locate(t: Text, x: Id) -> Presence {
     }
 }
 
-// ---- Anchors -----------------------------------------------------------------------------
 pub fn anchor(t: Text, at: u64, expand_toward: Expand) -> Option[Anchor] {
     let total = len(t)
     if at > total {
@@ -1990,7 +1984,6 @@ fn anchor_id(a: Anchor) -> Option[Id] {
     }
 }
 
-// ---- Marks -------------------------------------------------------------------------------
 // The place for typed text among the tombstones of dead runs r0..r1, one visible gap, as the
 // number of tombstones before it. `After(t)` asks for a place right of tombstone t and
 // `Before(t)` for one left of it. The place is on the wrong side of the fewest fixed anchors
@@ -2732,7 +2725,6 @@ fn lower(xs: List[u64], v: u64) -> u64 {
     }
 }
 
-// ---- Epoch operations --------------------------------------------------------------------
 pub fn compact(mut t: Text, at_epoch: u64) -> Result[(), StructureError] {
     if at_epoch <= t.epoch {
         return Error(Epoch)
@@ -3814,7 +3806,6 @@ fn shadowed(raw: Bytes, kept: List[Piece], from: List[u64], to: List[u64]) -> Li
     gone
 }
 
-// ---- Verification ------------------------------------------------------------------------
 pub fn verify(t: Text) -> bool {
     let nl = list.len(t.order)
     if list.len(t.counts) != nl
@@ -3979,7 +3970,6 @@ fn origin_ok(runs: Bytes, at: u64) -> bool {
     site != NO_SITE || word(runs, at + 4) == 0
 }
 
-// ---- Placement ---------------------------------------------------------------------------
 // The Fugue order rule over the elements strictly between the origins (README "Order").
 fn place(t: Text, site: u32, left: Option[Id], right: Option[Id]) -> (u64, u64) {
     let last = slot(stop(t), 0)
@@ -4070,7 +4060,6 @@ fn slot_of(t: Text, x: Option[Id]) -> u64 {
     }
 }
 
-// ---- Run surgery -------------------------------------------------------------------------
 // Inserts live run `x` before element k of the run at place r, which may be the end of a leaf;
 // `c` is the totals before r. Returns its visible index and UTF-16 index.
 fn put_insert(mut t: Text, r: u64, k: u64, c: Cum, x: Run, b: Bytes) -> (u64, u64) {
@@ -4390,7 +4379,6 @@ fn put_at[T: plain](mut xs: List[T], i: u64, x: T) {
     let _ = list.set(mut xs, i, x)
 }
 
-// ---- Totals ------------------------------------------------------------------------------
 // Live scalars in the high half and UTF-16 units in the low.
 fn weight(y: Run) -> u64 {
     if y.flags & DEAD == 0 {
@@ -4522,7 +4510,6 @@ fn sum_runs(runs: Bytes, lo: u64, hi: u64, base: Cum) -> Cum {
     c
 }
 
-// ---- Index -------------------------------------------------------------------------------
 fn empty_index() -> Index {
     Index(records: list.new(), counts: list.new(), order: list.new(), firsts: list.new())
 }
@@ -4711,7 +4698,6 @@ fn splice(mut b: Bytes, at: u64, remove: u64, add: Bytes) {
     }
 }
 
-// ---- Lookup ------------------------------------------------------------------------------
 // The place after the last run.
 fn stop(t: Text) -> u64 {
     let nl = list.len(t.order)
@@ -4849,7 +4835,6 @@ fn plus(c: Cum, y: Run) -> Cum {
     )
 }
 
-// ---- Records -----------------------------------------------------------------------------
 fn run_at(runs: Bytes, r: u64) -> Run {
     let at = r * RUN
     let id = long(runs, at)
@@ -4927,7 +4912,6 @@ fn put_word(mut b: Bytes, at: u64, x: u64) {
     list.set_word_le(mut b, at, v)
 }
 
-// ---- Small helpers -----------------------------------------------------------------------
 fn elem_left(y: Run, k: u64) -> Option[Id] {
     if k == 0 {
         y.left

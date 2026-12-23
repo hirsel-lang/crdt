@@ -57,7 +57,6 @@ fn piece(i: u64) -> String {
     }
 }
 
-// ---- The model's run ---------------------------------------------------------------------
 fn world(at_epoch: u64, replicas: u64) -> World {
     let mut w = World(
         epoch: at_epoch,
@@ -244,7 +243,6 @@ pub fn copy_step(s: trace.Step) -> trace.Step {
     }
 }
 
-// ---- Generation --------------------------------------------------------------------------
 pub fn generate(seed: u64) -> Case {
     let mut g = std.rand.new(seed, 0x6372_6474)
     let sites = 2 + std.rand.below(mut g, 3)
@@ -600,8 +598,7 @@ fn next_permutation(mut xs: List[u64]) -> bool {
     true
 }
 
-// ---- The `epochs` generator (DESIGN §7.4) -------------------------------------------------
-// ---- The `epochs` generator (DESIGN §7.4) -------------------------------------------------
+// The `epochs` generator (DESIGN §7.4).
 //
 // A history from 2 to 4 sites, as above without the probes. The Place is a replica that
 // receives all of it in a random causal order: the ordered log. One to three clients each
@@ -1408,7 +1405,7 @@ pub fn junction(seed: u64) -> Junction {
     Junction(trace: trace.Trace(epoch: at_epoch, replicas, steps), models)
 }
 
-// ---- The second `epochs` generator: a refusal in the same epoch (DESIGN §7.4) --------------
+// The second `epochs` generator: a refusal in the same epoch (DESIGN §7.4).
 //
 // A history as above reaches the confirmed replica in a random causal order, and a fresh
 // replica in the same order. One client takes a prefix of that order, authors three to eight

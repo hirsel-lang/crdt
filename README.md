@@ -55,8 +55,7 @@ by hand:
 |---|---|
 | Figure 4: `g` is a right child of `a`, and `h` is a left child of `g` | `ahgbc` |
 | Figures 2 and 5: two shopping lists stay apart, site 1's lines first | `Shopping\nFruit:\n· apples\n· bananas\nBakery:\n· bread\n· cake\n` |
-| Figure 6: `X` typed by site 1 between `A` and `C` | `AXBC` |
-| Figure 7: then `Y` typed by site 2 between `A` and `B` | `AXYBC` |
+| Figure 7: `X` typed by site 1 between `A` and `C`, then `Y` by site 2 between `A` and `B` | `AXYBC` |
 | Figure 7 with `X` typed by site 3 | `AYXBC` (FugueMax gives `AXYBC`) |
 
 ## API
