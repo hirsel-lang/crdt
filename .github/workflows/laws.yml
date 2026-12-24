@@ -160,20 +160,21 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: hirsel-lang/testing
-          ref: a03116dd644d646ed760ecc7628c8138886d3944
+          ref: 01623f763fbc132beea6a807c351153bb344147f
           path: ci-testing
           persist-credentials: false
       - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@cb2721d8d03a49262cef300103c831ff777bc34f
         with:
           seed: bootstrap-f6e2ac89
           sha256: 2f310795e2eb3fce91500b24ed748910ea4832680ce69d81d5a9fe9891bf8eb1
-      - name: Pack, stage, build, run and audit the consumer
+      - name: Run the packed consumer and check its authority
         run: |
-          hirsel run ci-testing/tools/consumer --frozen --dir . -- init source/examples/consumer
-          hirsel pack source/packages/crdt --frozen -o consumer/crdt.hpkg > consumer/CRDT.pack
-          hirsel run ci-testing/tools/consumer --frozen --dir consumer -- stage CRDT
-          hirsel lock consumer
-          hirsel build consumer --frozen -o check-consumer
+          cp -r source/examples/consumer consumer
+          hirsel pack source/packages/crdt --frozen -o consumer/crdt.hpkg > consumer/packed.txt
+          cd consumer
+          hirsel add crdt.hpkg
+          hirsel build . --frozen -o check-consumer
           ./check-consumer
-          hirsel audit consumer --frozen --json > consumer/audit.json
-          hirsel run ci-testing/tools/consumer --frozen --dir consumer -- audit crdt
+          hirsel audit . --frozen --json > audit.json
+          cd ..
+          hirsel run ci-testing/tools/consumer --frozen --dir consumer -- crdt
