@@ -69,6 +69,9 @@ jobs:
         local/crdt_laws@1/epochs/text_typed_at_a_junction_reads_the_marks_it_would_without_the_split_and_join
         local/crdt_laws@1/epochs/text_typed_where_two_pieces_meet_is_in_one_of_them
         local/crdt_laws@1/epochs/the_pieces_of_a_rebased_mark_share_one_stamp
+        local/fetch_traces@1/main/parse_manifest_accepts_comments_and_entries
+        local/fetch_traces@1/main/parse_manifest_refuses_malformed_and_traversal_entries
+        local/fetch_traces@1/main/verify_digest_rejects_every_single_bit_flip
 
   wasm32:
     name: parity (native and wasm32-unknown-unknown)
