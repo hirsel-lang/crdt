@@ -1,5 +1,5 @@
 //! Traces: the recorded ones named in `traces.txt`, read from the directory
-//! `tools/fetch-traces.sh` filled, and the in-memory form every family shares.
+//! `tools/fetch_traces` filled, and the in-memory form every family shares.
 
 use std::fs;
 use std::io::Read;
@@ -80,7 +80,7 @@ pub fn manifest(text: &str) -> Vec<Pinned> {
         .collect()
 }
 
-/// Reads every pinned trace from `dir/<repo>/<path>`, where `tools/fetch-traces.sh` put it after
+/// Reads every pinned trace from `dir/<repo>/<path>`, where `tools/fetch_traces` put it after
 /// checking its digest.
 pub fn recorded(dir: &Path, pins: &[Pinned]) -> Result<Vec<Trace>, String> {
     let mut out = Vec::new();

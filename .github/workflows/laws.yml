@@ -16,18 +16,21 @@ jobs:
   laws:
     uses: hirsel-lang/.github/.github/workflows/package-laws.yml@2539bbe784d09a2adb3938eebacefaf711d8a0f7
     with:
-      seed: bootstrap-09acc7dd
-      seed-sha256: bbbbfdd0dbac58e3884334b5d1051c0c5d48664e60da7fcc210e50f3d764ec19
+      seed: bootstrap-58019dfa
+      seed-sha256: 57c1cc629cdcaf8cb7afcf2c9d92f0f6905f33e3d1feff682e928c16ae15750b
       paths: |-
         packages/crdt
         packages/crdt/tests
         oracle/kernel
         bench
         bench/editor
-      tests: packages/crdt/tests
+        tools/fetch_traces
+      tests: |-
+        packages/crdt/tests
+        tools/fetch_traces
       add-paths: packages/crdt
       test-timeout: 600
-      floors: '{"packages/crdt/tests": 37}'
+      floors: '{"packages/crdt/tests": 37, "tools/fetch_traces": 3}'
       required: |
         local/crdt_laws@1/hostile/load_refuses_each_broken_condition
         local/crdt_laws@1/hostile/load_gates_every_flipped_or_cut_save
@@ -77,8 +80,8 @@ jobs:
           persist-credentials: false
       - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@2539bbe784d09a2adb3938eebacefaf711d8a0f7
         with:
-          seed: bootstrap-09acc7dd
-          sha256: bbbbfdd0dbac58e3884334b5d1051c0c5d48664e60da7fcc210e50f3d764ec19
+          seed: bootstrap-58019dfa
+          sha256: 57c1cc629cdcaf8cb7afcf2c9d92f0f6905f33e3d1feff682e928c16ae15750b
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -106,8 +109,8 @@ jobs:
           persist-credentials: false
       - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@2539bbe784d09a2adb3938eebacefaf711d8a0f7
         with:
-          seed: bootstrap-09acc7dd
-          sha256: bbbbfdd0dbac58e3884334b5d1051c0c5d48664e60da7fcc210e50f3d764ec19
+          seed: bootstrap-58019dfa
+          sha256: 57c1cc629cdcaf8cb7afcf2c9d92f0f6905f33e3d1feff682e928c16ae15750b
       - uses: actions/cache@v4
         with:
           path: |
@@ -117,7 +120,12 @@ jobs:
       - name: Build the oracle tool
         run: cargo build --release --locked --manifest-path oracle/Cargo.toml
       - name: Fetch the pinned traces
-        run: tools/fetch-traces.sh "$RUNNER_TEMP/traces"
+        run: |
+          mkdir -p "$RUNNER_TEMP/traces"
+          hirsel run tools/fetch_traces --frozen \
+            --grant 'Net=Resolve raw.githubusercontent.com;Connect 0.0.0.0/0 443-443 public;Connect 2000::/3 443-443 public;Tls raw.githubusercontent.com 443-443 System' \
+            --grant Clock --grant Tasks --grant Stderr \
+            --dir oracle --dir "$RUNNER_TEMP/traces"
       - name: Replay every trace through Loro and write the kernel jobs
         run: oracle/target/release/crdt-oracle prepare "$RUNNER_TEMP/traces" "$RUNNER_TEMP/work"
       - name: Build the kernel's replay export
@@ -165,8 +173,8 @@ jobs:
           persist-credentials: false
       - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@2539bbe784d09a2adb3938eebacefaf711d8a0f7
         with:
-          seed: bootstrap-09acc7dd
-          sha256: bbbbfdd0dbac58e3884334b5d1051c0c5d48664e60da7fcc210e50f3d764ec19
+          seed: bootstrap-58019dfa
+          sha256: 57c1cc629cdcaf8cb7afcf2c9d92f0f6905f33e3d1feff682e928c16ae15750b
       - name: Run the packed consumer and check its authority
         run: |
           cp -r source/examples/consumer consumer

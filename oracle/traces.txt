@@ -1,4 +1,4 @@
-# Pinned traces for loro-oracle: sha256, repository, commit, path. tools/fetch-traces.sh fetches
+# Pinned traces for loro-oracle: sha256, repository, commit, path. tools/fetch_traces fetches
 # each at its commit and checks its digest. Four files of sequential_traces/ascii_only/
 # (automerge-paper, clownschool_flat, friendsforever_flat, sveltecomponent) are byte-identical
 # to their siblings in sequential_traces/ and are replayed once, under the sibling's name.

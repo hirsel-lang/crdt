@@ -1,0 +1,236 @@
+const MAX_BODY: u64 = 67108864
+
+const ATTEMPT_NS: u64 = 60000000000
+
+const MAX_ATTEMPTS: u64 = 3
+
+type TraceEntry {
+    sha256: String,
+    repo: String,
+    commit: String,
+    path: String,
+}
+
+fn is_lower_hex_64(s: String) -> bool {
+    let b = string.as_bytes(s)
+    if list.len(b) != 64 {
+        return false
+    }
+    for byte in b {
+        let ok = (byte >= b'0' && byte <= b'9') || (byte >= b'a' && byte <= b'f')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+fn is_hex_commit(s: String) -> bool {
+    let b = string.as_bytes(s)
+    if list.len(b) != 40 {
+        return false
+    }
+    for byte in b {
+        if std.hex.digit(byte) > 15 {
+            return false
+        }
+    }
+    true
+}
+
+fn parse_manifest(text: String) -> Result[List[TraceEntry], String] {
+    let mut entries: List[TraceEntry] = list.new()
+    let lines = std.string.split_lines(text)
+    let count = std.string.piece_count(lines)
+    for idx in 0u64 .. count {
+        let raw = option.unwrap(std.string.piece(lines, idx))
+        let trimmed = std.string.trim_ascii(raw)
+        if string.byte_len(trimmed) == 0 || std.string.starts_with(trimmed, "#") {
+            continue
+        }
+        let words = std.string.split_words(trimmed, std.char.is_whitespace)
+        if std.string.piece_count(words) != 4 {
+            return Error("line \(idx + 1): expected 4 fields")
+        }
+        let sha = string.from(option.unwrap(std.string.piece(words, 0)))
+        let repo = string.from(option.unwrap(std.string.piece(words, 1)))
+        let commit = string.from(option.unwrap(std.string.piece(words, 2)))
+        let path = string.from(option.unwrap(std.string.piece(words, 3)))
+        if !is_lower_hex_64(sha) {
+            return Error("line \(idx + 1): invalid sha256 \(sha)")
+        }
+        if !is_hex_commit(commit) {
+            return Error("line \(idx + 1): invalid commit \(commit)")
+        }
+        if !std.path.is_valid(repo) || !std.path.is_valid(path) {
+            return Error("line \(idx + 1): invalid path \(repo)/\(path)")
+        }
+        list.push(
+            mut entries,
+            TraceEntry(sha256: take sha, repo: take repo, commit: take commit, path: take path),
+        )
+    }
+    Ok(take entries)
+}
+
+fn trace_url(entry: TraceEntry) -> String {
+    "https://raw.githubusercontent.com/\(entry.repo)/\(entry.commit)/\(entry.path)"
+}
+
+fn trace_rel_path(entry: TraceEntry) -> String {
+    "\(entry.repo)/\(entry.path)"
+}
+
+fn verify_digest(data: Bytes, expected_sha256: String) -> Result[(), String] {
+    let got = std.sha256.hex(data)
+    if got != expected_sha256 {
+        return Error("sha256 mismatch: expected \(expected_sha256), got \(got)")
+    }
+    Ok(())
+}
+
+fn download_once(
+    cl: std.http_client.Client,
+    clock: Clock,
+    url: String,
+    mut out: Bytes,
+) -> Result[(), String] waits {
+    let deadline = host.mono_ns(clock) + ATTEMPT_NS
+    match std.http_client.get(cl, mut out, url, deadline) {
+        Ok(200) => Ok(()),
+        Ok(status) => Error("HTTP \(status) for \(url)"),
+        Error(_) => Error("request failed for \(url)"),
+    }
+}
+
+fn fetch_one(
+    cl: std.http_client.Client,
+    clock: Clock,
+    traces: Dir,
+    entry: TraceEntry,
+) -> Result[(), String] waits {
+    let rel = trace_rel_path(entry)
+    let mut existing: Bytes = list.new()
+    if let Ok(()) = std.file.read(traces, mut existing, rel) {
+        if let Ok(()) = verify_digest(existing, entry.sha256) {
+            return Ok(())
+        }
+    }
+    let url = trace_url(entry)
+    let mut body: Bytes = list.new()
+    let mut last_err = string.new()
+    let mut fetched = false
+    for _ in 0u64 .. MAX_ATTEMPTS {
+        list.clear(mut body)
+        match download_once(cl, clock, url, mut body) {
+            Ok(()) => {
+                fetched = true
+                break
+            },
+            Error(msg) => {
+                last_err = take msg
+            },
+        }
+    }
+    if !fetched {
+        return Error(take last_err)
+    }
+    verify_digest(body, entry.sha256)?
+    if let Some(parent) = std.path.parent(rel) {
+        let _ = std.dir.create_dir_all(traces, string.from(parent))
+            ?=> |_| "cannot create directory \(parent)"
+    }
+    std.file.write(traces, rel, body) ?=> |_| "cannot write \(rel)"
+    Ok(())
+}
+
+pub fn main(
+    net: Net,
+    clock: Clock,
+    tasks: Tasks,
+    err: Stderr,
+    oracle: Dir,
+    traces: Dir,
+) -> Result[(), Exit] waits {
+    let mut text = string.new()
+    if let Error(_) = std.file.read_string(oracle, mut text, "traces.txt") {
+        let _ = stderr.write(err, "fetch_traces: cannot read traces.txt\n")
+        return Error(Exit(status: 1))
+    }
+    let entries = match parse_manifest(text) {
+        Ok(take list_entries) => take list_entries,
+        Error(msg) => {
+            let _ = stderr.write(err, "fetch_traces: \(msg)\n")
+            return Error(Exit(status: 1))
+        },
+    }
+    let cfg = std.http_client.limits(MAX_BODY)
+    let Ok(pool) = std.http_client.pool(net, clock, tasks, System, PublicWeb1, cfg) else {
+        let _ = stderr.write(err, "fetch_traces: cannot open HTTP client pool\n")
+        return Error(Exit(status: 1))
+    }
+    let cl = std.http_client.handle(pool)
+    for entry in entries {
+        if let Error(msg) = fetch_one(cl, clock, traces, entry) {
+            let _ = stderr.write(err, "fetch_traces: \(entry.repo)/\(entry.path): \(msg)\n")
+            return Error(Exit(status: 1))
+        }
+    }
+    Ok(())
+}
+
+@test
+fn parse_manifest_accepts_comments_and_entries() -> Result[(), String] {
+    let sample =
+        "# comment\n\n  # indented\n42c0ff1720c0cad77077e190e36135c9cab9f7bbc266351c0a7fe4981c6a1546 josephg/editing-traces 762fa6c51605c88a05ebe5c4b9d4540caca30b97 sequential_traces/automerge-paper.json.gz\n"
+    let entries = parse_manifest(sample)?
+    if list.len(entries) != 1 {
+        return Error("expected 1 entry")
+    }
+    let e = entries[0]
+    if trace_url(e)
+        != "https://raw.githubusercontent.com/josephg/editing-traces/762fa6c51605c88a05ebe5c4b9d4540caca30b97/sequential_traces/automerge-paper.json.gz" {
+        return Error("unexpected url")
+    }
+    if trace_rel_path(e) != "josephg/editing-traces/sequential_traces/automerge-paper.json.gz" {
+        return Error("unexpected rel path")
+    }
+    Ok(())
+}
+
+@test
+fn parse_manifest_refuses_malformed_and_traversal_entries() -> Result[(), String] {
+    let bad_rows = [
+        "only_three_fields josephg/repo 762fa6c51605c88a05ebe5c4b9d4540caca30b97\n",
+        "42C0FF1720c0cad77077e190e36135c9cab9f7bbc266351c0a7fe4981c6a1546 a/b 762fa6c51605c88a05ebe5c4b9d4540caca30b97 f.gz\n",
+        "short a/b 762fa6c51605c88a05ebe5c4b9d4540caca30b97 f.gz\n",
+        "42c0ff1720c0cad77077e190e36135c9cab9f7bbc266351c0a7fe4981c6a1546 a/b badcommit f.gz\n",
+        "42c0ff1720c0cad77077e190e36135c9cab9f7bbc266351c0a7fe4981c6a1546 ../escape 762fa6c51605c88a05ebe5c4b9d4540caca30b97 f.gz\n",
+        "42c0ff1720c0cad77077e190e36135c9cab9f7bbc266351c0a7fe4981c6a1546 a/b 762fa6c51605c88a05ebe5c4b9d4540caca30b97 ../evil.gz\n",
+        "42c0ff1720c0cad77077e190e36135c9cab9f7bbc266351c0a7fe4981c6a1546 a/b 762fa6c51605c88a05ebe5c4b9d4540caca30b97 /etc/passwd\n",
+    ]
+    for row in bad_rows {
+        if let Ok(_) = parse_manifest(row) {
+            return Error("expected refusal for \(row)")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn verify_digest_rejects_every_single_bit_flip() -> Result[(), String] {
+    let payload = b"crdt pinned trace payload"
+    let good = std.sha256.hex(payload)
+    verify_digest(payload, good)?
+    let mut corrupted = clone(payload)
+    for i in 0u64 .. list.len(payload) {
+        for bit in 0u8 .. 8 {
+            corrupted[i] = payload[i] ^ (1u8 << bit)
+            if let Ok(()) = verify_digest(corrupted, good) {
+                return Error("accepted flipped bit at byte \(i) bit \(bit)")
+            }
+            corrupted[i] = payload[i]
+        }
+    }
+    Ok(())
+}

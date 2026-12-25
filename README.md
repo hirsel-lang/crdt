@@ -19,7 +19,7 @@ packages/crdt/tests/      local/crdt_laws: the model, the trace generators, `con
 oracle/                   the loro-oracle law: a Rust tool on upstream Loro, built only in CI
 oracle/kernel/            local/crdt_oracle: runs the oracle's kernel jobs
 tools/parity.mjs          runs the parity law against the wasm32 build
-tools/fetch-traces.sh     fetches the pinned editing traces and checks their digests
+tools/fetch_traces/       fetches the pinned editing traces and checks their digests
 ```
 
 ## Order: Fugue, and its direction
@@ -752,7 +752,7 @@ Real editing traces run through upstream Loro and through the kernel, and the re
   `replay` export of `local/crdt_laws`.
 
 **Traces.** `oracle/traces.txt` pins each trace by commit and SHA-256, and
-`tools/fetch-traces.sh` fetches them. There are three recorded families and two generated ones:
+`tools/fetch_traces` fetches them. There are three recorded families and two generated ones:
 
 - every file of `josephg/editing-traces` 762fa6c in `sequential_traces/`, including
   `ascii_only/`. Four `ascii_only` files are byte-identical to their siblings, so they run once;
@@ -848,7 +848,10 @@ is counted under every difference it shows.
   --entry local/crdt_laws@1/replay/replay --entry local/crdt_laws@1/leaves/check --output "$PWD/../../../sdk")
 node tools/parity.mjs sdk vectors.jsonl
 
-tools/fetch-traces.sh traces
+mkdir -p traces
+hirsel run tools/fetch_traces --frozen \
+  --grant 'Net=Resolve raw.githubusercontent.com;Connect 0.0.0.0/0 443-443 public;Connect 2000::/3 443-443 public;Tls raw.githubusercontent.com 443-443 System' \
+  --grant Clock --grant Tasks --grant Stderr --dir oracle --dir traces
 cargo build --release --locked --manifest-path oracle/Cargo.toml
 oracle/target/release/crdt-oracle prepare traces work
 (cd oracle/kernel && hirsel build . --frozen --set build.root_limit=1073741824 -o kernel-replay)
