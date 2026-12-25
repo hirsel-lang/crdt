@@ -375,3 +375,30 @@ fn load_gates_every_flipped_or_cut_save() -> Result[(), String] {
     }
     Ok(())
 }
+
+@test
+fn round_trip_interleaved_origins_across_trail_sizes() -> Result[(), String] {
+    for n in [1u64, 2u64, 7u64, 16u64, 31u64, 32u64, 33u64, 127u64, 256u64, 513u64] {
+        let mut t = crdt.new(0)
+        let mut ops: List[crdt.Op] = list.new()
+        let mut a = crdt.Author(site: 1, counter: 0)
+        let mut b = crdt.Author(site: 2, counter: 0)
+        for i in 0u64 .. n {
+            crdt.insert(mut t, mut a, mut ops, i, "x") ?=> |_| "append"
+            crdt.insert(mut t, mut b, mut ops, i + 1, "é") ?=> |_| "interleave"
+        }
+        let saved = trace.saved(t)
+        let restored = crdt.load(saved, ROOM) ?=> |_| "load interleaved origins"
+        let mut expected = string.new()
+        string.push_fill(mut expected, 'x', n)
+        string.push_fill(mut expected, 'é', n)
+        let mut actual = string.new()
+        if !crdt.verify(restored)
+            || !crdt.read(restored, mut actual, 0, 2 * n)
+            || actual != expected
+            || trace.saved(restored) != saved {
+            return Error("trail origins or canonical save changed")
+        }
+    }
+    Ok(())
+}

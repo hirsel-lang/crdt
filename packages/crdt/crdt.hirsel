@@ -763,21 +763,26 @@ fn load_runs(
 // How many of the first `top` entries of a trail end with run `aim`, or 0 when it is not among
 // them. Its runs descend.
 fn depth(path: List[Edge], top: u64, aim: u64) -> u64 noalloc {
-    let mut lo: u64 = 0
-    let mut hi = top
-    while lo < hi {
-        let mid = (lo + hi) / 2
-        let r = path[mid].run
-        if r == aim {
-            return mid + 1
-        }
-        if r > aim {
-            lo = mid + 1
-        } else {
-            hi = mid
-        }
+    if top == 0 {
+        return 0
     }
-    0
+    let mut lo: u64 = 0
+    let mut len = top
+    while len > 1 {
+        let half = len / 2
+        let mid = lo + half
+        lo = if path[mid].run >= aim {
+            mid
+        } else {
+            lo
+        }
+        len -= half
+    }
+    if path[lo].run == aim {
+        lo + 1
+    } else {
+        0
+    }
 }
 
 // How many runs a trail drops to end with the edge `origin`, which it does not end with, or FAR
@@ -801,21 +806,29 @@ fn near(path: List[Edge], origin: u64) -> u64 noalloc {
 // How many runs a trail drops to end with run `aim`, or FAR when it is not there. Its runs ascend
 // if `up` and descend if not.
 fn hops(path: List[Edge], aim: u64, up: bool) -> u64 noalloc {
-    let mut lo: u64 = 1
-    let mut hi = list.len(path)
-    while lo < hi {
-        let mid = (lo + hi) / 2
+    let mut lo: u64 = 0
+    let mut len = list.len(path)
+    while len > 1 {
+        let half = len / 2
+        let mid = lo + half
         let r = path[mid].run
-        if r == aim {
-            return list.len(path) - 1 - mid
-        }
-        if (r < aim) == up {
-            lo = mid + 1
+        let advance = if up {
+            r <= aim
         } else {
-            hi = mid
+            r >= aim
         }
+        lo = if advance {
+            mid
+        } else {
+            lo
+        }
+        len -= half
     }
-    FAR
+    if lo > 0 && path[lo].run == aim {
+        list.len(path) - 1 - lo
+    } else {
+        FAR
+    }
 }
 
 // The whole run and offset of the element an origin names; `starts` is from `whole_runs`.
