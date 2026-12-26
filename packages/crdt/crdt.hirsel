@@ -2356,10 +2356,10 @@ fn set_anchor(mut out: Bytes, at: u64, a: Anchor) {
 
 // The `marks` column of the pieces in `b`, in the order they were added.
 fn column(b: Pieces) -> Bytes {
-    let mut out: Bytes = list.new()
     if b.count == 0 {
-        return out
+        return list.new()
     }
+    let mut out: Bytes = list.with_capacity(4 + list.len(b.records) + list.len(b.area))
     push_word(mut out, b.count)
     list.append(mut out, b.records)
     list.append(mut out, b.area)
@@ -2395,6 +2395,30 @@ fn add_piece(mut b: Pieces, p: Piece, key: Bytes, value: Bytes) {
             0
         },
     )
+    b.count += 1
+}
+
+fn add_piece_slice(mut b: Pieces, p: Piece, marks: Bytes) {
+    let off = list.len(b.area)
+    let key_len = p.value_at - p.key_at
+    let total_len = p.end_at - p.key_at
+    list.put_word_le(mut b.records, p.site)
+    list.put_word_le(mut b.records, p.counter)
+    list.put_word_le(mut b.records, p.stamp)
+    put_anchor(mut b.records, p.start)
+    put_anchor(mut b.records, p.end)
+    push_word(mut b.records, off)
+    push_word(mut b.records, off + key_len)
+    push_word(mut b.records, off + total_len)
+    push_word(
+        mut b.records,
+        if p.valued {
+            1
+        } else {
+            0
+        },
+    )
+    list.append(mut b.area, list.slice(marks, p.key_at, p.end_at))
     b.count += 1
 }
 
@@ -2461,11 +2485,12 @@ fn holds_mark(t: Text, site: u32, counter: u32) -> bool {
 }
 
 fn same_key(marks: Bytes, a: Piece, b: Piece) -> bool {
-    list.compare_bytes(
-        list.slice(marks, a.key_at, a.value_at),
-        list.slice(marks, b.key_at, b.value_at),
-    )
-        == Equal
+    a.value_at - a.key_at == b.value_at - b.key_at
+        && list.compare_bytes(
+            list.slice(marks, a.key_at, a.value_at),
+            list.slice(marks, b.key_at, b.value_at),
+        )
+            == Equal
 }
 
 // Both absent, or both present with the same bytes.
@@ -2916,7 +2941,15 @@ pub fn compact(mut t: Text, at_epoch: u64) -> Result[(), StructureError] {
         return Error(Epoch)
     }
     let n = piece_count(t.marks)
-    let mut raw = Pieces(count: 0, records: list.new(), area: list.new())
+    let mut raw = if n == 0 {
+        Pieces(count: 0, records: list.new(), area: list.new())
+    } else {
+        Pieces(
+            count: 0,
+            records: list.with_capacity(n * PIECE),
+            area: list.with_capacity(list.len(t.marks) - (4 + n * PIECE)),
+        )
+    }
     let mut i: u64 = 0
     while i < n {
         let mut p = piece_at(t.marks, i)
@@ -2929,12 +2962,7 @@ pub fn compact(mut t: Text, at_epoch: u64) -> Result[(), StructureError] {
         if !closed(p)
             || (from_start && code(p.end) == code(Start))
             || (to_end && code(p.start) == code(End)) {
-            add_piece(
-                mut raw,
-                p,
-                list.slice(t.marks, p.key_at, p.value_at),
-                list.slice(t.marks, p.value_at, p.end_at),
-            )
+            add_piece_slice(mut raw, p, t.marks)
         }
         i += 1
     }
@@ -2950,7 +2978,7 @@ pub fn compact(mut t: Text, at_epoch: u64) -> Result[(), StructureError] {
     }
     let text = flat_text(t)
     let _ = rebuild(mut t, settled(live), text)
-    t.marks = canonical(t, column(raw), true, true)
+    t.marks = canonical(t, raw, true, true)
     t.epoch = at_epoch
     Ok(())
 }
@@ -3008,28 +3036,18 @@ pub fn split(
             After(x) => slot_of(t, Some(x)) >= cut,
         }
         if starts_left {
-            let mut q = piece_at(t.marks, i)
+            let mut q = p
             if ends_right {
                 q.end = End
             }
-            add_piece(
-                mut lp,
-                q,
-                list.slice(t.marks, p.key_at, p.value_at),
-                list.slice(t.marks, p.value_at, p.end_at),
-            )
+            add_piece_slice(mut lp, q, t.marks)
         }
         if ends_right {
-            let mut q = piece_at(t.marks, i)
+            let mut q = p
             if starts_left {
                 q.start = Start
             }
-            add_piece(
-                mut rp,
-                q,
-                list.slice(t.marks, p.key_at, p.value_at),
-                list.slice(t.marks, p.value_at, p.end_at),
-            )
+            add_piece_slice(mut rp, q, t.marks)
         }
         i += 1
     }
@@ -3065,9 +3083,9 @@ pub fn split(
     right.clock = t.clock
     let size = list.len(flat.text)
     let _ = rebuild(mut right, settled(rruns), list.slice(flat.text, octets, size))
-    right.marks = canonical(right, column(rp), false, false)
+    right.marks = canonical(right, rp, false, false)
     let _ = rebuild(mut t, settled(lruns), list.slice(flat.text, 0, octets))
-    t.marks = canonical(t, column(lp), false, false)
+    t.marks = canonical(t, lp, false, false)
     t.epoch = left_epoch
     Ok(right)
 }
@@ -3100,7 +3118,25 @@ pub fn join(mut t: Text, take right: Text, at_epoch: u64) -> Result[(), Structur
     let nrp = piece_count(right.marks)
     let mut taken: List[u64] = list.new()
     let mut j: u64 = 0
-    let mut raw = Pieces(count: 0, records: list.with_capacity(nl * PIECE), area: list.new())
+    let mut raw = if nl + nrp == 0 {
+        Pieces(count: 0, records: list.new(), area: list.new())
+    } else {
+        let la = if nl == 0 {
+            0u64
+        } else {
+            list.len(t.marks) - (4 + nl * PIECE)
+        }
+        let ra = if nrp == 0 {
+            0u64
+        } else {
+            list.len(right.marks) - (4 + nrp * PIECE)
+        }
+        Pieces(
+            count: 0,
+            records: list.with_capacity((nl + nrp) * PIECE),
+            area: list.with_capacity(la + ra),
+        )
+    }
     let mut i: u64 = 0
     while i < nl {
         let mut p = piece_at(t.marks, i)
@@ -3134,12 +3170,7 @@ pub fn join(mut t: Text, take right: Text, at_epoch: u64) -> Result[(), Structur
         if code(p.start) == code(End) {
             p.start = hd
         }
-        add_piece(
-            mut raw,
-            p,
-            list.slice(t.marks, p.key_at, p.value_at),
-            list.slice(t.marks, p.value_at, p.end_at),
-        )
+        add_piece_slice(mut raw, p, t.marks)
         i += 1
     }
     let mut s: u64 = 0
@@ -3155,12 +3186,7 @@ pub fn join(mut t: Text, take right: Text, at_epoch: u64) -> Result[(), Structur
             if code(q.end) == code(Start) {
                 q.end = tl
             }
-            add_piece(
-                mut raw,
-                q,
-                list.slice(right.marks, q.key_at, q.value_at),
-                list.slice(right.marks, q.value_at, q.end_at),
-            )
+            add_piece_slice(mut raw, q, right.marks)
         }
         j += 1
     }
@@ -3172,7 +3198,7 @@ pub fn join(mut t: Text, take right: Text, at_epoch: u64) -> Result[(), Structur
     if right.clock > t.clock {
         t.clock = right.clock
     }
-    t.marks = canonical(t, column(raw), false, true)
+    t.marks = canonical(t, raw, false, true)
     t.epoch = at_epoch
     Ok(())
 }
@@ -3791,73 +3817,195 @@ fn by_id(take held: List[(u64, u64)]) -> List[(u64, u64)] {
 // that meet; with `shadow`, shadowed pieces are removed; the rest are sorted. A closed edge
 // is kept once and is not merged. `split` passes neither flag: it drops no piece (README
 // "split").
-fn canonical(t: Text, raw: Bytes, meeting: bool, shadow: bool) -> Bytes {
-    let n = piece_count(raw)
-    let mut order: List[u64] = list.new()
-    let mut i: u64 = 0
+fn canonical(t: Text, raw: Pieces, meeting: bool, shadow: bool) -> Bytes {
+    let n = raw.count
+    if n == 0 {
+        return list.new()
+    }
+    if n == 1 {
+        let p = raw_piece_at(raw, 0)
+        let s = option.unwrap(point(t, p.start))
+        let e = option.unwrap(point(t, p.end))
+        if s < e || (s == 0 && e == 0) || (s == TOP && e == TOP) {
+            return column(raw)
+        }
+        return list.new()
+    }
+    let mut split_at: u64 = n
+    let mut i: u64 = 1
     while i < n {
-        list.push(mut order, i)
+        if raw_group_order(raw, i - 1, i) == Greater {
+            split_at = i
+            break
+        }
         i += 1
     }
-    list.sort(
-        mut order,
-        fn(a: u64, b: u64) -> Order {
-            piece_order(raw, piece_at(raw, a), piece_at(raw, b))
-        },
-    )
-    let mut kept: List[Piece] = list.new()
-    let mut from: List[u64] = list.new()
-    let mut to: List[u64] = list.new()
-    let mut g0: u64 = 0
-    while g0 < n {
-        let first = piece_at(raw, order[g0])
-        let mut own: List[(u64, u64, u64)] = list.new()
-        let mut g1 = g0
-        while g1 < n {
-            let p = piece_at(raw, order[g1])
-            if !same_mark(first, p) || !same_key(raw, first, p) {
+    let mut perm: List[u64] = list.new()
+    if split_at < n {
+        let mut two_runs = true
+        i = split_at + 1
+        while i < n {
+            if raw_group_order(raw, i - 1, i) == Greater {
+                two_runs = false
                 break
             }
-            let s = option.unwrap(point(t, p.start))
-            let e = option.unwrap(point(t, p.end))
-            if s < e || closed(p) {
-                list.push(mut own, (s, e, order[g1]))
+            i += 1
+        }
+        perm = list.with_capacity(n)
+        if two_runs {
+            let mut a: u64 = 0
+            let mut b = split_at
+            while a < split_at && b < n {
+                if raw_group_order(raw, a, b) == Greater {
+                    list.push(mut perm, b)
+                    b += 1
+                } else {
+                    list.push(mut perm, a)
+                    a += 1
+                }
+            }
+            while a < split_at {
+                list.push(mut perm, a)
+                a += 1
+            }
+            while b < n {
+                list.push(mut perm, b)
+                b += 1
+            }
+        } else {
+            i = 0
+            while i < n {
+                list.push(mut perm, i)
+                i += 1
+            }
+            list.sort(
+                mut perm,
+                fn(a: u64, b: u64) -> Order {
+                    raw_group_order(raw, a, b)
+                },
+            )
+        }
+    }
+    let sorted = split_at == n
+    let mut kept: List[Piece] = list.with_capacity(n)
+    let mut from: List[u64] = if shadow {
+        list.with_capacity(n)
+    } else {
+        list.new()
+    }
+    let mut to: List[u64] = if shadow {
+        list.with_capacity(n)
+    } else {
+        list.new()
+    }
+    let mut own: List[(u64, u64, u64)] = list.new()
+    let mut parts: List[Piece] = list.new()
+    let mut tops: List[u64] = list.new()
+    let mut bases: List[u64] = list.new()
+    let mut codes: List[(u64, u64)] = list.new()
+    let mut g0: u64 = 0
+    while g0 < n {
+        let idx0 = if sorted {
+            g0
+        } else {
+            perm[g0]
+        }
+        let mut g1 = g0 + 1
+        while g1 < n {
+            let idx = if sorted {
+                g1
+            } else {
+                perm[g1]
+            }
+            if !same_raw_group(raw, idx0, idx) {
+                break
             }
             g1 += 1
         }
-        if list.len(own) == 1 {
-            let (s, e, w) = own[0]
-            list.push(mut kept, piece_at(raw, w))
-            list.push(mut from, s)
-            list.push(mut to, e)
+        if g1 == g0 + 1 {
+            let p = raw_piece_at(raw, idx0)
+            let s = option.unwrap(point(t, p.start))
+            let e = option.unwrap(point(t, p.end))
+            if s < e || (s == 0 && e == 0) || (s == TOP && e == TOP) {
+                list.push(mut kept, p)
+                if shadow {
+                    list.push(mut from, s)
+                    list.push(mut to, e)
+                }
+            }
             g0 = g1
             continue
         }
-        list.sort(
-            mut own,
-            fn(a: (u64, u64, u64), b: (u64, u64, u64)) -> Order {
-                if a < b {
-                    Less
-                } else if a > b {
-                    Greater
-                } else {
-                    Equal
+        list.clear(mut own)
+        let mut own_sorted = true
+        let mut prev_s: u64 = 0
+        let mut prev_e: u64 = 0
+        let mut prev_w: u64 = 0
+        let mut k = g0
+        while k < g1 {
+            let w = if sorted {
+                k
+            } else {
+                perm[k]
+            }
+            let at = w * PIECE
+            let start = anchor_at(raw.records, at + 12)
+            let end = anchor_at(raw.records, at + 24)
+            let s = option.unwrap(point(t, start))
+            let e = option.unwrap(point(t, end))
+            if s < e || (s == 0 && e == 0) || (s == TOP && e == TOP) {
+                if list.len(own) > 0
+                    && (
+                        s < prev_s || (s == prev_s && (e < prev_e || (e == prev_e && w < prev_w)))
+                    ) {
+                    own_sorted = false
                 }
-            },
-        )
-        // Pieces of the mark that overlap or meet become one.
-        let mut parts: List[Piece] = list.new()
-        let mut tops: List[u64] = list.new()
-        let mut bases: List[u64] = list.new()
+                prev_s = s
+                prev_e = e
+                prev_w = w
+                list.push(mut own, (s, e, w))
+            }
+            k += 1
+        }
+        let own_len = list.len(own)
+        if own_len == 0 {
+            g0 = g1
+            continue
+        }
+        if own_len == 1 {
+            let (s, e, w) = own[0]
+            list.push(mut kept, raw_piece_at(raw, w))
+            if shadow {
+                list.push(mut from, s)
+                list.push(mut to, e)
+            }
+            g0 = g1
+            continue
+        }
+        if !own_sorted {
+            if own_len == 2 {
+                list.swap(mut own, 0, 1)
+            } else if own_len <= 16 {
+                sort_own_small(mut own)
+            } else {
+                list.sort(
+                    mut own,
+                    fn(a: (u64, u64, u64), b: (u64, u64, u64)) -> Order {
+                        order.compare(a, b)
+                    },
+                )
+            }
+        }
+        list.clear(mut parts)
+        list.clear(mut tops)
+        list.clear(mut bases)
         i = 0
-        while i < list.len(own) {
+        while i < own_len {
             let (s, e, w) = own[i]
-            let p = piece_at(raw, w)
             let m = list.len(parts)
             if s == e {
-                // A closed edge: `[Start, Start]` sorts first and `[End, End]` last.
                 if m == 0 || bases[m - 1] != s || tops[m - 1] != e {
-                    list.push(mut parts, p)
+                    list.push(mut parts, raw_piece_at(raw, w))
                     list.push(mut bases, s)
                     list.push(mut tops, e)
                 }
@@ -3866,83 +4014,277 @@ fn canonical(t: Text, raw: Bytes, meeting: bool, shadow: bool) -> Bytes {
                 && (s < tops[m - 1] || (meeting && s == tops[m - 1])) {
                 if e > tops[m - 1] {
                     let mut wide = parts[m - 1]
-                    wide.end = p.end
-                    let _ = list.set(mut parts, m - 1, wide)
-                    let _ = list.set(mut tops, m - 1, e)
+                    wide.end = anchor_at(raw.records, w * PIECE + 24)
+                    parts[m - 1] = wide
+                    tops[m - 1] = e
                 }
             } else {
-                list.push(mut parts, p)
+                list.push(mut parts, raw_piece_at(raw, w))
                 list.push(mut bases, s)
                 list.push(mut tops, e)
             }
             i += 1
         }
-        let mut codes: List[(u32, u32, u32, u32, u32, u32, u64)] = list.new()
-        i = 0
-        while i < list.len(parts) {
-            let (kind, site, counter) = code(parts[i].start)
-            let (kind2, site2, counter2) = code(parts[i].end)
-            list.push(mut codes, (kind, site, counter, kind2, site2, counter2, i))
-            i += 1
-        }
-        list.sort(
-            mut codes,
-            fn(
-                a: (u32, u32, u32, u32, u32, u32, u64),
-                b: (u32, u32, u32, u32, u32, u32, u64),
-            ) -> Order {
-                if a < b {
-                    Less
-                } else if a > b {
-                    Greater
-                } else {
-                    Equal
+        let m = list.len(parts)
+        if m == 1 {
+            list.push(mut kept, parts[0])
+            if shadow {
+                list.push(mut from, bases[0])
+                list.push(mut to, tops[0])
+            }
+        } else if m == 2 {
+            let k0 = piece_code_key(parts[0], 0)
+            let k1 = piece_code_key(parts[1], 1)
+            if k0 <= k1 {
+                list.push(mut kept, parts[0])
+                list.push(mut kept, parts[1])
+                if shadow {
+                    list.push(mut from, bases[0])
+                    list.push(mut to, tops[0])
+                    list.push(mut from, bases[1])
+                    list.push(mut to, tops[1])
                 }
-            },
-        )
-        for c in codes {
-            let (_k, _s, _c, _k2, _s2, _c2, w) = c
-            list.push(mut kept, parts[w])
-            list.push(mut from, bases[w])
-            list.push(mut to, tops[w])
+            } else {
+                list.push(mut kept, parts[1])
+                list.push(mut kept, parts[0])
+                if shadow {
+                    list.push(mut from, bases[1])
+                    list.push(mut to, tops[1])
+                    list.push(mut from, bases[0])
+                    list.push(mut to, tops[0])
+                }
+            }
+        } else if m > 2 {
+            list.clear(mut codes)
+            let mut codes_sorted = true
+            let mut prev_hi: u64 = 0
+            let mut prev_lo: u64 = 0
+            i = 0
+            while i < m {
+                let (hi, lo) = piece_code_key(parts[i], i)
+                if i > 0 && (hi < prev_hi || (hi == prev_hi && lo < prev_lo)) {
+                    codes_sorted = false
+                }
+                prev_hi = hi
+                prev_lo = lo
+                list.push(mut codes, (hi, lo))
+                i += 1
+            }
+            if codes_sorted {
+                i = 0
+                while i < m {
+                    list.push(mut kept, parts[i])
+                    if shadow {
+                        list.push(mut from, bases[i])
+                        list.push(mut to, tops[i])
+                    }
+                    i += 1
+                }
+            } else {
+                if m <= 16 {
+                    sort_codes_small(mut codes)
+                } else {
+                    list.sort(
+                        mut codes,
+                        fn(a: (u64, u64), b: (u64, u64)) -> Order {
+                            order.compare(a, b)
+                        },
+                    )
+                }
+                for c in codes {
+                    let (_, lo) = c
+                    let w = lo & 0x3FFF_FFFF
+                    list.push(mut kept, parts[w])
+                    if shadow {
+                        list.push(mut from, bases[w])
+                        list.push(mut to, tops[w])
+                    }
+                }
+            }
         }
         g0 = g1
     }
+    let klen = list.len(kept)
+    if klen == 0 {
+        return list.new()
+    }
     let mut gone: List[bool] = list.new()
     if shadow {
-        gone = shadowed(raw, kept, from, to)
+        gone = shadowed(raw.area, kept, from, to)
     }
-    let mut b = Pieces(count: 0, records: list.new(), area: list.new())
+    let has_gone = list.len(gone) > 0
+    let mut count: u64 = 0
+    let mut area_len: u64 = 0
     i = 0
-    while i < list.len(kept) {
-        if !shadow || !gone[i] {
+    while i < klen {
+        if !has_gone || !gone[i] {
             let p = kept[i]
-            add_piece(
-                mut b,
-                p,
-                list.slice(raw, p.key_at, p.value_at),
-                list.slice(raw, p.value_at, p.end_at),
-            )
+            count += 1
+            area_len += p.end_at - p.key_at
         }
         i += 1
     }
-    column(b)
+    if count == 0 {
+        return list.new()
+    }
+    let mut out: Bytes = list.with_capacity(4 + count * PIECE + area_len)
+    push_word(mut out, count)
+    let mut area_off: u64 = 0
+    i = 0
+    while i < klen {
+        if !has_gone || !gone[i] {
+            let p = kept[i]
+            let key_len = p.value_at - p.key_at
+            let total_len = p.end_at - p.key_at
+            list.put_word_le(mut out, p.site)
+            list.put_word_le(mut out, p.counter)
+            list.put_word_le(mut out, p.stamp)
+            put_anchor(mut out, p.start)
+            put_anchor(mut out, p.end)
+            push_word(mut out, area_off)
+            push_word(mut out, area_off + key_len)
+            push_word(mut out, area_off + total_len)
+            push_word(
+                mut out,
+                if p.valued {
+                    1
+                } else {
+                    0
+                },
+            )
+            area_off += total_len
+        }
+        i += 1
+    }
+    let mut run_lo: u64 = 0
+    let mut run_hi: u64 = 0
+    i = 0
+    while i < klen {
+        if !has_gone || !gone[i] {
+            let p = kept[i]
+            if p.key_at == run_hi {
+                run_hi = p.end_at
+            } else {
+                if run_lo < run_hi {
+                    list.append(mut out, list.slice(raw.area, run_lo, run_hi))
+                }
+                run_lo = p.key_at
+                run_hi = p.end_at
+            }
+        }
+        i += 1
+    }
+    if run_lo < run_hi {
+        list.append(mut out, list.slice(raw.area, run_lo, run_hi))
+    }
+    out
 }
 
-fn piece_order(raw: Bytes, a: Piece, b: Piece) -> Order {
-    match mark_group_order(raw, a, raw, b) {
-        Equal => {
-            let x = code(a.start)
-            let y = code(b.start)
-            if x < y {
-                Less
-            } else if x > y {
-                Greater
-            } else {
-                Equal
-            }
-        },
-        order => order,
+fn raw_piece_at(raw: Pieces, i: u64) -> Piece {
+    let at = i * PIECE
+    let site: u32 = list.word_le(raw.records, at)
+    let counter: u32 = list.word_le(raw.records, at + 4)
+    let stamp: u32 = list.word_le(raw.records, at + 8)
+    Piece(
+        site,
+        counter,
+        stamp,
+        start: anchor_at(raw.records, at + 12),
+        end: anchor_at(raw.records, at + 24),
+        key_at: word(raw.records, at + 36),
+        value_at: word(raw.records, at + 40),
+        end_at: word(raw.records, at + 44),
+        valued: word(raw.records, at + 48) == 1,
+    )
+}
+
+fn raw_group_order(raw: Pieces, a: u64, b: u64) -> Order {
+    let pa = a * PIECE
+    let pb = b * PIECE
+    let ord = list.compare_bytes(
+        list.slice(raw.area, word(raw.records, pa + 36), word(raw.records, pa + 40)),
+        list.slice(raw.area, word(raw.records, pb + 36), word(raw.records, pb + 40)),
+    )
+    if ord != Equal {
+        return ord
+    }
+    let sa = word(raw.records, pa + 8)
+    let sb = word(raw.records, pb + 8)
+    if sa < sb {
+        return Less
+    }
+    if sa > sb {
+        return Greater
+    }
+    let ia = word(raw.records, pa)
+    let ib = word(raw.records, pb)
+    if ia < ib {
+        return Less
+    }
+    if ia > ib {
+        return Greater
+    }
+    let ca = word(raw.records, pa + 4)
+    let cb = word(raw.records, pb + 4)
+    if ca < cb {
+        Less
+    } else if ca > cb {
+        Greater
+    } else {
+        Equal
+    }
+}
+
+fn same_raw_group(raw: Pieces, a: u64, b: u64) -> bool {
+    let pa = a * PIECE
+    let pb = b * PIECE
+    if long(raw.records, pa) != long(raw.records, pb)
+        || word(raw.records, pa + 8) != word(raw.records, pb + 8) {
+        return false
+    }
+    let a0 = word(raw.records, pa + 36)
+    let a1 = word(raw.records, pa + 40)
+    let b0 = word(raw.records, pb + 36)
+    let b1 = word(raw.records, pb + 40)
+    a1 - a0 == b1 - b0
+        && list.compare_bytes(list.slice(raw.area, a0, a1), list.slice(raw.area, b0, b1)) == Equal
+}
+
+fn piece_code_key(p: Piece, idx: u64) -> (u64, u64) {
+    let (kind, site, counter) = code(p.start)
+    let (kind2, _, _) = code(p.end)
+    let hi = (widen(kind) << 32) | widen(site)
+    let lo = (widen(counter) << 32) | (widen(kind2) << 30) | idx
+    (hi, lo)
+}
+
+fn sort_own_small(mut xs: List[(u64, u64, u64)]) {
+    let n = list.len(xs)
+    let mut i: u64 = 1
+    while i < n {
+        let cur = xs[i]
+        let mut j = i
+        while j > 0 && cur < xs[j - 1] {
+            xs[j] = xs[j - 1]
+            j -= 1
+        }
+        xs[j] = cur
+        i += 1
+    }
+}
+
+fn sort_codes_small(mut xs: List[(u64, u64)]) {
+    let n = list.len(xs)
+    let mut i: u64 = 1
+    while i < n {
+        let cur = xs[i]
+        let mut j = i
+        while j > 0 && cur < xs[j - 1] {
+            xs[j] = xs[j - 1]
+            j -= 1
+        }
+        xs[j] = cur
+        i += 1
     }
 }
 
@@ -3951,61 +4293,141 @@ fn piece_order(raw: Bytes, a: Piece, b: Piece) -> Order {
 // `to` hold their anchor points. Pieces of a key are visited from the greatest mark down;
 // `peak` keeps, for each rank of start point, the furthest end among the greater marks seen
 // so far.
-fn shadowed(raw: Bytes, kept: List[Piece], from: List[u64], to: List[u64]) -> List[bool] {
+fn shadowed(area: Bytes, kept: List[Piece], from: List[u64], to: List[u64]) -> List[bool] {
     let n = list.len(kept)
     let mut gone: List[bool] = list.new()
-    let mut i: u64 = 0
-    while i < n {
-        list.push(mut gone, false)
-        i += 1
+    if n <= 1 {
+        return gone
     }
+    let mut starts: List[u64] = list.new()
+    let mut peak: List[u64] = list.new()
+    let mut ranks: List[u64] = list.new()
     let mut g0: u64 = 0
     while g0 < n {
         let mut g1 = g0 + 1
-        while g1 < n && same_key(raw, kept[g0], kept[g1]) {
+        while g1 < n && same_key(area, kept[g0], kept[g1]) {
             g1 += 1
         }
-        let mut starts: List[u64] = list.new()
-        i = g0
+        if g1 == g0 + 1 || same_mark(kept[g0], kept[g1 - 1]) {
+            g0 = g1
+            continue
+        }
+        if g1 == g0 + 2 {
+            if from[g0] != 0 && to[g0] != TOP && from[g0 + 1] <= from[g0] && to[g0 + 1] >= to[g0] {
+                if list.len(gone) == 0 {
+                    gone = list.with_capacity(n)
+                    list.fill(mut gone, n, false)
+                }
+                gone[g0] = true
+            }
+            g0 = g1
+            continue
+        }
+        list.clear(mut starts)
+        let mut i = g0
         while i < g1 {
             list.push(mut starts, from[i])
             i += 1
         }
         list.sort_ordered(mut starts)
         list.dedup(mut starts)
-        let mut peak: List[u64] = list.new()
-        i = 0
-        while i <= list.len(starts) {
-            list.push(mut peak, 0)
-            i += 1
-        }
+        let m = list.len(starts)
+        list.clear(mut peak)
+        list.fill(mut peak, m + 1, 0)
         let mut hi = g1
         while hi > g0 {
             let mut lo = hi - 1
             while lo > g0 && same_mark(kept[lo - 1], kept[hi - 1]) {
                 lo -= 1
             }
-            i = lo
-            while i < hi {
-                let mut x = lower(starts, from[i]) + 1
-                while !boundary(kept[i].start, kept[i].end) && x > 0 {
-                    if peak[x] >= to[i] {
-                        let _ = list.set(mut gone, i, true)
+            if lo + 1 == hi {
+                let end_i = to[lo]
+                let need_check = hi < g1 && from[lo] != 0 && end_i != TOP
+                if need_check || lo > g0 {
+                    let r = if m == 1 {
+                        1
+                    } else {
+                        lower(starts, from[lo]) + 1
                     }
-                    x = x & (x - 1)
-                }
-                i += 1
-            }
-            i = lo
-            while i < hi {
-                let mut x = lower(starts, from[i]) + 1
-                while x < list.len(peak) {
-                    if peak[x] < to[i] {
-                        let _ = list.set(mut peak, x, to[i])
+                    if need_check {
+                        let mut x = r
+                        while x > 0 {
+                            if peak[x] >= end_i {
+                                if list.len(gone) == 0 {
+                                    gone = list.with_capacity(n)
+                                    list.fill(mut gone, n, false)
+                                }
+                                gone[lo] = true
+                                break
+                            }
+                            x = x & (x - 1)
+                        }
                     }
-                    x += x - (x & (x - 1))
+                    if lo > g0 {
+                        let mut x = r
+                        while x <= m {
+                            if peak[x] < end_i {
+                                peak[x] = end_i
+                            }
+                            x += x - (x & (x - 1))
+                        }
+                    }
                 }
-                i += 1
+            } else {
+                list.clear(mut ranks)
+                if hi < g1 {
+                    i = lo
+                    while i < hi {
+                        let end_i = to[i]
+                        let need_check = from[i] != 0 && end_i != TOP
+                        if need_check || lo > g0 {
+                            let r = if m == 1 {
+                                1
+                            } else {
+                                lower(starts, from[i]) + 1
+                            }
+                            if lo > g0 {
+                                list.push(mut ranks, r)
+                            }
+                            if need_check {
+                                let mut x = r
+                                while x > 0 {
+                                    if peak[x] >= end_i {
+                                        if list.len(gone) == 0 {
+                                            gone = list.with_capacity(n)
+                                            list.fill(mut gone, n, false)
+                                        }
+                                        gone[i] = true
+                                        break
+                                    }
+                                    x = x & (x - 1)
+                                }
+                            }
+                        }
+                        i += 1
+                    }
+                }
+                if lo > g0 {
+                    i = lo
+                    while i < hi {
+                        let r = if hi < g1 {
+                            ranks[i - lo]
+                        } else if m == 1 {
+                            1
+                        } else {
+                            lower(starts, from[i]) + 1
+                        }
+                        let end_i = to[i]
+                        let mut x = r
+                        while x <= m {
+                            if peak[x] < end_i {
+                                peak[x] = end_i
+                            }
+                            x += x - (x & (x - 1))
+                        }
+                        i += 1
+                    }
+                }
             }
             hi = lo
         }
