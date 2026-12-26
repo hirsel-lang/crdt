@@ -2185,30 +2185,173 @@ fn shadowing(t: Text, op: Mark, from: u64, to: u64) -> Option[MarkChange] {
 
 fn with_mark(t: Text, change: MarkChange, op: Mark) -> Bytes {
     let n = piece_count(t.marks)
-    let mut b = Pieces(count: 0, records: list.new(), area: list.new())
-    let mut next_removed: u64 = 0
-    let mut i: u64 = 0
-    while i < n {
-        if i == change.at {
-            add_mark(mut b, op)
+    let removed = list.len(change.removed)
+    let kept = n - removed
+    if kept == 0 {
+        let key = string.as_bytes(op.key)
+        let key_len = list.len(key)
+        let val_len = match op.value {
+            Some(v) => list.len(v),
+            None => 0u64,
         }
-        if next_removed < list.len(change.removed) && change.removed[next_removed] == i {
-            next_removed += 1
+        let mut out: Bytes = list.with_capacity(4 + PIECE + key_len + val_len)
+        push_word(mut out, 1)
+        list.put_word_le(mut out, op.id.site)
+        list.put_word_le(mut out, op.id.counter)
+        list.put_word_le(mut out, op.stamp)
+        put_anchor(mut out, op.start)
+        put_anchor(mut out, op.end)
+        push_word(mut out, 0)
+        push_word(mut out, key_len)
+        push_word(mut out, key_len + val_len)
+        match op.value {
+            Some(v) => {
+                push_word(mut out, 1)
+                list.append(mut out, key)
+                list.append(mut out, v)
+            },
+            None => {
+                push_word(mut out, 0)
+                list.append(mut out, key)
+            },
+        }
+        return out
+    }
+    with_mark_slice(t, change, op, n, removed, kept)
+}
+
+fn with_mark_slice(
+    t: Text,
+    change: MarkChange,
+    op: Mark,
+    n: u64,
+    removed: u64,
+    kept: u64,
+) -> Bytes {
+    let count = kept + 1
+    let area = 4 + n * PIECE
+    let base = 4 + count * PIECE
+    let key = string.as_bytes(op.key)
+    let mut size = base + list.len(key)
+    if let Some(v) = op.value {
+        size += list.len(v)
+    }
+    if removed <= kept {
+        size += list.len(t.marks) - area
+        for i in change.removed {
+            let at = 4 + i * PIECE
+            size -= word(t.marks, at + 44) - word(t.marks, at + 36)
+        }
+    } else {
+        let mut cur: u64 = 0
+        let mut j0: u64 = 0
+        while j0 < removed {
+            let r = change.removed[j0]
+            if cur < r {
+                size += word(t.marks, 4 + r * PIECE - 8) - word(t.marks, 4 + cur * PIECE + 36)
+            }
+            let j1 = next_kept(change.removed, j0, r)
+            cur = r + (j1 - j0)
+            j0 = j1
+        }
+        if cur < n {
+            size += word(t.marks, 4 + n * PIECE - 8) - word(t.marks, 4 + cur * PIECE + 36)
+        }
+    }
+    let mut out: Bytes = list.with_capacity(size)
+    push_word(mut out, count)
+    list.fill(mut out, base - 4, 0)
+    let mut at: u64 = 4
+    let mut cursor: u64 = 0
+    let mut j: u64 = 0
+    let mut inserted = false
+    loop {
+        let remove = if j < removed {
+            change.removed[j]
         } else {
-            let p = piece_at(t.marks, i)
-            add_piece(
-                mut b,
-                p,
-                list.slice(t.marks, p.key_at, p.value_at),
-                list.slice(t.marks, p.value_at, p.end_at),
-            )
+            n
         }
-        i += 1
+        let insert = !inserted && change.at <= remove
+        let stop = if insert {
+            change.at
+        } else {
+            remove
+        }
+        if cursor < stop {
+            let first = 4 + cursor * PIECE
+            let last = 4 + stop * PIECE
+            let offset = word(t.marks, first + 36)
+            let end = word(t.marks, last - 8)
+            let dest = list.len(out) - base
+            list.copy_from_slice(mut out, at, list.slice(t.marks, first, last))
+            list.append(mut out, list.slice(t.marks, area + offset, area + end))
+            let next = at + (last - first)
+            if offset != dest {
+                while at < next {
+                    put_word(mut out, at + 36, word(out, at + 36) - offset + dest)
+                    put_word(mut out, at + 40, word(out, at + 40) - offset + dest)
+                    put_word(mut out, at + 44, word(out, at + 44) - offset + dest)
+                    at += PIECE
+                }
+            }
+            at = next
+            cursor = stop
+        }
+        if insert {
+            list.set_word_le(mut out, at, op.id.site)
+            list.set_word_le(mut out, at + 4, op.id.counter)
+            list.set_word_le(mut out, at + 8, op.stamp)
+            set_anchor(mut out, at + 12, op.start)
+            set_anchor(mut out, at + 24, op.end)
+            put_word(mut out, at + 36, list.len(out) - base)
+            list.append(mut out, key)
+            put_word(mut out, at + 40, list.len(out) - base)
+            if let Some(v) = op.value {
+                list.append(mut out, v)
+                put_word(mut out, at + 48, 1)
+            }
+            put_word(mut out, at + 44, list.len(out) - base)
+            at += PIECE
+            inserted = true
+        } else if stop == n {
+            break
+        } else {
+            let j1 = next_kept(change.removed, j, stop)
+            cursor = stop + (j1 - j)
+            j = j1
+        }
     }
-    if change.at == n {
-        add_mark(mut b, op)
+    out
+}
+
+fn next_kept(removed: List[u64], j: u64, cursor: u64) -> u64 {
+    let len = list.len(removed)
+    let next = j + 1
+    if next == len || removed[next] != cursor + 1 {
+        return next
     }
-    column(b)
+    let base = cursor - j
+    if removed[len - 1] - (len - 1) == base {
+        return len
+    }
+    let mut lo = next + 1
+    let mut hi = len - 1
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if removed[mid] - mid == base {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+fn set_anchor(mut out: Bytes, at: u64, a: Anchor) {
+    let (kind, site, counter) = code(a)
+    list.set_word_le(mut out, at, kind)
+    list.set_word_le(mut out, at + 4, site)
+    list.set_word_le(mut out, at + 8, counter)
 }
 
 // The `marks` column of the pieces in `b`, in the order they were added.
@@ -2230,25 +2373,6 @@ fn code(a: Anchor) -> (u32, u32, u32) {
         Before(x) => (AT_BEFORE, x.site, x.counter),
         After(x) => (AT_AFTER, x.site, x.counter),
         End => (AT_END, NO_SITE, 0),
-    }
-}
-
-fn add_mark(mut b: Pieces, op: Mark) {
-    let none: Bytes = list.new()
-    let p = Piece(
-        site: op.id.site,
-        counter: op.id.counter,
-        stamp: op.stamp,
-        start: op.start,
-        end: op.end,
-        key_at: 0,
-        value_at: 0,
-        end_at: 0,
-        valued: op.value != None,
-    )
-    match op.value {
-        Some(v) => add_piece(mut b, p, string.as_bytes(op.key), v),
-        None => add_piece(mut b, p, string.as_bytes(op.key), none),
     }
 }
 
@@ -3054,6 +3178,9 @@ pub fn join(mut t: Text, take right: Text, at_epoch: u64) -> Result[(), Structur
 }
 
 pub fn rebase(mut t: Text, mut out: List[Op], from: Text, pending: List[Op]) {
+    if list.len(pending) == 0 {
+        return
+    }
     let c = t.clock
     for op in pending {
         match op {
@@ -3131,13 +3258,40 @@ fn rebase_delete(mut t: Text, mut out: List[Op], x: Delete) {
     for s in x.spans {
         let first = widen(s.id.counter)
         let n = widen(s.count)
-        if s.id.site != NO_SITE && first + n <= LAST_COUNTER {
-            let mut c = first
-            while c < first + n {
-                if find(t, make_id(s.id.site, c)) != None {
-                    push_span(mut held, s.id.site, c, 1)
+        if s.id.site != NO_SITE && first + n <= LAST_COUNTER && n > 0 {
+            let key = key_of(s.id.site, first)
+            if n == 1 {
+                if holder(t.index, key) != None {
+                    push_span(mut held, s.id.site, first, 1)
                 }
-                c += 1
+                continue
+            }
+            let end = key + n
+            let mut q: u64 = 0
+            let mut i: u64 = 0
+            if let Some((page, pos)) = last_rec(t.index, key) {
+                q = page
+                i = pos
+            }
+            while q < list.len(t.index.order) {
+                let at = rec_at(t.index, q, i)
+                let base = long(t.index.records, at)
+                if base >= end {
+                    break
+                }
+                let limit = base + word(t.index.records, at + 8)
+                if limit > key {
+                    let start = order.max(key, base)
+                    push_span(mut held, s.id.site, start % ROW, order.min(limit, end) - start)
+                }
+                if limit >= end {
+                    break
+                }
+                i += 1
+                if i == widen(t.index.counts[widen(t.index.order[q])]) {
+                    q += 1
+                    i = 0
+                }
             }
         }
     }
