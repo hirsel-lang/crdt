@@ -1,0 +1,164 @@
+fn edit(mut t: crdt.Text, mut a: crdt.Author, mut ops: List[crdt.Op], tx: Txn) {
+    for p in tx.patches {
+        if p.del > 0 {
+            if let Error(_) = crdt.delete(mut t, mut ops, p.pos, p.del) {
+                fail("trace delete refused")
+            }
+        }
+        if let Error(_) = crdt.insert(mut t, mut a, mut ops, p.pos, p.ins) {
+            fail("trace insert refused")
+        }
+    }
+}
+
+fn hex_text(mut line: String, text: String) {
+    if string.byte_len(text) == 0 {
+        string.push(mut line, "-")
+    } else {
+        for b in string.as_bytes(text) {
+            assert(b < 240)
+        }
+        std.hex.encode_to(mut line, string.as_bytes(text))
+    }
+    string.push(mut line, "\n")
+}
+
+fn schedule(tr: Trace) -> String {
+    let n = list.len(tr.txns)
+    let mut line = "trace \(tr.name) \(tr.agents) \(n)\n"
+    let mut seen: List[List[bool]] = list.new()
+    let mut latest: List[u64] = list.new()
+    list.fill(mut latest, tr.agents, 0)
+    for _ in 0u64 .. tr.agents {
+        let mut have: List[bool] = list.new()
+        list.fill(mut have, n, false)
+        list.push(mut seen, take have)
+    }
+    let mut versions: List[List[u64]] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        let tx = view tr.txns[i]
+        let site = tx.agent
+        let mut have = list.set(mut seen, site, list.new())
+        let mut version: List[u64] = list.new()
+        list.fill(mut version, tr.agents, 0)
+        for p in tx.parents {
+            assert(p < i)
+            for a in 0u64 .. tr.agents {
+                version[a] = order.max(version[a], versions[p][a])
+            }
+        }
+        assert(version[site] == latest[site])
+        version[site] = i + 1
+        latest[site] = i + 1
+        list.push(mut versions, take version)
+        let need = missing(mut have, tr.txns, tx.parents)
+        have[i] = true
+        let _ = list.set(mut seen, site, take have)
+        string.push(mut line, "txn \(site) ")
+        if list.len(need) == 0 {
+            string.push(mut line, "-")
+        }
+        for j in 0u64 .. list.len(need) {
+            if j != 0 {
+                string.push(mut line, ",")
+            }
+            string.push(mut line, "\(need[j])")
+        }
+        string.push(mut line, "\n")
+        for p in tx.patches {
+            string.push(mut line, "p \(p.pos) \(p.del) ")
+            hex_text(mut line, p.ins)
+        }
+    }
+    for a in 0u64 .. tr.agents {
+        assert(versions[n - 1][a] == latest[a])
+    }
+    string.push(mut line, "end ")
+    hex_text(mut line, tr.end)
+    line
+}
+
+fn read_traces(files: Dir, path: String) -> List[Trace] waits {
+    let mut src = string.new()
+    if let Error(_) = std.file.read_string(files, mut src, path) {
+        fail("cannot read trace file")
+    }
+    parse(src)
+}
+
+fn prepare(files: Dir) waits {
+    for tr in read_traces(files, "traces.txt") {
+        let (_, start) = option.unwrap(string.next_split(tr.name, 0, "/"))
+        let name = string.slice(tr.name, start, string.byte_len(tr.name))
+        let plan = schedule(tr)
+        write(files, "\(name).plan", string.as_bytes(plan))
+    }
+}
+
+fn check_end(t: crdt.Text, expected: String) {
+    let mut got = string.new()
+    assert(crdt.read(t, mut got, 0, crdt.len(t)))
+    assert(got == expected)
+}
+
+fn run_plan(tr: Trace, c: Clock) -> (crdt.Text, u64) {
+    let mut texts: List[crdt.Text] = list.new()
+    let mut counters: List[u32] = list.new()
+    for _ in 0u64 .. tr.agents {
+        list.push(mut texts, crdt.new(0))
+        list.push(mut counters, 0)
+    }
+    let mut log: List[List[crdt.Op]] = list.new()
+    let mut ops: List[crdt.Op] = list.new()
+    let mut merge_ns: u64 = 0
+    for tx in tr.txns {
+        let site = tx.agent
+        if list.len(tx.parents) != 0 {
+            let start = host.mono_ns(c)
+            deliver(mut texts[site], log, tx.parents)
+            merge_ns += host.mono_ns(c) - start
+        }
+        let mut a = crdt.Author(site: int.narrow(site + 1), counter: counters[site])
+        edit(mut texts[site], mut a, mut ops, tx)
+        counters[site] = a.counter
+        if tr.agents > 1 {
+            list.push(mut log, take ops)
+            ops = list.new()
+        } else {
+            list.truncate(mut ops, 0)
+        }
+    }
+    let last = tr.txns[list.len(tr.txns) - 1].agent
+    (list.set(mut texts, last, crdt.new(0)), merge_ns)
+}
+
+fn measure(files: Dir, c: Clock, out: Stdout, argv: Args) -> Result[(), WriteError] waits {
+    let name = option.unwrap(args.get(argv, 1))
+    let plans = read_traces(files, "\(name).plan")
+    assert(list.len(plans) == 1)
+    let tr = view plans[0]
+    let count = if let Some(s) = args.get(argv, 2) {
+        num(s)
+    } else {
+        1
+    }
+    for _ in 0u64 .. count {
+        let begin = host.mono_ns(c)
+        let (t, merge_ns) = run_plan(tr, c)
+        let replay_ns = host.mono_ns(c) - begin
+        let mut saved: Bytes = list.new()
+        let start = host.mono_ns(c)
+        crdt.save(t, mut saved, Deflate)
+        let encoded = host.mono_ns(c)
+        let Ok(restored) = crdt.load(saved, 0xFFFF_FFFF) else {
+            fail("snapshot load refused")
+        }
+        let end = host.mono_ns(c)
+        check_end(t, tr.end)
+        check_end(restored, tr.end)
+        stdout.write(
+            out, "\(replay_ns) \(merge_ns) \(encoded - start) \(end - encoded) \(list.len(saved))\n",
+        )?
+    }
+    Ok(())
+}

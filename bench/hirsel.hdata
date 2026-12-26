@@ -7,6 +7,7 @@ pkg_v1.Package(
     sources: [
         ("docs.hirsel", "docs"),
         ("calls.hirsel", "calls"),
+        ("measure.hirsel", "main"),
         ("main.hirsel", "main"),
     ],
     dependencies: [

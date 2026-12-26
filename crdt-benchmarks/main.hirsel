@@ -1,0 +1,246 @@
+type Context {
+    clock: Clock,
+    tasks: Tasks,
+    run: HostExec,
+    err: Stderr,
+}
+
+type Arm {
+    name: String,
+    label: String,
+}
+
+fn drain(take stream: ReadHalf) -> Result[String, NetError] waits {
+    let mut pipe = take stream
+    let mut data: Bytes = list.new()
+    loop {
+        list.reserve(mut data, 4096)
+        if host.recv_bounded(mut pipe, mut data, 4096, Never)? == 0 {
+            return Ok(string.lossy_utf8(data))
+        }
+    }
+}
+
+fn number(s: String) -> Result[u64, String] {
+    Ok(int.parse_uint(s, 10) ?=> |_| "expected unsigned integer, got \(s)")
+}
+
+fn sample(ctx: Context, arm: Arm, trace: String) -> Result[List[u64], String] waits {
+    let mut words: List[Bytes] = [b"-f", b"%M"]
+    if arm.name == "fugue" || arm.name == "baseline" {
+        list.push(mut words, string.into_bytes("./\(arm.name)"))
+        list.push(mut words, b"measure")
+        list.push(mut words, string.into_bytes(clone(trace)))
+    } else {
+        list.push(mut words, b"./node")
+        list.push(mut words, b"repo/bench/peers/bindings.mjs")
+        list.push(mut words, string.into_bytes(clone(arm.name)))
+        list.push(mut words, string.into_bytes("\(trace).plan"))
+    }
+    let cmd = HostCommand(
+        args: take words,
+        inherit_env: true,
+        set: list.new(),
+        remove: list.new(),
+        cwd: "",
+        stdin: Null,
+        stdout: Pipe,
+        stderr: Pipe,
+        foreground: false,
+    )
+    let spawned = exec.host_path(ctx.run, "/usr/bin/time", cmd) ?=> |_| "cannot start time"
+    let Spawned(take child, _, Some(take output), Some(take errors)) = take spawned else {
+        return Error("missing measurement pipes")
+    }
+    let mut child = take child
+    let reading = task.spawn(ctx.tasks, bytes 4194304, take errors, drain)
+    let line = drain(take output) ?=> |_| "cannot read measurement"
+    let Ok(Ok(take err)) = task.join(take reading) else {
+        return Error("cannot read RSS")
+    }
+    let Ok(Exited(0)) = exec.wait(mut child, Never) else {
+        return Error("\(arm.name) \(trace) failed\n\(err)")
+    }
+    let fields = std.string.split_words(line, std.char.is_whitespace)
+    if std.string.piece_count(fields) != 5 {
+        return Error("bad measurement \(line)")
+    }
+    let mut values: List[u64] = list.new()
+    for i in 0u64 .. 5 {
+        list.push(mut values, number(option.unwrap(std.string.piece(fields, i)))?)
+    }
+    list.push(mut values, number(std.string.trim_ascii(err))?)
+    let _ = stderr.write(ctx.err, "\(trace) \(arm.name) parity OK \(line)")
+    Ok(take values)
+}
+
+fn median(samples: List[List[u64]], index: u64) -> u64 {
+    let mut points: List[u64] = list.new()
+    for sample in samples {
+        list.push(mut points, sample[index])
+    }
+    list.sort(
+        mut points,
+        fn(a: u64, b: u64) -> Order {
+            std.order.compare(a, b)
+        },
+    )
+    points[list.len(points) / 2]
+}
+
+fn fixed(x: f64) -> String {
+    let mut text = string.new()
+    std.float.push_fixed64(mut text, x, 3)
+    text
+}
+
+fn rows(
+    mut b: std.json.Builder,
+    trace: String,
+    peer: String,
+    ours: List[List[u64]],
+    theirs: List[List[u64]],
+) {
+    let names: List[
+        String,
+    ] = ["replay_ms", "merge_ms", "encode_ms", "decode_ms", "snapshot_bytes", "peak_rss_kib"]
+    for i in 0u64 .. list.len(names) {
+        let a = median(ours, i)
+        let p = median(theirs, i)
+        if i == 1 && a == 0 && p == 0 {
+            continue
+        }
+        assert(a > 0 && p > 0)
+        let unit = if i < 4 {
+            "ms"
+        } else if i == 4 {
+            "bytes"
+        } else {
+            "KiB"
+        }
+        let divisor: f64 = if i < 4 {
+            1000000.0
+        } else {
+            1.0
+        }
+        let x: f64 = float.from_int(a) / divisor
+        let y: f64 = float.from_int(p) / divisor
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "workload", "\(trace)/\(names[i])")
+        std.json.builder_field_str(mut b, "metric", names[i])
+        std.json.builder_field_f64(mut b, "hirsel_num", x)
+        std.json.builder_field_str(mut b, "hirsel_display", "\(fixed(x)) \(unit)")
+        std.json.builder_field_str(mut b, "peer_name", peer)
+        std.json.builder_field_f64(mut b, "peer_num", y)
+        std.json.builder_field_str(mut b, "peer_display", "\(fixed(y)) \(unit)")
+        std.json.builder_field_str(mut b, "ratio_display", "\(fixed(y / x))x")
+        std.json.end_object(mut b)
+    }
+}
+
+pub fn main(
+    argv: Args,
+    clock: Clock,
+    tasks: Tasks,
+    run: HostExec,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), String] waits {
+    if args.len(argv) != 6 {
+        return Error(
+            "usage: crdt-benchmarks HOST HIRSEL_SHA DRIVER_DIGEST CRDT_SHA peers|BASE_SHA ODD_RUNS",
+        )
+    }
+    let ctx = Context(clock, tasks, run, err)
+    let mode = option.unwrap(args.get(argv, 4))
+    let runs = number(option.unwrap(args.get(argv, 5)))?
+    if runs % 2 == 0 {
+        return Error("use an odd sample count")
+    }
+    let mut arms: List[Arm] = [Arm(name: "fugue", label: "Hirsel Fugue")]
+    if mode == "peers" {
+        list.push(mut arms, Arm(name: "loro", label: "Loro 1.21.3 (Wasm)"))
+        list.push(mut arms, Arm(name: "automerge", label: "Automerge 3.6.0 (Wasm)"))
+        list.push(mut arms, Arm(name: "yrs", label: "Yrs ywasm 0.28.2"))
+    } else {
+        list.push(mut arms, Arm(name: "baseline", label: "Hirsel Fugue \(mode)"))
+    }
+    let mut b = std.json.builder()
+    let mut raw = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "schema", "hirsel-perf-live/v1")
+    std.json.builder_field_str(mut b, "tier", "coarse")
+    std.json.builder_field_u64(mut b, "max_age_min", 180)
+    std.json.builder_field_str(mut b, "suite", "crdt")
+    for (
+        i,
+        key,
+    ) in [(0u64, "host"), (1u64, "hirsel_sha"), (2u64, "driver_digest"), (3u64, "crdt_sha")] {
+        std.json.builder_field_str(mut b, key, option.unwrap(args.get(argv, i)))
+    }
+    std.json.builder_field_str(
+        mut b,
+        "headline",
+        "Fugue on six real editing traces, exact replay and snapshot parity",
+    )
+    std.json.builder_field_str(
+        mut b,
+        "notes", "Median of \(runs) fresh processes. Ratio = peer / Hirsel. Replay includes concurrent merge. Merge is inapplicable to sequential traces. RSS includes runtime and plan parsing.",
+    )
+    std.json.builder_field_array(mut b, "rows")
+    std.json.begin_array(mut raw)
+    for trace in [
+        "sveltecomponent",
+        "rustcode",
+        "seph-blog1",
+        "automerge-paper",
+        "clownschool",
+        "friendsforever",
+    ] {
+        let mut results: List[List[List[u64]]] = list.new()
+        for _ in arms {
+            list.push(mut results, list.new())
+        }
+        for r in 0u64 .. runs {
+            for j in 0u64 .. list.len(arms) {
+                let k = (r + j) % list.len(arms)
+                let values = sample(ctx, arms[k], trace)?
+                std.json.begin_object(mut raw)
+                std.json.builder_field_str(mut raw, "trace", trace)
+                std.json.builder_field_str(mut raw, "arm", arms[k].name)
+                std.json.builder_field_bool(mut raw, "exact_end_content", true)
+                let fields: List[
+                    String,
+                ] = [
+                    "replay_ns",
+                    "merge_ns",
+                    "encode_ns",
+                    "decode_ns",
+                    "snapshot_bytes",
+                    "peak_rss_kib",
+                ]
+                for i in 0u64 .. list.len(fields) {
+                    std.json.builder_field_u64(mut raw, fields[i], values[i])
+                }
+                std.json.end_object(mut raw)
+                list.push(mut results[k], take values)
+            }
+        }
+        for k in 1u64 .. list.len(arms) {
+            rows(mut b, trace, arms[k].label, results[0], results[k])
+        }
+    }
+    std.json.end_array(mut b)
+    std.json.end_array(mut raw)
+    std.json.builder_field_raw(mut b, "samples", std.json.finish_builder(take raw))
+        ?=> |_| "invalid samples"
+    let ms = host.wall_ms(clock)
+    let mut stamp = string.new()
+    std.time.push_rfc3339(mut stamp, option.unwrap(std.time.from_unix_ms(ms)), 0, 0)
+        ?=> |_| "invalid clock"
+    std.json.builder_field_str(mut b, "measured_at_utc", stamp)
+    std.json.builder_field_u64(mut b, "measured_epoch", ms / 1000)
+    std.json.end_object(mut b)
+    stdout.write(out, std.json.finish_builder(take b)) ?=> |_| "cannot write receipt"
+    Ok(())
+}

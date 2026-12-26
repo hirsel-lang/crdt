@@ -16,6 +16,13 @@
 const SAMPLES: u64 = 10000
 
 pub fn main(files: Dir, c: Clock, out: Stdout, argv: Args) -> Result[(), WriteError] waits {
+    if args.len(argv) > 0 && option.unwrap(args.get(argv, 0)) == "plan" {
+        prepare(files)
+        return Ok(())
+    }
+    if args.len(argv) >= 2 && option.unwrap(args.get(argv, 0)) == "measure" {
+        return measure(files, c, out, argv)
+    }
     if args.len(argv) == 1 && option.unwrap(args.get(argv, 0)) == "d-cap" {
         return cap_cells(files, c, out)
     }
@@ -529,18 +536,7 @@ fn replay(tr: Trace) -> crdt.Text {
         }
         let mut ops: List[crdt.Op] = list.new()
         let mut a = crdt.Author(site: int.narrow(tx.agent + 1), counter: counters[tx.agent])
-        for p in tx.patches {
-            if p.del > 0 {
-                match crdt.delete(mut s.text, mut ops, p.pos, p.del) {
-                    Ok(()) => {},
-                    Error(_) => fail("trace delete refused"),
-                }
-            }
-            match crdt.insert(mut s.text, mut a, mut ops, p.pos, p.ins) {
-                Ok(()) => {},
-                Error(_) => fail("trace insert refused"),
-            }
-        }
+        edit(mut s.text, mut a, mut ops, tx)
         let _ = list.set(mut counters, tx.agent, a.counter)
         let _ = list.set(mut log, i, take ops)
         let _ = list.set(mut s.have, i, true)
@@ -569,15 +565,19 @@ fn release(mut states: List[Option[State]], mut children: List[u64], p: u64) -> 
 }
 
 fn merge(mut s: State, txns: List[Txn], log: List[List[crdt.Op]], p: u64) {
+    let order = missing(mut s.have, txns, [p])
+    deliver(mut s.text, log, order)
+}
+
+fn missing(mut have: List[bool], txns: List[Txn], parents: List[u64]) -> List[u64] {
     let mut missing: List[u64] = list.new()
-    let mut stack: List[u64] = list.new()
-    list.push(mut stack, p)
+    let mut stack = clone(parents)
     while list.len(stack) > 0 {
         let x = option.unwrap(list.pop(mut stack))
-        if s.have[x] {
+        if have[x] {
             continue
         }
-        let _ = list.set(mut s.have, x, true)
+        let _ = list.set(mut have, x, true)
         list.push(mut missing, x)
         for q in txns[x].parents {
             list.push(mut stack, q)
@@ -589,10 +589,14 @@ fn merge(mut s: State, txns: List[Txn], log: List[List[crdt.Op]], p: u64) {
             std.order.compare(a, b)
         },
     )
+    missing
+}
+
+fn deliver(mut text: crdt.Text, log: List[List[crdt.Op]], order: List[u64]) {
     let mut edits: List[crdt.Edit] = list.new()
-    for x in missing {
+    for x in order {
         for op in log[x] {
-            match crdt.apply(mut s.text, mut edits, op) {
+            match crdt.apply(mut text, mut edits, op) {
                 Ok(()) => {},
                 Error(_) => fail("trace merge refused"),
             }

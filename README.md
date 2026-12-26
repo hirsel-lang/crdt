@@ -20,6 +20,7 @@ oracle/                   the loro-oracle law: a Rust tool on upstream Loro, bui
 oracle/kernel/            local/crdt_oracle: runs the oracle's kernel jobs
 tools/parity.mjs          runs the parity law against the wasm32 build
 tools/fetch_traces/       fetches the pinned editing traces and checks their digests
+crdt-benchmarks/          runs the six-trace comparison with Loro, Automerge and Yrs
 ```
 
 ## Order: Fugue, and its direction
