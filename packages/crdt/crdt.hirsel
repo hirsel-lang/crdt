@@ -1251,7 +1251,36 @@ pub fn insert(
     if a.site == NO_SITE || first + size.scalars > LAST_COUNTER {
         return Error(Counter)
     }
-    if present_any(t, a.site, first, size.scalars) {
+    let (left, right) = insert_at(mut t, a.site, first, at, size, b)?
+    list.push(
+        mut out,
+        Insert(Insert(
+            epoch: t.epoch,
+            id: Id(site: a.site, counter: a.counter),
+            left,
+            right,
+            text: string.from(text),
+        )),
+    )
+    a.counter = int.narrow(first + size.scalars)
+    Ok(())
+}
+
+fn insert_at(
+    mut t: Text,
+    site: u32,
+    first: u64,
+    at: u64,
+    size: Cum,
+    b: Bytes,
+) -> Result[(Option[Id], Option[Id]), EditError] {
+    if at == t.edge.scalars && list.len(t.marks) == 0 {
+        if let Some((rec, left, right)) = continuation(t, site, first, size) {
+            extend_recent(mut t, rec, size, b)
+            return Ok((Some(left), right))
+        }
+    }
+    if present_any(t, site, first, size.scalars) {
         return Error(Counter)
     }
     let end = stop(t)
@@ -1312,7 +1341,7 @@ pub fn insert(
         right = Some(make_id(y.site, y.counter + k))
     }
     let x = Run(
-        site: a.site,
+        site,
         counter: first,
         ids: size.scalars,
         units: size.units,
@@ -1322,18 +1351,7 @@ pub fn insert(
         right,
     )
     let _ = put_insert(mut t, into, k, c, x, b)
-    list.push(
-        mut out,
-        Insert(Insert(
-            epoch: t.epoch,
-            id: Id(site: a.site, counter: a.counter),
-            left,
-            right,
-            text: string.from(text),
-        )),
-    )
-    a.counter = int.narrow(first + size.scalars)
-    Ok(())
+    Ok((left, right))
 }
 
 pub fn delete(mut t: Text, mut out: List[Op], at: u64, count: u64) -> Result[(), EditError] {
@@ -1471,32 +1489,22 @@ fn apply_insert(mut t: Text, mut out: List[Edit], op: Insert) -> Result[(), Appl
     if first + size.scalars > LAST_COUNTER {
         return Error(Malformed)
     }
+    if let Some((rec, left, right)) = continuation(t, op.id.site, first, size) {
+        if same(op.left, Some(left)) && same(op.right, right) {
+            let at = t.edge.scalars
+            let at16 = t.edge.units
+            extend_recent(mut t, rec, size, b)
+            list.push(mut out, Inserted(at, at16, text: string.from(op.text)))
+            return Ok(())
+        }
+    }
     if present_any(t, op.id.site, first, size.scalars) {
         if same_insert(t, op, size.scalars) {
             return Ok(())
         }
         return Error(Malformed)
     }
-    let mut lk: u64 = 0
-    match op.left {
-        Some(l) => match find(t, l) {
-            Some((r, k)) => {
-                lk = slot(r, k)
-            },
-            None => return Error(Missing(l)),
-        },
-        None => {},
-    }
-    match op.right {
-        Some(rid) => match find(t, rid) {
-            Some((r, k)) => if slot(r, k) <= lk {
-                return Error(Malformed)
-            },
-            None => return Error(Missing(rid)),
-        },
-        None => {},
-    }
-    let (r, k) = place(t, op.id.site, op.left, op.right)
+    let (r, k) = place(t, op.id.site, op.left, op.right)?
     let x = Run(
         site: op.id.site,
         counter: first,
@@ -3996,14 +4004,21 @@ fn origin_ok(runs: Bytes, at: u64) -> bool {
 }
 
 // The Fugue order rule over the elements strictly between the origins (README "Order").
-fn place(t: Text, site: u32, left: Option[Id], right: Option[Id]) -> (u64, u64) {
+fn place(
+    t: Text,
+    site: u32,
+    left: Option[Id],
+    right: Option[Id],
+) -> Result[(u64, u64), ApplyError] {
     let last = slot(stop(t), 0)
     let mut r: u64 = 0
     let mut k: u64 = 0
     let mut lk: u64 = 0
     match left {
         Some(l) => {
-            let (lr, lo) = option.unwrap(find(t, l))
+            let Some((lr, lo)) = find(t, l) else {
+                return Error(Missing(l))
+            }
             lk = slot(lr, lo)
             if lo + 1 < run(t, lr).ids {
                 r = lr
@@ -4015,14 +4030,20 @@ fn place(t: Text, site: u32, left: Option[Id], right: Option[Id]) -> (u64, u64) 
         None => {},
     }
     let mut end = last
-    match right {
-        Some(rid) => {
-            let (rr, ro) = option.unwrap(find(t, rid))
-            end = slot(rr, ro)
-        },
-        None => {},
+    let mut mine = last
+    if let Some(rid) = right {
+        let Some((rr, ro)) = find(t, rid) else {
+            return Error(Missing(rid))
+        }
+        end = slot(rr, ro)
+        if end <= lk {
+            return Error(Malformed)
+        }
+        if slot(r, k) == end {
+            return Ok((r, k))
+        }
+        mine = right_parent(t, left, rr, ro, last)
     }
-    let mine = right_parent(t, left, right, last)
     let mut dest = (r, k)
     let mut scanning = false
     while slot(r, k) < end {
@@ -4032,7 +4053,13 @@ fn place(t: Text, site: u32, left: Option[Id], right: Option[Id]) -> (u64, u64) 
             break
         }
         if ol == lk {
-            let theirs = right_parent(t, elem_left(y, k), y.right, last)
+            let theirs = match y.right {
+                Some(rid) => match find(t, rid) {
+                    Some((rr, ro)) => right_parent(t, elem_left(y, k), rr, ro, last),
+                    None => last,
+                },
+                None => last,
+            }
             if theirs == mine && site < y.site {
                 break
             }
@@ -4050,24 +4077,16 @@ fn place(t: Text, site: u32, left: Option[Id], right: Option[Id]) -> (u64, u64) 
             dest = (r, k)
         }
     }
-    dest
+    Ok(dest)
 }
 
 // The right origin when it is unsettled and shares the left origin, else the end.
-fn right_parent(t: Text, left: Option[Id], right: Option[Id], stop: u64) -> u64 {
-    match right {
-        None => stop,
-        Some(rid) => match find(t, rid) {
-            None => stop,
-            Some((r, k)) => {
-                let y = run(t, r)
-                if y.flags & SETTLED == 0 && same(elem_left(y, k), left) {
-                    slot(r, k)
-                } else {
-                    stop
-                }
-            },
-        },
+fn right_parent(t: Text, left: Option[Id], r: u64, k: u64, stop: u64) -> u64 {
+    let y = run(t, r)
+    if y.flags & SETTLED == 0 && same(elem_left(y, k), left) {
+        slot(r, k)
+    } else {
+        stop
     }
 }
 
@@ -4083,6 +4102,60 @@ fn slot_of(t: Text, x: Option[Id]) -> u64 {
             None => 0,
         },
     }
+}
+
+// The predecessor of the last requested ID must end exactly at the start of the
+// request. This proves the whole interval free and identifies the record to grow.
+fn continuation(t: Text, site: u32, first: u64, size: Cum) -> Option[(u64, Id, Option[Id])] {
+    if t.edge.scalars == 0 || first == 0 {
+        return None
+    }
+    let r = t.recent
+    let h = widen(t.order[r / LEAF])
+    let at = (h * LEAF + r % LEAF) * RUN
+    let n = word(t.runs, at + 8)
+    if long(t.runs, at) + (n << 32) != pair(widen(site), first)
+        || word(t.runs, at + 20) != 0
+        || n + size.scalars > LONGEST
+        || list.len(t.texts[h]) + size.octets > LEAF_TEXT {
+        return None
+    }
+    let after = next(t, r)
+    let right = if after == stop(t) {
+        None
+    } else {
+        Some(first_id(t, after))
+    }
+    if long(t.runs, at + 32) != origin(right) {
+        return None
+    }
+    let key = key_of(site, first)
+    let (q, i) = last_rec(t.index, key + size.scalars - 1)?
+    let rec = rec_at(t.index, q, i)
+    if long(t.index.records, rec) + word(t.index.records, rec + 8) != key {
+        return None
+    }
+    Some((rec, make_id(site, first - 1), right))
+}
+
+fn extend_recent(mut t: Text, rec: u64, size: Cum, b: Bytes) {
+    let r = t.recent
+    let p = r / LEAF
+    let h = widen(t.order[p])
+    let at = (h * LEAF + r % LEAF) * RUN
+    let both = long(t.runs, at + 8) + pair(size.scalars, size.units)
+    let octets = word(t.runs, at + 16) + size.octets
+    let n = word(t.index.records, rec + 8) + size.scalars
+    list.set_word_le(mut t.runs, at + 8, both)
+    put_word(mut t.runs, at + 16, octets)
+    put_word(mut t.index.records, rec + 8, n)
+    insert_bytes(mut t.texts[h], t.edge.octets, b)
+    add_weight(mut t, p, pair(size.units, size.scalars))
+    t.scalars += size.scalars
+    t.units += size.units
+    t.edge.scalars += size.scalars
+    t.edge.units += size.units
+    t.edge.octets += size.octets
 }
 
 // Inserts live run `x` before element k of the run at place r, which may be the end of a leaf;

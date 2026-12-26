@@ -20,6 +20,24 @@ fn generated_traces_converge_to_the_fugue_model() -> Result[(), String] {
         check(c.trace, c.expect, label("seed ", seed))?
         seed += 1
     }
+    for gap in 0u64 .. 4 {
+        let mut steps: List[trace.Step] = list.new()
+        typing(mut steps, 2, 0, "a😀z")
+        deliver(mut steps, 0, 0)
+        deliver(mut steps, 1, 0)
+        typing(mut steps, 1, gap, "b")
+        for i in 0u64 .. 8 {
+            typing(mut steps, 0, gap + 2 * i, "中😀")
+        }
+        erasing(mut steps, 0, gap + 15, 1)
+        typing(mut steps, 0, gap + 15, "é")
+        deliver(mut steps, 2, 3)
+        deliver(mut steps, 2, 2)
+        deliver(mut steps, 2, 1)
+        everywhere(mut steps, 12)
+        let tr = trace.Trace(epoch: 7, replicas: 3, steps)
+        check(tr, gen.expect(tr), label("concurrent typing in gap ", gap))?
+    }
     Ok(())
 }
 
