@@ -41,6 +41,62 @@ fn generated_traces_converge_to_the_fugue_model() -> Result[(), String] {
     Ok(())
 }
 
+@test
+fn typing_in_marked_gaps_converges_and_rejoining_restores_every_piece() -> Result[(), String] {
+    for seed in 0u64 .. 16 {
+        let mut g = std.rand.new(seed, 0x6761_7073)
+        let mut steps: List[trace.Step] = list.new()
+        for i in 0u64 .. 72 {
+            let r: u32 = int.narrow(i % 2)
+            typing(mut steps, r, 2 * i, "a😀")
+            deliver(mut steps, 1 - r, int.narrow(i))
+        }
+        for i in 0u64 .. 24 {
+            let from = std.rand.below(mut g, 144)
+            let to = from + 1 + std.rand.below(mut g, 144 - from)
+            let expand: u32 = int.narrow(std.rand.below(mut g, 4))
+            let v = if i % 5 == 0 {
+                None
+            } else {
+                value(int.narrow(i))
+            }
+            marking(mut steps, 0, from, to, label("key", i % 16), take v, expand)
+            deliver(mut steps, 1, int.narrow(72 + i))
+        }
+        let at = std.rand.below(mut g, 6)
+        erasing(mut steps, 0, at, 144 - at - std.rand.below(mut g, 6))
+        deliver(mut steps, 1, 96)
+        typing(mut steps, 1, at, "中")
+        deliver(mut steps, 0, 97)
+        let tr = trace.Trace(epoch: 1, replicas: 2, steps)
+        let name = label("marked gap seed ", seed)
+        check(tr, gen.expect(tr), name)?
+        let replay = trace.run(tr)
+        let mut t = clone(replay.texts[0])
+        let before = option.unwrap(trace.parts(trace.saved(t)))
+        let cut: crdt.Anchor = Before(crdt.Id(
+            site: 1,
+            counter: int.narrow(18 + std.rand.below(mut g, 36)),
+        ))
+        let Ok(right) = crdt.split(mut t, cut, 2, 3) else {
+            return Error(fail(name, "split refused"))
+        }
+        let Ok(()) = crdt.join(mut t, take right, 4) else {
+            return Error(fail(name, "join refused"))
+        }
+        let after = option.unwrap(trace.parts(trace.saved(t)))
+        if !crdt.verify(t)
+            || !same_bytes(before.blocks[7], after.blocks[7])
+            || !same_bytes(
+                trace.encoded(trace.elements(t)),
+                trace.encoded(trace.elements(replay.texts[0])),
+            ) {
+            return Error(fail(name, "split and join changed marks or elements"))
+        }
+    }
+    Ok(())
+}
+
 // Figure 4: c, then a and b typed before c concurrently (left children of c); g typed between
 // a and b is a right child of a, and h typed between a and g is a left child of g.
 @test

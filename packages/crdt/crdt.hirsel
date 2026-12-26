@@ -2018,12 +2018,14 @@ fn gap_place(t: Text, r0: u64, r1: u64) -> u64 {
     // One entry per anchor on the gap: its tombstone's ordinal from 1, times 4, plus 2 for
     // `After` and 1 for fixed.
     let mut asks: List[u64] = list.new()
+    let mut gap_runs: List[u64] = list.new()
+    let mut gap_offsets: List[u64] = list.new()
     let n = piece_count(t.marks)
     let mut i: u64 = 0
     while i < n {
         let p = piece_at(t.marks, i)
-        ask(t, mut asks, r0, r1, p.start, true)
-        ask(t, mut asks, r0, r1, p.end, false)
+        ask(t, mut asks, r0, r1, p.start, true, mut gap_runs, mut gap_offsets)
+        ask(t, mut asks, r0, r1, p.end, false, mut gap_runs, mut gap_offsets)
         i += 1
     }
     list.sort_ordered(mut asks)
@@ -2064,10 +2066,19 @@ fn gap_place(t: Text, r0: u64, r1: u64) -> u64 {
     chosen
 }
 
-fn ask(t: Text, mut asks: List[u64], r0: u64, r1: u64, a: Anchor, starts: bool) {
-    let (x, side) = match a {
+fn ask(
+    t: Text,
+    mut asks: List[u64],
+    r0: u64,
+    r1: u64,
+    a: Anchor,
+    starts: bool,
+    mut gap_runs: List[u64],
+    mut gap_offsets: List[u64],
+) {
+    let (id, side) = match a {
         Before(x) => (
-            Some(x),
+            x,
             if starts {
                 1u64
             } else {
@@ -2075,30 +2086,33 @@ fn ask(t: Text, mut asks: List[u64], r0: u64, r1: u64, a: Anchor, starts: bool) 
             },
         ),
         After(x) => (
-            Some(x),
+            x,
             if starts {
                 2u64
             } else {
                 3u64
             },
         ),
-        _ => (None, 0u64),
+        _ => return,
     }
-    match x {
-        Some(id) => match find(t, id) {
-            Some((r, k)) => if r >= r0 && r < r1 {
-                let mut j = k + 1
-                let mut q = r0
-                while q < r {
-                    j += run(t, q).ids
-                    q = next(t, q)
-                }
-                list.push(mut asks, j * 4 + side)
-            },
-            None => {},
-        },
-        None => {},
+    let Some((r, k)) = find(t, id) else {
+        return
     }
+    if r < r0 || r >= r1 {
+        return
+    }
+    if list.len(gap_runs) == 0 {
+        let mut offset: u64 = 0
+        let mut q = r0
+        while q < r1 {
+            list.push(mut gap_runs, q)
+            list.push(mut gap_offsets, offset)
+            offset += run(t, q).ids
+            q = next(t, q)
+        }
+    }
+    let j = gap_offsets[lower(gap_runs, r)] + k + 1
+    list.push(mut asks, j * 4 + side)
 }
 
 // Which held pieces an accepted mark removes: those of its key with a lesser (stamp, site,
@@ -2639,17 +2653,10 @@ fn anchor_ok(marks: Bytes, at: u64) -> bool {
 
 // Strictly ascending (key, stamp, site, counter, start, end).
 fn in_order(marks: Bytes, a: Piece, b: Piece) -> bool {
-    match list.compare_bytes(
-        list.slice(marks, a.key_at, a.value_at),
-        list.slice(marks, b.key_at, b.value_at),
-    ) {
+    match mark_group_order(marks, a, marks, b) {
         Less => true,
         Greater => false,
-        Equal => {
-            let x = (a.stamp, a.site, a.counter)
-            let y = (b.stamp, b.site, b.counter)
-            x < y || (x == y && (code(a.start), code(a.end)) < (code(b.start), code(b.end)))
-        },
+        Equal => (code(a.start), code(a.end)) < (code(b.start), code(b.end)),
     }
 }
 
@@ -2740,6 +2747,27 @@ fn group_ok(marks: Bytes, from: List[u64], to: List[u64], g0: u64, g1: u64) -> b
 
 fn same_mark(a: Piece, b: Piece) -> bool {
     a.site == b.site && a.counter == b.counter && a.stamp == b.stamp
+}
+
+fn mark_group_order(x: Bytes, a: Piece, y: Bytes, b: Piece) -> Order {
+    match list.compare_bytes(
+        list.slice(x, a.key_at, a.value_at),
+        list.slice(y, b.key_at, b.value_at),
+    ) {
+        Less => Less,
+        Greater => Greater,
+        Equal => {
+            let ar = (a.stamp, a.site, a.counter)
+            let br = (b.stamp, b.site, b.counter)
+            if ar < br {
+                Less
+            } else if ar > br {
+                Greater
+            } else {
+                Equal
+            }
+        },
+    }
 }
 
 // The first index of ascending `xs` whose value is not below `v`.
@@ -2937,44 +2965,34 @@ pub fn join(mut t: Text, take right: Text, at_epoch: u64) -> Result[(), Structur
     let front = option.unwrap(point(right, hd))
     let nl = piece_count(t.marks)
     let nrp = piece_count(right.marks)
-    // Right pieces that start at the junction, and whether a left piece has taken each.
-    let mut starts: List[u64] = list.new()
-    let mut taken: List[bool] = list.new()
+    let mut taken: List[u64] = list.new()
     let mut j: u64 = 0
-    while j < nrp {
-        let q = piece_at(right.marks, j)
-        if option.unwrap(point(right, q.start)) <= front {
-            list.push(mut starts, j)
-            list.push(mut taken, false)
-        }
-        j += 1
-    }
     let mut raw = Pieces(count: 0, records: list.new(), area: list.new())
     let mut i: u64 = 0
     while i < nl {
         let mut p = piece_at(t.marks, i)
         if option.unwrap(point(t, p.end)) >= edge {
-            let mut s: u64 = 0
             let mut joined = false
-            while s < list.len(starts) && !joined {
-                let q = piece_at(right.marks, starts[s])
-                if !taken[s]
-                    && same_mark(p, q)
-                    && list.compare_bytes(
-                        list.slice(t.marks, p.key_at, p.value_at),
-                        list.slice(right.marks, q.key_at, q.value_at),
-                    )
-                        == Equal
+            while j < nrp {
+                let q = piece_at(right.marks, j)
+                let order = mark_group_order(t.marks, p, right.marks, q)
+                if order == Less {
+                    break
+                }
+                if order == Equal
+                    && option.unwrap(point(right, q.start)) <= front
                     && same_value(t.marks, p, right.marks, q) {
-                    let _ = list.set(mut taken, s, true)
+                    list.push(mut taken, j)
                     p.end = if code(q.end) == code(Start) {
                         tl
                     } else {
                         q.end
                     }
                     joined = true
+                    j += 1
+                    break
                 }
-                s += 1
+                j += 1
             }
             if !joined && code(p.end) == code(End) {
                 p.end = hd
@@ -2995,12 +3013,9 @@ pub fn join(mut t: Text, take right: Text, at_epoch: u64) -> Result[(), Structur
     j = 0
     while j < nrp {
         let mut q = piece_at(right.marks, j)
-        let mut keep = true
-        if s < list.len(starts) && starts[s] == j {
-            keep = !taken[s]
+        if s < list.len(taken) && taken[s] == j {
             s += 1
-        }
-        if keep {
+        } else {
             if code(q.start) == code(Start) {
                 q.start = tl
             }
@@ -3744,15 +3759,10 @@ fn canonical(t: Text, raw: Bytes, meeting: bool, shadow: bool) -> Bytes {
 }
 
 fn piece_order(raw: Bytes, a: Piece, b: Piece) -> Order {
-    match list.compare_bytes(
-        list.slice(raw, a.key_at, a.value_at),
-        list.slice(raw, b.key_at, b.value_at),
-    ) {
-        Less => Less,
-        Greater => Greater,
+    match mark_group_order(raw, a, raw, b) {
         Equal => {
-            let x = (a.stamp, a.site, a.counter, code(a.start))
-            let y = (b.stamp, b.site, b.counter, code(b.start))
+            let x = code(a.start)
+            let y = code(b.start)
             if x < y {
                 Less
             } else if x > y {
@@ -3761,6 +3771,7 @@ fn piece_order(raw: Bytes, a: Piece, b: Piece) -> Order {
                 Equal
             }
         },
+        order => order,
     }
 }
 
