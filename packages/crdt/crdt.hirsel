@@ -1454,8 +1454,8 @@ pub fn mark(
     )
     // A local mark has the greatest stamp, so no held mark shadows it.
     match shadowing(t, op, option.unwrap(point(t, start)), option.unwrap(point(t, end))) {
-        Some(gone) => {
-            t.marks = with_mark(t, gone, op)
+        Some(change) => {
+            t.marks = with_mark(t, change, op)
         },
         None => {},
     }
@@ -1599,11 +1599,12 @@ fn apply_mark(mut t: Text, mut out: List[Edit], op: Mark) -> Result[(), ApplyErr
         return Error(Malformed)
     }
     let n = piece_count(t.marks)
+    let id = pair(widen(op.id.site), widen(op.id.counter))
     let mut own: List[u64] = list.new()
     let mut i: u64 = 0
     while i < n {
-        let p = piece_at(t.marks, i)
-        if p.site == op.id.site && p.counter == op.id.counter {
+        if long(t.marks, 4 + i * PIECE) == id {
+            let p = piece_at(t.marks, i)
             if same_piece(t.marks, p, op) {
                 return Ok(())
             }
@@ -1645,9 +1646,9 @@ fn apply_mark(mut t: Text, mut out: List[Edit], op: Mark) -> Result[(), ApplyErr
         t.clock = op.stamp
     }
     match shadowing(t, op, from, to) {
-        Some(gone) => {
+        Some(change) => {
             let kb = string.as_bytes(op.key)
-            let fresh = with_mark(t, gone, op)
+            let fresh = with_mark(t, change, op)
             let was = key_spans(t, t.marks, kb)
             let now = key_spans(t, fresh, kb)
             changes(t, mut out, t.marks, was, fresh, now, op.key)
@@ -2115,50 +2116,86 @@ fn ask(
     list.push(mut asks, j * 4 + side)
 }
 
+type MarkChange {
+    at: u64,
+    removed: List[u64]
+}
+
+fn compare_key(marks: Bytes, area: u64, i: u64, kb: Bytes) -> Order {
+    let at = 4 + i * PIECE
+    list.compare_bytes(
+        list.slice(marks, area + word(marks, at + 36), area + word(marks, at + 40)),
+        kb,
+    )
+}
+
+fn key_range(marks: Bytes, kb: Bytes) -> (u64, u64) {
+    let n = piece_count(marks)
+    let area = 4 + n * PIECE
+    let mut lo: u64 = 0
+    let mut hi = n
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if compare_key(marks, area, mid, kb) == Less {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    while hi < n && compare_key(marks, area, hi, kb) == Equal {
+        hi += 1
+    }
+    (lo, hi)
+}
+
 // Which held pieces an accepted mark removes: those of its key with a lesser (stamp, site,
 // counter) that it encloses. None when a greater piece of its key encloses the mark, which
 // is then dropped. Enclosure compares anchor points, never resolved indexes, and a piece
 // that reaches the block boundary is never enclosed (README "Shadowing").
-fn shadowing(t: Text, op: Mark, from: u64, to: u64) -> Option[List[bool]] {
-    let n = piece_count(t.marks)
-    let kb = string.as_bytes(op.key)
+fn shadowing(t: Text, op: Mark, from: u64, to: u64) -> Option[MarkChange] {
+    let (g0, g1) = key_range(t.marks, string.as_bytes(op.key))
     let rank = (op.stamp, op.id.site, op.id.counter)
     let open = boundary(op.start, op.end)
-    let mut gone: List[bool] = list.new()
-    let mut i: u64 = 0
-    while i < n {
+    let mut at = g0
+    let mut removed: List[u64] = list.new()
+    let mut i = g0
+    while i < g1 {
         let p = piece_at(t.marks, i)
-        let mut lost = false
-        if list.compare_bytes(kb, list.slice(t.marks, p.key_at, p.value_at)) == Equal {
-            let s = option.unwrap(point(t, p.start))
-            let e = option.unwrap(point(t, p.end))
-            if (p.stamp, p.site, p.counter) > rank {
-                if !open && s <= from && to <= e {
-                    return None
-                }
-            } else if !boundary(p.start, p.end) && from <= s && e <= to {
-                lost = true
+        let held = (p.stamp, p.site, p.counter)
+        if held > rank {
+            if !open
+                && (code(p.start) == code(Start) || option.unwrap(point(t, p.start)) <= from)
+                && (code(p.end) == code(End) || to <= option.unwrap(point(t, p.end))) {
+                return None
+            }
+        } else {
+            if held < rank || (code(p.start), code(p.end)) <= (code(op.start), code(op.end)) {
+                at = i + 1
+            }
+            if !boundary(p.start, p.end)
+                && (from == 0 || from <= option.unwrap(point(t, p.start)))
+                && (to == TOP || option.unwrap(point(t, p.end)) <= to) {
+                list.push(mut removed, i)
             }
         }
-        list.push(mut gone, lost)
         i += 1
     }
-    Some(gone)
+    Some(MarkChange(at, removed))
 }
 
-// `marks` without the pieces flagged in `gone` and with `op` at its sorted place.
-fn with_mark(t: Text, gone: List[bool], op: Mark) -> Bytes {
+fn with_mark(t: Text, change: MarkChange, op: Mark) -> Bytes {
     let n = piece_count(t.marks)
     let mut b = Pieces(count: 0, records: list.new(), area: list.new())
-    let mut placed = false
+    let mut next_removed: u64 = 0
     let mut i: u64 = 0
     while i < n {
-        let p = piece_at(t.marks, i)
-        if !placed && sorts_first(t.marks, p, op) {
+        if i == change.at {
             add_mark(mut b, op)
-            placed = true
         }
-        if !gone[i] {
+        if next_removed < list.len(change.removed) && change.removed[next_removed] == i {
+            next_removed += 1
+        } else {
+            let p = piece_at(t.marks, i)
             add_piece(
                 mut b,
                 p,
@@ -2168,7 +2205,7 @@ fn with_mark(t: Text, gone: List[bool], op: Mark) -> Bytes {
         }
         i += 1
     }
-    if !placed {
+    if change.at == n {
         add_mark(mut b, op)
     }
     column(b)
@@ -2184,18 +2221,6 @@ fn column(b: Pieces) -> Bytes {
     list.append(mut out, b.records)
     list.append(mut out, b.area)
     out
-}
-
-fn sorts_first(marks: Bytes, p: Piece, op: Mark) -> bool {
-    match list.compare_bytes(string.as_bytes(op.key), list.slice(marks, p.key_at, p.value_at)) {
-        Less => true,
-        Greater => false,
-        Equal => {
-            let a = (op.stamp, op.id.site, op.id.counter)
-            let b = (p.stamp, p.site, p.counter)
-            a < b || (a == b && (code(op.start), code(op.end)) < (code(p.start), code(p.end)))
-        },
-    }
 }
 
 // An anchor as its record words: kind, site, counter.
@@ -2375,23 +2400,7 @@ fn closed_edge(start: Anchor, end: Anchor) -> bool {
 // The visible ranges on which a value of the key wins, in order, each with a piece that
 // wins there.
 fn key_spans(t: Text, marks: Bytes, kb: Bytes) -> List[(u64, u64, u64)] {
-    let n = piece_count(marks)
-    let mut g0: u64 = 0
-    while g0 < n {
-        let p = piece_at(marks, g0)
-        if list.compare_bytes(kb, list.slice(marks, p.key_at, p.value_at)) == Equal {
-            break
-        }
-        g0 += 1
-    }
-    let mut g1 = g0
-    while g1 < n {
-        let p = piece_at(marks, g1)
-        if list.compare_bytes(kb, list.slice(marks, p.key_at, p.value_at)) != Equal {
-            break
-        }
-        g1 += 1
-    }
+    let (g0, g1) = key_range(marks, kb)
     group_spans(t, marks, g0, g1)
 }
 
@@ -2961,17 +2970,17 @@ pub fn join(mut t: Text, take right: Text, at_epoch: u64) -> Result[(), Structur
     }
     let hd = head(right)
     let tl = tail(t)
-    let edge = option.unwrap(point(t, tl))
-    let front = option.unwrap(point(right, hd))
+    let edge = code(tl)
+    let front = code(hd)
     let nl = piece_count(t.marks)
     let nrp = piece_count(right.marks)
     let mut taken: List[u64] = list.new()
     let mut j: u64 = 0
-    let mut raw = Pieces(count: 0, records: list.new(), area: list.new())
+    let mut raw = Pieces(count: 0, records: list.with_capacity(nl * PIECE), area: list.new())
     let mut i: u64 = 0
     while i < nl {
         let mut p = piece_at(t.marks, i)
-        if option.unwrap(point(t, p.end)) >= edge {
+        if code(p.end) == code(End) || code(p.end) == edge {
             let mut joined = false
             while j < nrp {
                 let q = piece_at(right.marks, j)
@@ -2980,7 +2989,7 @@ pub fn join(mut t: Text, take right: Text, at_epoch: u64) -> Result[(), Structur
                     break
                 }
                 if order == Equal
-                    && option.unwrap(point(right, q.start)) <= front
+                    && (code(q.start) == code(Start) || code(q.start) == front)
                     && same_value(t.marks, p, right.marks, q) {
                     list.push(mut taken, j)
                     p.end = if code(q.end) == code(Start) {
@@ -3012,10 +3021,10 @@ pub fn join(mut t: Text, take right: Text, at_epoch: u64) -> Result[(), Structur
     let mut s: u64 = 0
     j = 0
     while j < nrp {
-        let mut q = piece_at(right.marks, j)
         if s < list.len(taken) && taken[s] == j {
             s += 1
         } else {
+            let mut q = piece_at(right.marks, j)
             if code(q.start) == code(Start) {
                 q.start = tl
             }
@@ -3661,6 +3670,14 @@ fn canonical(t: Text, raw: Bytes, meeting: bool, shadow: bool) -> Bytes {
                 list.push(mut own, (s, e, order[g1]))
             }
             g1 += 1
+        }
+        if list.len(own) == 1 {
+            let (s, e, w) = own[0]
+            list.push(mut kept, piece_at(raw, w))
+            list.push(mut from, s)
+            list.push(mut to, e)
+            g0 = g1
+            continue
         }
         list.sort(
             mut own,
