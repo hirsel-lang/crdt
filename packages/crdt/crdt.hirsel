@@ -5159,6 +5159,7 @@ fn total_up(mut t: Text) -> u64 {
     }
     roll(mut t.sums)
 }
+
 fn roll(mut sums: List[u64]) -> u64 {
     let n = list.len(sums)
     let mut total: u64 = 0
