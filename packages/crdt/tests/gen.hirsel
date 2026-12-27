@@ -188,7 +188,7 @@ fn perform(mut w: World, take s: trace.Step) {
         Splitting(..) => {
             let _ = add_replica(mut w)
         },
-        _ => {},
+        trace.Compacting(..) | trace.Joining(..) | trace.Rebasing(..) => {},
     }
     list.push(mut w.steps, take s)
 }
@@ -548,7 +548,7 @@ fn probe_stretch(mut w: World, mut g: std.rand.Pcg, r: u64) {
     while k < list.len(w.log) {
         let inserted = match w.log[k] {
             Insert(_) => true,
-            _ => false,
+            Delete(..) | Mark(..) => false,
         }
         if w.have[r][k] && inserted {
             list.push(mut done, k)
@@ -758,7 +758,16 @@ pub fn epochs(seed: u64) -> Epochs {
     while k < list.len(s.w.steps) {
         match s.w.steps[k] {
             Delivery(replica: _r, op: o) => list.push(mut ordered, int.widen(o)),
-            _ => {},
+            trace.Typing(..)
+                | trace.Erasing(..)
+                | trace.Marking(..)
+                | trace.Restamped(..)
+                | trace.Stretched(..)
+                | trace.Forking(..)
+                | trace.Compacting(..)
+                | trace.Splitting(..)
+                | trace.Joining(..)
+                | trace.Rebasing(..) => {},
         }
         k += 1
     }
@@ -801,7 +810,7 @@ pub fn epochs(seed: u64) -> Epochs {
                     mut typed,
                     Typed(id: x.id, count: narrow(list.len(model.scalars(x.text)))),
                 ),
-                _ => {},
+                Delete(..) | Mark(..) => {},
             }
             q += 1
         }
@@ -943,7 +952,7 @@ fn carried(mut s: Stage, c: u64, i: u64) -> u64 {
     for k in ks {
         let edit = match s.st.log[k] {
             Delete(_) => false,
-            _ => true,
+            Insert(..) | Mark(..) => true,
         }
         if edit {
             raw(mut s, Delivery(replica: narrow(made), op: narrow(k)))
@@ -980,7 +989,7 @@ fn replay(mut s: Stage, b: u64, from: u64, ops: List[u64]) -> (u64, List[u64]) {
     raw(mut s, Rebasing(replica: narrow(t), from: narrow(from), ops: ks))
     let n: u64 = match s.st.outcomes[list.len(s.st.outcomes) - 1] {
         Moved(m) => int.widen(m),
-        _ => 0,
+        trace.Authored | trace.Applied(..) | trace.Refused(..) | trace.Structured | trace.Torn => 0,
     }
     let total = list.len(s.st.log)
     let mut made: List[u64] = list.new()
@@ -1464,7 +1473,16 @@ pub fn dropped(seed: u64) -> Dropped {
     while k < list.len(w.steps) {
         match w.steps[k] {
             Delivery(replica: _r, op: o) => list.push(mut ordered, int.widen(o)),
-            _ => {},
+            trace.Typing(..)
+                | trace.Erasing(..)
+                | trace.Marking(..)
+                | trace.Restamped(..)
+                | trace.Stretched(..)
+                | trace.Forking(..)
+                | trace.Compacting(..)
+                | trace.Splitting(..)
+                | trace.Joining(..)
+                | trace.Rebasing(..) => {},
         }
         k += 1
     }
@@ -1528,7 +1546,11 @@ pub fn dropped(seed: u64) -> Dropped {
                 deliver(mut w, confirmed, q)
                 committed = match w.outcomes[list.len(w.outcomes) - 1] {
                     Applied(_) => true,
-                    _ => false,
+                    trace.Authored
+                        | trace.Refused(..)
+                        | trace.Structured
+                        | trace.Moved(..)
+                        | trace.Torn => false,
                 }
                 if committed {
                     deliver(mut w, fresh, q)
@@ -1556,7 +1578,7 @@ pub fn dropped(seed: u64) -> Dropped {
                 mut typed,
                 Typed(id: x.id, count: narrow(list.len(model.scalars(x.text)))),
             ),
-            _ => {},
+            Delete(..) | Mark(..) => {},
         }
         list.push(mut ks, narrow(q))
     }
@@ -1565,7 +1587,7 @@ pub fn dropped(seed: u64) -> Dropped {
     list.push(mut w.steps, take x)
     let n: u64 = match st.outcomes[list.len(st.outcomes) - 1] {
         Moved(m) => int.widen(m),
-        _ => 0,
+        trace.Authored | trace.Applied(..) | trace.Refused(..) | trace.Structured | trace.Torn => 0,
     }
     let total = list.len(st.log)
     let mut m = total - n

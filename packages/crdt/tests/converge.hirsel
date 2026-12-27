@@ -323,7 +323,10 @@ fn mark_refuses_when_the_clock_is_exhausted() -> Result[(), String] {
             let sink = trace.encoded(ops)
             match crdt.mark(mut held, mut a, mut ops, 0, 2, "b", value(1), trace.expansion(0)) {
                 Error(Stamp) => {},
-                _ => return Error(fail("stamp", "mark did not refuse with Stamp")),
+                Ok(..)
+                    | Error(
+                        crdt.Range | crdt.Counter | crdt.Stamp | crdt.Surrogate,
+                    ) => return Error(fail("stamp", "mark did not refuse with Stamp")),
             }
             if !same_bytes(trace.saved(held), before)
                 || !same_bytes(trace.encoded(ops), sink)
@@ -417,7 +420,11 @@ fn fixed(
     for o in e.outcomes {
         match o {
             Refused(_) => return Error(fail(name, "a fixed-case step was refused")),
-            _ => {},
+            trace.Authored
+                | trace.Applied(..)
+                | trace.Structured
+                | trace.Moved(..)
+                | trace.Torn => {},
         }
     }
     Ok(())
@@ -611,7 +618,10 @@ fn check_units(t: crdt.Text, m: model.Model) -> Result[(), String] {
             if w == 2 {
                 match crdt.from16(t, u + 1) {
                     Error(Surrogate) => {},
-                    _ => return Error(fail(
+                    Ok(..)
+                        | Error(
+                            crdt.Range | crdt.Counter | crdt.Stamp | crdt.Surrogate,
+                        ) => return Error(fail(
                         "from16",
                         label("accepted the inside of a pair at ", u + 1),
                     )),
@@ -627,7 +637,10 @@ fn check_units(t: crdt.Text, m: model.Model) -> Result[(), String] {
     }
     match crdt.from16(t, u + 1) {
         Error(Range) => Ok(()),
-        _ => Error(fail("from16", "accepted an offset past the end")),
+        Ok(..)
+            | Error(
+                crdt.Range | crdt.Counter | crdt.Stamp | crdt.Surrogate,
+            ) => Error(fail("from16", "accepted an offset past the end")),
     }
 }
 

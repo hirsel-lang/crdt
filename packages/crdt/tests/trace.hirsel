@@ -188,11 +188,11 @@ pub fn step(mut st: Run, s: Step) {
             let o = deliver(mut st.texts[widen(r)], st.log[widen(k)])
             let accepted = match o {
                 Applied(_) => true,
-                _ => false,
+                Authored | Refused(..) | Structured | Moved(..) | Torn => false,
             }
             let marks = match st.log[widen(k)] {
                 Mark(_) => true,
-                _ => false,
+                Insert(..) | Delete(..) => false,
             }
             if accepted && marks && !list.contains(st.held[widen(r)], widen(k)) {
                 list.push(mut st.held[widen(r)], widen(k))
@@ -279,7 +279,7 @@ pub fn step(mut st: Run, s: Step) {
             for m in moved {
                 match m {
                     Mark(_) => list.push(mut st.held[widen(r)], list.len(st.log)),
-                    _ => {},
+                    Insert(..) | Delete(..) => {},
                 }
                 list.push(mut st.log, dup(m))
             }
@@ -354,7 +354,7 @@ fn probe(t: crdt.Text, log: List[crdt.Op], held: List[u64], at: u64) -> (bool, b
                     dead = true
                 }
             },
-            _ => {},
+            Insert(..) | Delete(..) => {},
         }
     }
     (edge, dead)
@@ -365,11 +365,11 @@ fn probe(t: crdt.Text, log: List[crdt.Op], held: List[u64], at: u64) -> (bool, b
 fn expands(x: crdt.Mark) -> bool {
     let s = match x.start {
         Before(_) => false,
-        _ => true,
+        crdt.Start | crdt.End | crdt.After(..) => true,
     }
     let e = match x.end {
         After(_) => false,
-        _ => true,
+        crdt.Start | crdt.End | crdt.Before(..) => true,
     }
     s || e
 }
@@ -379,11 +379,11 @@ fn on_gap(t: crdt.Text, a: crdt.Anchor, at: u64) -> bool {
     let x = match a {
         Before(id) => id,
         After(id) => id,
-        _ => return false,
+        crdt.Start | crdt.End => return false,
     }
     match crdt.locate(t, x) {
         Dead(i) => i == at,
-        _ => false,
+        crdt.Live(..) | crdt.Absent => false,
     }
 }
 
@@ -391,8 +391,8 @@ fn on_gap(t: crdt.Text, a: crdt.Anchor, at: u64) -> bool {
 // mark that starts at `Start` or ends at `End` is never enclosed (DESIGN §5.1).
 fn shadowed(t: crdt.Text, log: List[crdt.Op], held: List[u64], x: crdt.Mark) -> bool {
     match (x.start, x.end) {
-        (Start, _) => return false,
-        (_, End) => return false,
+        (Start, crdt.Start | crdt.End | crdt.Before(..) | crdt.After(..)) => return false,
+        (crdt.End | crdt.Before(..) | crdt.After(..), End) => return false,
         _ => {},
     }
     for k in held {
@@ -405,7 +405,7 @@ fn shadowed(t: crdt.Text, log: List[crdt.Op], held: List[u64], x: crdt.Mark) -> 
                     return true
                 }
             },
-            _ => {},
+            Insert(..) | Delete(..) => {},
         }
     }
     false
@@ -557,7 +557,7 @@ pub fn stretch(op: crdt.Op) -> crdt.Op {
             string.push(mut s, "x")
             Insert(crdt.Insert(epoch: x.epoch, id: x.id, left: x.left, right: x.right, text: s))
         },
-        _ => dup(op),
+        Delete(..) | Mark(..) => dup(op),
     }
 }
 

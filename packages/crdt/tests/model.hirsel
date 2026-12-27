@@ -156,7 +156,7 @@ fn wrong_side(m: Model, rank: List[u64], a: crdt.Anchor, lo: u64, hi: u64, p: u6
             },
             None => None,
         },
-        _ => None,
+        crdt.Start | crdt.End => None,
     }
 }
 
@@ -382,7 +382,7 @@ fn apply_delete(mut m: Model, x: crdt.Delete) -> Result[List[crdt.Edit], trace.R
                 if e > 0 {
                     let prev = match edits[e - 1] {
                         Deleted(at: a0, at16: u0, count: c0, count16: d0) => Some((a0, u0, c0, d0)),
-                        _ => None,
+                        crdt.Inserted(..) | crdt.Marked(..) => None,
                     }
                     match prev {
                         Some((a0, u0, c0, d0)) => if a0 == at {
@@ -623,8 +623,8 @@ fn unenclosed(m: Model, rank: List[u64]) -> List[bool] {
     for a in m.marks {
         let mut free = true
         let inner = match (a.start, a.end) {
-            (Start, _) => false,
-            (_, End) => false,
+            (Start, crdt.Start | crdt.End | crdt.Before(..) | crdt.After(..)) => false,
+            (crdt.End | crdt.Before(..) | crdt.After(..), End) => false,
             _ => true,
         }
         for b in m.marks {
@@ -729,7 +729,7 @@ pub fn named(a: crdt.Anchor) -> Option[crdt.Id] {
     match a {
         Before(x) => Some(x),
         After(x) => Some(x),
-        _ => None,
+        crdt.Start | crdt.End => None,
     }
 }
 

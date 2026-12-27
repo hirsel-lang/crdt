@@ -1668,7 +1668,7 @@ fn push_deleted(mut out: List[Edit], base: u64, at: u64, at16: u64, count: u64, 
             Deleted(at: a0, at16: _, count: c0, count16: d0) => if a0 == at {
                 grown = Some((c0, d0))
             },
-            _ => {},
+            Inserted(..) | Marked(..) => {},
         }
     }
     match grown {
@@ -1909,7 +1909,7 @@ pub fn compare(t: Text, a: Anchor, b: Anchor) -> Option[Order] {
                 Equal
             },
         ),
-        _ => None,
+        (None | Some(..), None | Some(..)) => None,
     }
 }
 
@@ -2006,7 +2006,7 @@ fn anchor_id(a: Anchor) -> Option[Id] {
     match a {
         Before(x) => Some(x),
         After(x) => Some(x),
-        _ => None,
+        Start | End => None,
     }
 }
 
@@ -2094,7 +2094,7 @@ fn ask(
                 3u64
             },
         ),
-        _ => return,
+        Start | End => return,
     }
     let Some((r, k)) = find(t, id) else {
         return
@@ -2773,7 +2773,7 @@ fn marks_ok(t: Text) -> bool {
                 list.push(mut from, s)
                 list.push(mut to, e)
             },
-            _ => return false,
+            (None | Some(..), None | Some(..)) => return false,
         }
         if i > 0 && !in_order(t.marks, piece_at(t.marks, i - 1), p) {
             return false
@@ -3354,7 +3354,7 @@ fn rebase_piece(mut t: Text, mut out: List[Op], x: Mark, stamp: u32, from: Ancho
     let mut end = to
     let (s0, e0) = match (point(t, start), point(t, end)) {
         (Some(a), Some(b)) => (a, b),
-        _ => return,
+        (None | Some(..), None | Some(..)) => return,
     }
     let mut s = s0
     let mut e = e0

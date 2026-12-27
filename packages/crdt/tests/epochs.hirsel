@@ -567,7 +567,11 @@ fn script(c: gen.Epochs) -> String {
                 num(mut out, ":deliver", r)
                 num(mut out, "#", q)
             },
-            _ => string.push(mut out, ":step"),
+            trace.Typing(..)
+                | trace.Erasing(..)
+                | trace.Marking(..)
+                | trace.Restamped(..)
+                | trace.Stretched(..) => string.push(mut out, ":step"),
         }
         k += 1
     }
@@ -654,7 +658,7 @@ fn epoch_step(mut st: trace.Run, s: trace.Step) -> Result[(), String] {
                     mut moved,
                     match a {
                         End => hd,
-                        _ => a,
+                        crdt.Start | crdt.Before(..) | crdt.After(..) => a,
                     },
                 )
             }
@@ -670,7 +674,7 @@ fn epoch_step(mut st: trace.Run, s: trace.Step) -> Result[(), String] {
                     mut moved,
                     match a {
                         Start => tl,
-                        _ => a,
+                        crdt.End | crdt.Before(..) | crdt.After(..) => a,
                     },
                 )
             }
@@ -698,7 +702,12 @@ fn epoch_step(mut st: trace.Run, s: trace.Step) -> Result[(), String] {
             on = wide(r)
             trace.step(mut st, s)
         },
-        _ => trace.step(mut st, s),
+        trace.Typing(..)
+            | trace.Erasing(..)
+            | trace.Marking(..)
+            | trace.Restamped(..)
+            | trace.Stretched(..)
+            | trace.Forking(..) => trace.step(mut st, s),
     }
     match st.outcomes[list.len(st.outcomes) - 1] {
         Refused(why) => {
@@ -709,7 +718,7 @@ fn epoch_step(mut st: trace.Run, s: trace.Step) -> Result[(), String] {
             string.push(mut e, "\(on)")
             return Error(e)
         },
-        _ => {},
+        trace.Authored | trace.Applied(..) | trace.Structured | trace.Moved(..) | trace.Torn => {},
     }
     if !crdt.verify(st.texts[on]) {
         return Error("verify refused a text after an epoch step")
@@ -731,7 +740,7 @@ fn refused(s: trace.Step, why: trace.Refusal) -> String {
             Overlap(_) => "Overlap",
             Epoch => "Epoch",
             Range => "Range",
-            _ => "otherwise",
+            trace.Counter | trace.Stamp | trace.Surrogate => "otherwise",
         },
     )
     string.push(
@@ -742,7 +751,12 @@ fn refused(s: trace.Step, why: trace.Refusal) -> String {
             Joining(replica: _, right: _, epoch: _) => ": join",
             Rebasing(replica: _, from: _, ops: _) => ": rebase",
             Delivery(replica: _, op: _) => ": delivery",
-            _ => ": step",
+            trace.Typing(..)
+                | trace.Erasing(..)
+                | trace.Marking(..)
+                | trace.Restamped(..)
+                | trace.Stretched(..)
+                | trace.Forking(..) => ": step",
         },
     )
     out
@@ -1188,7 +1202,13 @@ fn kept(c: gen.Dropped) -> Result[(), String] {
         if k > c.from {
             match st.outcomes[list.len(st.outcomes) - 1] {
                 Applied(_) => {},
-                _ => return Error("a fresh copy of the confirmed text refused a rebased operation"),
+                trace.Authored
+                    | trace.Refused(..)
+                    | trace.Structured
+                    | trace.Moved(..)
+                    | trace.Torn => return Error(
+                    "a fresh copy of the confirmed text refused a rebased operation",
+                ),
             }
         }
         k += 1
@@ -1274,7 +1294,11 @@ fn text_typed_at_a_junction_reads_the_marks_it_would_without_the_split_and_join(
                 Refused(
                     _,
                 ) => return Error(seeded(seed, "(f) the split, join or typing was refused")),
-                _ => {},
+                trace.Authored
+                    | trace.Applied(..)
+                    | trace.Structured
+                    | trace.Moved(..)
+                    | trace.Torn => {},
             }
             k += 1
         }

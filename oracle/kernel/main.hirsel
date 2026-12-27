@@ -80,7 +80,11 @@ fn run(take src: String) -> String {
             Refused(_) => {
                 refused = Some(k)
             },
-            _ => {},
+            laws.trace.Authored
+                | laws.trace.Applied(..)
+                | laws.trace.Structured
+                | laws.trace.Moved(..)
+                | laws.trace.Torn => {},
         }
         k += 1
     }
@@ -213,7 +217,7 @@ fn dead_left(tr: laws.trace.Trace, got: laws.trace.Replay) -> Option[bool] {
                     }
                 }
             },
-            _ => {},
+            Insert(..) | Mark(..) => {},
         }
         k += 1
     }
@@ -233,7 +237,11 @@ fn dead_left(tr: laws.trace.Trace, got: laws.trace.Replay) -> Option[bool] {
     while i < list.len(tr.steps) && i < list.len(got.outcomes) {
         let authored = match got.outcomes[i] {
             Authored => true,
-            _ => false,
+            laws.trace.Applied(..)
+                | laws.trace.Refused(..)
+                | laws.trace.Structured
+                | laws.trace.Moved(..)
+                | laws.trace.Torn => false,
         }
         let author: Option[u32] = match tr.steps[i] {
             Delivery(replica: r, op: d) => {
@@ -245,7 +253,13 @@ fn dead_left(tr: laws.trace.Trace, got: laws.trace.Replay) -> Option[bool] {
             Typing(replica: r, at: _, text: _) => Some(r),
             Erasing(replica: r, at: _, count: _) => Some(r),
             Marking(replica: r, from: _, to: _, key: _, value: _, expand: _) => Some(r),
-            _ => None,
+            laws.trace.Restamped(..)
+                | laws.trace.Stretched(..)
+                | laws.trace.Forking(..)
+                | laws.trace.Compacting(..)
+                | laws.trace.Splitting(..)
+                | laws.trace.Joining(..)
+                | laws.trace.Rebasing(..) => None,
         }
         match author {
             Some(r) => {
@@ -263,7 +277,7 @@ fn dead_left(tr: laws.trace.Trace, got: laws.trace.Replay) -> Option[bool] {
                             },
                             None => {},
                         },
-                        _ => {},
+                        Delete(..) | Mark(..) => {},
                     }
                     held[row + op] = 1
                     op += 1
@@ -344,7 +358,14 @@ fn timed(clock: Clock, take src: String) -> String waits {
                 op: k,
             ) => a + 1 == job.replicas
                 || result.is_ok(crdt.apply(mut texts[wide(a)], mut edits, log[wide(k)])),
-            _ => false,
+            laws.trace.Marking(..)
+                | laws.trace.Restamped(..)
+                | laws.trace.Stretched(..)
+                | laws.trace.Forking(..)
+                | laws.trace.Compacting(..)
+                | laws.trace.Splitting(..)
+                | laws.trace.Joining(..)
+                | laws.trace.Rebasing(..) => false,
         }
         if !ok {
             return refusal(job.name, "a timed step was refused")
@@ -454,7 +475,7 @@ fn faulty_network(
     while k < n {
         match log[k] {
             Insert(x) => list.push(mut inserts, (packed(x.id.site, x.id.counter), k)),
-            _ => {},
+            Delete(..) | Mark(..) => {},
         }
         let delay = if std.rand.below(mut g, 16) == 0 {
             512 + std.rand.below(mut g, 4096)
@@ -510,7 +531,7 @@ fn faulty_network(
                             }
                             ahead = list.new()
                         },
-                        _ => {},
+                        Insert(..) | Delete(..) => {},
                     }
                 },
                 Error(Missing(id)) => {
@@ -525,7 +546,9 @@ fn faulty_network(
                     late += 1
                     list.push(mut ahead, op)
                 },
-                Error(_) => return Error("op \(op) was refused as stale or malformed"),
+                Error(
+                    crdt.Stale(..) | crdt.Malformed,
+                ) => return Error("op \(op) was refused as stale or malformed"),
             }
         }
     }
