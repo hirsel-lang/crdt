@@ -5050,10 +5050,27 @@ fn divide_leaf(mut t: Text, p: u64, cut: u64) -> u64 {
 
 // Puts an empty leaf at position p.
 fn open_leaf(mut t: Text, p: u64) {
-    let h: u32 = int.narrow(list.len(t.counts))
+    let n = list.len(t.order)
+    let h: u32 = int.narrow(n)
     list.fill(mut t.runs, LEAF * RUN, 0)
     list.push(mut t.counts, 0)
     list.push(mut t.texts, list.new())
+    if p == n {
+        list.push(mut t.places, int.narrow(p))
+        list.push(mut t.order, h)
+        list.push(mut t.weights, 0)
+        if n % BLOCK == 0 {
+            let mut i = list.len(t.sums)
+            let from = i & (i + 1)
+            let mut sum: u64 = 0
+            while i > from {
+                sum += t.sums[i - 1]
+                i &= i - 1
+            }
+            list.push(mut t.sums, sum)
+        }
+        return
+    }
     list.push(mut t.places, 0)
     put_at(mut t.order, p, h)
     let mut q = p
@@ -5082,6 +5099,18 @@ fn open_leaf(mut t: Text, p: u64) {
         b += 1
     }
     let _ = roll(mut t.sums)
+}
+
+fn unroll(mut sums: List[u64]) {
+    let n = list.len(sums)
+    let mut i = n
+    while i > 0 {
+        let up = i + (i & int.wrapping_neg(i))
+        if up <= n {
+            let _ = list.set(mut sums, up - 1, sums[up - 1] - sums[i - 1])
+        }
+        i -= 1
+    }
 }
 
 fn put_at[T: plain](mut xs: List[T], i: u64, x: T) {
@@ -5130,8 +5159,6 @@ fn total_up(mut t: Text) -> u64 {
     }
     roll(mut t.sums)
 }
-
-// Turns plain weights into the tree and returns their total; `unroll` is the inverse.
 fn roll(mut sums: List[u64]) -> u64 {
     let n = list.len(sums)
     let mut total: u64 = 0
@@ -5146,18 +5173,6 @@ fn roll(mut sums: List[u64]) -> u64 {
         i += 1
     }
     total
-}
-
-fn unroll(mut sums: List[u64]) {
-    let n = list.len(sums)
-    let mut i = n
-    while i > 0 {
-        let up = i + (i & int.wrapping_neg(i))
-        if up <= n {
-            let _ = list.set(mut sums, up - 1, sums[up - 1] - sums[i - 1])
-        }
-        i -= 1
-    }
 }
 
 // The weight of the leaves before position p.
