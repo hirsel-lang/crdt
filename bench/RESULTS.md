@@ -437,8 +437,8 @@ Loro's state without history drops them and refuses such edits. After `compact`,
 
 Deflate is now most of what is left of a save. No smaller layout came for free. The number columns gain nothing
 from matches: with zlib, Huffman codes alone make `lengths` 3 to 19% smaller than level 3 in all six texts, and
-`counters` the same size to 5% larger. `std.flate` has no such mode, and its compact encoder makes `tokens`,
-`lengths` and `counters` larger. Text at level 4 is 1.8% smaller in `rustcode`, for 29% more time on the text.
+`counters` the same size to 5% larger. `lengths` therefore goes through `std.flate.huffman_only()`: over the six
+texts 37,892 bytes became 35,301, for 70% fewer instructions on that column. The tables above are from before. Text at level 4 is 1.8% smaller in `rustcode`, for 29% more time on the text.
 
 ### Where a load spends its time
 

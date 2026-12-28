@@ -273,18 +273,25 @@ pub fn save(t: Text, mut out: Bytes, pack: Pack) {
         next = widen(s) + 1
     }
     // A deeper search takes more time than its few bytes are worth (bench/RESULTS.md).
+    let quick = option.unwrap(std.flate.checked_level(3))
     let mut deflater = match pack {
         Plain => None,
-        Deflate => Some(std.flate.encoder(Raw, option.unwrap(std.flate.checked_level(3)))),
+        Deflate => Some(std.flate.encoder(Raw, quick)),
     }
-    put_block(mut out, mut deflater, c.tokens, 3)
-    put_block(mut out, mut deflater, c.lengths, 3)
-    put_block(mut out, mut deflater, c.owners, 3)
-    put_block(mut out, mut deflater, c.counters, 3)
-    put_block(mut out, mut deflater, c.lefts, 3)
-    put_block(mut out, mut deflater, rights, 3)
-    put_block(mut out, mut deflater, flat_text(t), 3)
-    put_block(mut out, mut deflater, saved_marks(t, sites), 6)
+    put_block(mut out, mut deflater, c.tokens, quick)
+    // Lengths are small numbers that seldom repeat in a row: short codes beat matches.
+    put_block(mut out, mut deflater, c.lengths, std.flate.huffman_only())
+    put_block(mut out, mut deflater, c.owners, quick)
+    put_block(mut out, mut deflater, c.counters, quick)
+    put_block(mut out, mut deflater, c.lefts, quick)
+    put_block(mut out, mut deflater, rights, quick)
+    put_block(mut out, mut deflater, flat_text(t), quick)
+    put_block(
+        mut out,
+        mut deflater,
+        saved_marks(t, sites),
+        option.unwrap(std.flate.checked_level(6)),
+    )
     let sum = std.crc32.hash(list.slice(out, start, list.len(out)))
     list.put_word_le(mut out, sum)
 }
@@ -1128,10 +1135,15 @@ fn take_bytes(b: Bytes, mut at: u64) -> Result[Bytes, LoadError] {
 
 // A block is twice its length, plus one when deflated, then the deflated length if it is, then
 // its bytes. A block that deflate does not shrink is stored as it is, as any of up to 4 bytes is.
-fn put_block(mut out: Bytes, mut deflater: Option[std.flate.Encoder], b: Bytes, level: u8) {
+fn put_block(
+    mut out: Bytes,
+    mut deflater: Option[std.flate.Encoder],
+    b: Bytes,
+    level: std.flate.Level,
+) {
     let n = list.len(b)
     if let Some(mut e) = deflater && n > 4 {
-        std.flate.reset(mut e, Raw, option.unwrap(std.flate.checked_level(level)))
+        std.flate.reset(mut e, Raw, level)
         let mut small: Bytes = list.with_capacity(n)
         let mut at: u64 = 0
         while at < n {

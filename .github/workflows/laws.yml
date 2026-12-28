@@ -16,8 +16,8 @@ jobs:
   laws:
     uses: hirsel-lang/.github/.github/workflows/package-laws.yml@2539bbe784d09a2adb3938eebacefaf711d8a0f7
     with:
-      seed: bootstrap-58019dfa
-      seed-sha256: 57c1cc629cdcaf8cb7afcf2c9d92f0f6905f33e3d1feff682e928c16ae15750b
+      seed: bootstrap-06efdfa8
+      seed-sha256: 54de663e83a3da9653875764a8c0a6f3f2a17661b27c57430b8de356114b740a
       paths: |-
         packages/crdt
         packages/crdt/tests
@@ -85,8 +85,8 @@ jobs:
           persist-credentials: false
       - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@2539bbe784d09a2adb3938eebacefaf711d8a0f7
         with:
-          seed: bootstrap-58019dfa
-          sha256: 57c1cc629cdcaf8cb7afcf2c9d92f0f6905f33e3d1feff682e928c16ae15750b
+          seed: bootstrap-06efdfa8
+          sha256: 54de663e83a3da9653875764a8c0a6f3f2a17661b27c57430b8de356114b740a
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -114,8 +114,8 @@ jobs:
           persist-credentials: false
       - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@2539bbe784d09a2adb3938eebacefaf711d8a0f7
         with:
-          seed: bootstrap-58019dfa
-          sha256: 57c1cc629cdcaf8cb7afcf2c9d92f0f6905f33e3d1feff682e928c16ae15750b
+          seed: bootstrap-06efdfa8
+          sha256: 54de663e83a3da9653875764a8c0a6f3f2a17661b27c57430b8de356114b740a
       - uses: actions/cache@v4
         with:
           path: |
@@ -173,13 +173,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: hirsel-lang/testing
-          ref: 01623f763fbc132beea6a807c351153bb344147f
+          ref: f0a92eadf2a96d309d30ddfdfb11a39955874bc4
           path: ci-testing
           persist-credentials: false
       - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@2539bbe784d09a2adb3938eebacefaf711d8a0f7
         with:
-          seed: bootstrap-58019dfa
-          sha256: 57c1cc629cdcaf8cb7afcf2c9d92f0f6905f33e3d1feff682e928c16ae15750b
+          seed: bootstrap-06efdfa8
+          sha256: 54de663e83a3da9653875764a8c0a6f3f2a17661b27c57430b8de356114b740a
       - name: Run the packed consumer and check its authority
         run: |
           cp -r source/examples/consumer consumer
