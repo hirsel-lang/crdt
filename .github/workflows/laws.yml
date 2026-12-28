@@ -128,7 +128,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/traces"
           hirsel run tools/fetch_traces --frozen \
-            --grant 'Net=Resolve raw.githubusercontent.com;Connect 0.0.0.0/0 443-443 public;Connect 2000::/3 443-443 public;Tls raw.githubusercontent.com 443-443 System' \
+            --grant 'Net=Resolve raw.githubusercontent.com;Connect 0.0.0.0/0 443-443 except non-global;Connect 2000::/3 443-443 except non-global;Tls raw.githubusercontent.com 443-443 System' \
             --grant Clock --grant Tasks --grant Stderr \
             --dir oracle --dir "$RUNNER_TEMP/traces"
       - name: Replay every trace through Loro and write the kernel jobs

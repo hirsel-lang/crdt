@@ -22,7 +22,7 @@ ln -sf "$(command -v node)" "$work/node"
 npm ci --prefix bench/peers --ignore-scripts --no-audit --no-fund
 grep -E ' (sequential_traces/(automerge-paper|seph-blog1|sveltecomponent|rustcode)|concurrent_traces/(clownschool|friendsforever))\.json\.gz$' oracle/traces.txt > "$work/oracle/traces.txt"
 "$HIRSEL" run tools/fetch_traces --frozen \
-  --grant 'Net=Resolve raw.githubusercontent.com;Connect 0.0.0.0/0 443-443 public;Connect 2000::/3 443-443 public;Tls raw.githubusercontent.com 443-443 System' \
+  --grant 'Net=Resolve raw.githubusercontent.com;Connect 0.0.0.0/0 443-443 except non-global;Connect 2000::/3 443-443 except non-global;Tls raw.githubusercontent.com 443-443 System' \
   --grant Clock --grant Tasks --grant Stderr --dir "$work/oracle" --dir "$work/traces"
 node bench/traces.mjs "$work/traces/josephg/editing-traces" "$work/traces.txt"
 sha=$(git rev-parse HEAD)

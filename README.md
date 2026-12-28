@@ -851,7 +851,7 @@ node tools/parity.mjs sdk vectors.jsonl
 
 mkdir -p traces
 hirsel run tools/fetch_traces --frozen \
-  --grant 'Net=Resolve raw.githubusercontent.com;Connect 0.0.0.0/0 443-443 public;Connect 2000::/3 443-443 public;Tls raw.githubusercontent.com 443-443 System' \
+  --grant 'Net=Resolve raw.githubusercontent.com;Connect 0.0.0.0/0 443-443 except non-global;Connect 2000::/3 443-443 except non-global;Tls raw.githubusercontent.com 443-443 System' \
   --grant Clock --grant Tasks --grant Stderr --dir oracle --dir traces
 cargo build --release --locked --manifest-path oracle/Cargo.toml
 oracle/target/release/crdt-oracle prepare traces work
