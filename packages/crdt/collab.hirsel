@@ -218,8 +218,12 @@ pub fn rich_apply(
         },
         Insert(_) | Delete(_) => {
             apply(mut next, mut edits, op) ?=> |e| Apply(e)
-            let n = len(next)
-            project(next, order.min(p.from, n), order.min(p.to, n), p.limit) ?=> |e| Project(e)
+            if after(edits, p.to) {
+                clone(p)
+            } else {
+                let n = len(next)
+                project(next, order.min(p.from, n), order.min(p.to, n), p.limit) ?=> |e| Project(e)
+            }
         },
     }
     for e in edits {
@@ -265,6 +269,21 @@ pub fn rich_apply(
     t = next
     p = fresh
     Ok(())
+}
+
+// Whether every text edit stands at or after `at`, so that nothing before it changed.
+fn after(edits: List[Edit], at: u64) -> bool {
+    for e in edits {
+        let from = match e {
+            Inserted(at: x, at16: _, text: _) => x,
+            Deleted(at: x, at16: _, count: _, count16: _) => x,
+            Marked(..) => 0,
+        }
+        if from < at {
+            return false
+        }
+    }
+    true
 }
 
 fn style(mut out: List[RichEdit], from: u64, to: u64, key: String, take value: Option[Bytes]) {
