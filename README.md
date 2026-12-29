@@ -799,6 +799,9 @@ in `from` (seed 125; without the check of the submitted stamps, a wrong value at
   index. It must also verify again after local edits and `compact`. And a client whose pending
   mark the genuine text holds all but the end of rebases onto it: that must not fault, and the
   text must accept every result.
+- Saves whose elements are known in advance: run lengths and counters on both sides of each size
+  at which they take one more byte, and 600 settled runs, which outgrow the trail's first places.
+  A reader of the laws' own must find every element, not only `load`.
 
 Every other law also goes through the saved form: after every third step of a trace, or about 500
 times over a long one, one replica goes on from its save, `Plain` and `Deflate` in turn, and the models read each replica's elements

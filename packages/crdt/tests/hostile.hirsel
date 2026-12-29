@@ -502,3 +502,109 @@ fn round_trip_a_run_split_by_one_that_skips_its_right_origin() -> Result[(), Str
     }
     Ok(())
 }
+
+// Checks that the save of `t` has the elements of site 1 whose counters are in `want`, as a reader
+// that shares no code with `load` finds them, and that `load` gives back a text with that save.
+fn saves_as(t: crdt.Text, want: List[(u64, bool)]) -> Result[(), String] {
+    let got = trace.elements(t)
+    if list.len(got) != list.len(want) {
+        return Error("the save has \(list.len(got)) elements, not \(list.len(want))")
+    }
+    for i in 0u64 .. list.len(want) {
+        let (counter, dead) = want[i]
+        if got[i].site != 1 || int.widen(got[i].counter) != counter || got[i].dead != dead {
+            return Error("element \(i) was saved as counter \(got[i].counter)")
+        }
+    }
+    let saved = trace.saved(t)
+    let restored = crdt.load(saved, ROOM) ?=> |_| "load refused a genuine save"
+    if !crdt.verify(restored) || trace.saved(restored) != saved {
+        return Error("a loaded text saves differently")
+    }
+    Ok(())
+}
+
+// A length takes a second byte from 128 on, and a counter from 64 past the last run's end, or
+// before it, and a third from 8,192. A run that resumes another writes no counter, long or not.
+@test
+fn a_save_of_one_author_keeps_long_runs_and_far_counters() -> Result[(), String] {
+    let mut t = crdt.new(0)
+    let mut edits: List[crdt.Edit] = list.new()
+    let mut want: List[(u64, bool)] = list.new()
+    // How far each run begins after the end of the one before, and its length.
+    let ahead: List[
+        (u64, u64),
+    ] = [
+        (0, 1),
+        (63, 127),
+        (64, 128),
+        (8191, 255),
+        (8192, 256),
+        (16384, 300),
+        (1 << 20, 16383),
+        (1 << 31, 16384),
+        (5, 2),
+    ]
+    let mut rows: List[(u64, u64)] = list.new()
+    let mut end: u64 = 0
+    for (gap, n) in ahead {
+        list.push(mut rows, (end + gap, n))
+        end += gap + n
+    }
+    // And back, into the gaps.
+    list.append(mut rows, [(1 << 20, 3), ((1 << 20) - 64, 1), (9000, 130), (8000, 1), (70000, 1)])
+    let mut last: Option[crdt.Id] = None
+    for (counter, n) in rows {
+        let mut text = string.new()
+        string.push_fill(mut text, 'x', n)
+        let id = crdt.Id(site: 1, counter: int.narrow(counter))
+        let op = crdt.Insert(epoch: 0, id, left: take last, right: None, text: take text)
+        crdt.apply(mut t, mut edits, Insert(take op)) ?=> |_| "insert at \(counter)"
+        for i in 0u64 .. n {
+            list.push(mut want, (counter + i, false))
+        }
+        last = Some(crdt.Id(site: 1, counter: int.narrow(counter + n - 1)))
+    }
+    saves_as(t, want)?
+    // The longest number, alone.
+    let mut one = crdt.new(0)
+    let id = crdt.Id(site: 1, counter: 1 << 31)
+    let op = crdt.Insert(epoch: 0, id, left: None, right: None, text: "x")
+    crdt.apply(mut one, mut edits, Insert(take op)) ?=> |_| "insert alone"
+    saves_as(one, [(1 << 31, false)])?
+    // Splits the run of 256 in two, of which the second resumes the first.
+    let mut a = crdt.Author(site: 1, counter: 500000)
+    let mut ops: List[crdt.Op] = list.new()
+    let at: u64 = 1 + 127 + 128 + 255 + 100
+    crdt.insert(mut t, mut a, mut ops, at, "y") ?=> |_| "split a run"
+    list.insert(mut want, at, (500000, false))
+    saves_as(t, want)
+}
+
+// Every settled run joins the trail and drops none, so the trail outgrows its first places. Each
+// resumes the one before, and what is typed after them resumes none.
+@test
+fn a_save_keeps_many_settled_runs_and_what_is_typed_after_them() -> Result[(), String] {
+    let mut t = crdt.new(0)
+    let mut a = crdt.Author(site: 1, counter: 0)
+    let mut ops: List[crdt.Op] = list.new()
+    let mut text = string.new()
+    string.push_fill(mut text, 'x', 600)
+    crdt.insert(mut t, mut a, mut ops, 0, text) ?=> |_| "insert"
+    crdt.compact(mut t, 1) ?=> |_| "compact"
+    let mut want: List[(u64, bool)] = list.new()
+    for i in 0u64 .. 600 {
+        list.push(mut want, (i, i % 2 == 0))
+    }
+    for i in 0u64 .. 300 {
+        crdt.delete(mut t, mut ops, i, 1) ?=> |_| "delete"
+    }
+    saves_as(t, want)?
+    let columns = option.unwrap(trace.parts(trace.saved(t)))
+    if list.len(columns.blocks[3]) != 1 {
+        return Error("a settled run that resumes the one before wrote its counter")
+    }
+    crdt.insert(mut t, mut a, mut ops, 300, "yz") ?=> |_| "type at the end"
+    list.append(mut want, [(600, false), (601, false)])
+    saves_as(t, want)
+}

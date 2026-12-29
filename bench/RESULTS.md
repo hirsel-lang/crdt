@@ -459,6 +459,23 @@ In Wasm nothing is gained: over 300 interleaved pairs a trace in Node 25.2.1, se
 and the first 9 at 0.97 to 1.05. About 30% of a plain save there is its CRC-32, which the compiler computes a byte
 at a time.
 
+What was left was the rare cases. A long hop, a trail that must grow and a number over 14 bits each sat inside
+the loop over the runs, and a call there makes the compiler keep every value of the loop in memory. Each of
+the three passes over the runs is now a loop without calls that does only the common case and stops at the first
+run that needs more; the pass handles that run and starts the loop again. A trail begins with 64 places, and the
+absent origin is an entry of it, so neither an empty trail nor an absent origin needs a branch. Every save is byte
+for byte what it was, in these traces and in every save the laws make. Plain saves on a P-core of a shared
+i9-13900, medians of 7 interleaved pairs:
+
+| Trace | Cycles, now / before | Instructions | Branch misses, thousands, before | Now |
+|---|---:|---:|---:|---:|
+| sequential/automerge-paper | 0.82 | 0.91 | 15.3 | 5.8 |
+| sequential/seph-blog1 | 0.78 | 0.91 | 26.8 | 7.9 |
+| sequential/rustcode | 0.82 | 0.92 | 16.2 | 6.5 |
+| sequential/sveltecomponent | 0.84 | 0.91 | 4.0 | 0.8 |
+
+Wasm gains nothing here either: 0.99 to 1.03 in Node 25.2.1, over 300 interleaved pairs of 4 saves a trace.
+
 ### Where a load spends its time
 
 A native load of `rustcode` took 16.0 million instructions, about 1,280 a run. Reading the columns into run
