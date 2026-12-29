@@ -68,16 +68,18 @@ pub type Replica: send {
     undo: List[UndoStep]
 }
 
-type UndoDelete: send {
-    text: String,
-    left: Option[Id],
-    right: Option[Id],
-    ids: List[IdSpan]
+const UNDO_SCALARS: u64 = 65536
+
+type Removed: send {
+    id: Id,
+    ch: char,
+    place: Anchor
 }
 
 type UndoStep: send {
+    batch: u64,
     inserts: List[IdSpan],
-    deletes: List[UndoDelete]
+    removed: List[Removed]
 }
 
 pub fn new_replica(site: u32, at_epoch: u64) -> Replica {
@@ -316,46 +318,47 @@ pub fn local_insert(mut r: Replica, at: u64, text: String) -> Result[u64, Replic
                 Delete(_) | Mark(_) => {},
             }
             push_pending(mut r, id, take ops)
-            push_undo(mut r, UndoStep(inserts: take inserted, deletes: list.new()))
+            push_undo(mut r, UndoStep(batch: id, inserts: take inserted, removed: list.new()))
             Ok(id)
         },
     }
 }
 
 pub fn local_delete(mut r: Replica, at: u64, count: u64) -> Result[u64, ReplicaError] {
-    let mut removed = string.new()
-    if !read(r.optimistic, mut removed, at, at + count) {
+    let n = len(r.optimistic)
+    if at > n || count > n - at {
         return Error(Edit(Range))
     }
-    let mut before_ids: List[IdSpan] = list.new()
-    if !ids(r.optimistic, mut before_ids, at, at + count) {
+    if count == 0 {
+        return Ok(0)
+    }
+    let mut text = string.new()
+    if count <= UNDO_SCALARS && !read(r.optimistic, mut text, at, at + count) {
         return Error(Edit(Range))
     }
-    let left = anchor(r.optimistic, at, After)
-    let right = anchor(r.optimistic, at + count, Before)
     let mut ops: List[Op] = list.new()
-    match delete(mut r.optimistic, mut ops, at, count) {
-        Error(e) => Error(Edit(e)),
-        Ok(()) => {
-            if list.len(ops) == 0 {
-                return Ok(0)
+    delete(mut r.optimistic, mut ops, at, count) ?=> |e| Edit(e)
+    let id = fresh_batch(mut r)
+    if count > UNDO_SCALARS {
+        r.undo = list.new()
+    } else {
+        let mut removed: List[Removed] = list.with_capacity(count)
+        let mut off: u64 = 0
+        if let Delete(d) = ops[0] {
+            for span in d.spans {
+                let first = widen(span.id.counter)
+                for i in 0u64 .. widen(span.count) {
+                    let x = make_id(span.id.site, first + i)
+                    let (ch, end) = option.unwrap(string.next_scalar(text, off))
+                    list.push(mut removed, Removed(id: x, ch, place: Before(x)))
+                    off = end
+                }
             }
-            let id = fresh_batch(mut r)
-            let mut inverse: List[UndoDelete] = list.new()
-            list.push(
-                mut inverse,
-                UndoDelete(
-                    text: take removed,
-                    left: left_id(left),
-                    right: right_id(right),
-                    ids: take before_ids,
-                ),
-            )
-            push_pending(mut r, id, take ops)
-            push_undo(mut r, UndoStep(inserts: list.new(), deletes: take inverse))
-            Ok(id)
-        },
+        }
+        push_undo(mut r, UndoStep(batch: id, inserts: list.new(), removed))
     }
+    push_pending(mut r, id, take ops)
+    Ok(id)
 }
 
 pub fn local_mark(
@@ -424,6 +427,7 @@ pub fn reject(mut r: Replica, id: u64, reason: ApplyError) -> Result[(), Replica
     match reason {
         Stale(_) | Missing(_) | Ahead(_) => insert_batch_ordered(mut r.pending, take batch),
         Malformed => {
+            forget_batch(mut r.undo, batch)
             list.push(mut r.rejected, take batch)
             r.loss = true
         },
@@ -461,8 +465,16 @@ pub fn replica_compact(mut r: Replica, at_epoch: u64) -> Result[(), ReplicaError
             }
         }
     }
+    let mut history = clone(r.undo)
+    for i in 0u64 .. list.len(history) {
+        for j in 0u64 .. list.len(history[i].removed) {
+            let at = history[i].removed[j].place
+            history[i].removed[j].place = reanchor(carried, at)
+        }
+    }
     compact(mut carried, at_epoch) ?=> |e| Structure(e)
     compact(mut r.confirmed, at_epoch) ?=> |e| Structure(e)
+    r.undo = history
     let base = clone(r.confirmed)
     move_batches(mut r, take base, carried)
     Ok(())
@@ -487,6 +499,7 @@ fn move_batches(mut r: Replica, take base: Text, from: Text) {
         rebase_at(mut next, mut ops, from, b.ops, clock)
         if list.is_empty(ops) {
             list.push(mut r.gaps, Gap(batch: b.id, epoch: next.epoch))
+            forget_batch(mut r.undo, b)
             list.push(mut r.rejected, clone(b))
         } else {
             list.push(mut pending, Batch(id: b.id, ops))
@@ -517,6 +530,11 @@ pub fn receive(mut r: Replica, ops: List[Op]) -> Result[(), ReplicaError] {
     deliver(mut next, ops) ?=> |e| Apply(e)
     let mut visible = clone(r.optimistic)
     deliver(mut visible, ops) ?=> |e| Apply(e)
+    for op in ops {
+        if let Delete(d) = op {
+            exclude_removed(mut r.undo, d.spans)
+        }
+    }
     r.confirmed = next
     r.optimistic = visible
     Ok(())
@@ -539,59 +557,166 @@ pub fn replace_confirmed(mut r: Replica, take t: Text) -> Result[(), ReplicaErro
             j += 1
         }
     }
+    for step in r.undo {
+        for entry in step.removed {
+            if resolve(visible, entry.place) == None {
+                return Error(ReplayGap(step.batch))
+            }
+            if let Live(_) = locate(r.confirmed, entry.id) {
+                if let Dead(_) = locate(t, entry.id) {
+                    return Error(ReplayGap(step.batch))
+                }
+            }
+        }
+    }
     r.confirmed = take t
     r.optimistic = visible
     Ok(())
 }
 
-// Undo is a new local batch.  Inserted IDs are deleted directly, so a peer insert
-// that chose one of those IDs as an origin survives.  Deleted text is reinserted at
-// its saved stable origins, never by restoring an old whole-document snapshot.
 pub fn undo(mut r: Replica) -> Result[u64, ReplicaError] {
-    let Some(step) = list.pop(mut r.undo) else {
+    if r.loss {
+        return Error(InFlight)
+    }
+    let n = list.len(r.undo)
+    if n == 0 {
         return Error(UndoEmpty)
     }
+    let step = view r.undo[n - 1]
     let mut ops: List[Op] = list.new()
-    if list.len(step.inserts) > 0 {
+    if !list.is_empty(step.inserts) {
         let mut spans: List[IdSpan] = list.new()
-        for s in step.inserts {
-            match locate(r.optimistic, s.id) {
-                Live(_) => list.push(mut spans, s),
-                Dead(_) | Absent => {},
+        for span in step.inserts {
+            let first = widen(span.id.counter)
+            for i in 0u64 .. widen(span.count) {
+                if let Live(_) = locate(r.optimistic, make_id(span.id.site, first + i)) {
+                    push_span(mut spans, span.id.site, first + i, 1)
+                }
             }
         }
-        if list.len(spans) > 0 {
-            list.push(mut ops, Delete(Delete(epoch: epoch(r.optimistic), spans: take spans)))
+        if !list.is_empty(spans) {
+            let inverse: Op = Delete(Delete(epoch: epoch(r.optimistic), spans))
+            let mut edits: List[Edit] = list.new()
+            apply(mut r.optimistic, mut edits, inverse) ?=> |e| Apply(e)
+            list.push(mut ops, take inverse)
         }
+    } else {
+        let mut next = clone(r.optimistic)
+        let mut author = r.author
+        let first = widen(author.counter)
+        let mut i: u64 = 0
+        while i < list.len(step.removed) {
+            let Some(at) = resolve(r.optimistic, step.removed[i].place) else {
+                return Error(ReplayGap(step.batch))
+            }
+            let mut part = string.new()
+            let start = i
+            while i < list.len(step.removed)
+                && resolve(r.optimistic, step.removed[i].place) == Some(at) {
+                string.push_char(mut part, step.removed[i].ch)
+                i += 1
+            }
+            insert(mut next, mut author, mut ops, at + start, part) ?=> |e| Edit(e)
+        }
+        let removed = clone(step.removed)
+        for k in 0u64 .. n - 1 {
+            follow_restored(mut r.undo[k].inserts, removed, author.site, first)
+        }
+        r.author = author
+        r.optimistic = next
     }
-    for d in step.deletes {
-        if string.is_empty(d.text) {
-            continue
-        }
-        let id = r.author.counter
-        let moved = Insert(
-            epoch: epoch(r.optimistic),
-            id: Id(site: r.author.site, counter: id),
-            left: d.left,
-            right: d.right,
-            text: clone(d.text),
-        )
-        let mut edits: List[Edit] = list.new()
-        match apply(mut r.optimistic, mut edits, Insert(clone(moved))) {
-            Error(_) => continue,
-            Ok(()) => {
-                r.author.counter = int.narrow(widen(r.author.counter) + 1)
-                list.push(mut ops, Insert(moved))
-            },
-        }
-    }
-    if list.len(ops) == 0 {
+    let _ = list.pop(mut r.undo)
+    if list.is_empty(ops) {
         return Ok(0)
     }
     let id = fresh_batch(mut r)
-    apply_ops(mut r.optimistic, ops)
     push_pending(mut r, id, take ops)
     Ok(id)
+}
+
+fn contains_scalar(span: IdSpan, x: Id) -> bool {
+    span.id.site == x.site
+        && span.id.counter <= x.counter
+        && widen(x.counter) < widen(span.id.counter) + widen(span.count)
+}
+
+// Restored local text still belongs to the older insertion's undo step.
+fn follow_restored(mut spans: List[IdSpan], removed: List[Removed], site: u32, first: u64) {
+    if list.is_empty(spans) {
+        return
+    }
+    let mut added: List[IdSpan] = list.new()
+    for i in 0u64 .. list.len(removed) {
+        let x = removed[i].id
+        if x.site == site {
+            for j in 0u64 .. list.len(spans) {
+                if contains_scalar(spans[j], x) {
+                    let span = list.remove(mut spans, j)
+                    let lo = widen(span.id.counter)
+                    let hi = lo + widen(span.count)
+                    let c = widen(x.counter)
+                    if c > lo {
+                        push_span(mut spans, site, lo, c - lo)
+                    }
+                    if c + 1 < hi {
+                        push_span(mut spans, site, c + 1, hi - c - 1)
+                    }
+                    push_span(mut added, site, first + i, 1)
+                    break
+                }
+            }
+        }
+    }
+    for a in added {
+        push_span(mut spans, a.id.site, widen(a.id.counter), widen(a.count))
+    }
+}
+
+fn forget_batch(mut history: List[UndoStep], batch: Batch) {
+    for k in 0u64 .. list.len(history) {
+        if history[k].batch == batch.id {
+            let _ = list.remove(mut history, k)
+            break
+        }
+    }
+    for op in batch.ops {
+        if let Insert(x) = op {
+            let count: u32 = int.narrow(measure(string.as_bytes(x.text)).scalars)
+            exclude_removed(mut history, [IdSpan(id: x.id, count)])
+        }
+    }
+}
+
+fn exclude_removed(mut history: List[UndoStep], spans: List[IdSpan]) {
+    let mut k = list.len(history)
+    while k > 0 {
+        k -= 1
+        if list.is_empty(history[k].removed) {
+            continue
+        }
+        let mut kept: u64 = 0
+        for j in 0u64 .. list.len(history[k].removed) {
+            let entry = history[k].removed[j]
+            let mut excluded = false
+            for span in spans {
+                if contains_scalar(span, entry.id) {
+                    excluded = true
+                    break
+                }
+            }
+            if !excluded {
+                if kept != j {
+                    history[k].removed[kept] = entry
+                }
+                kept += 1
+            }
+        }
+        if kept == 0 {
+            let _ = list.remove(mut history, k)
+        } else {
+            list.truncate(mut history[k].removed, kept)
+        }
+    }
 }
 
 fn fresh_batch(mut r: Replica) -> u64 {
@@ -605,24 +730,15 @@ fn push_pending(mut r: Replica, id: u64, take ops: List[Op]) {
 }
 
 fn push_undo(mut r: Replica, take step: UndoStep) {
-    if list.len(r.undo) == 64 {
+    let mut retained = list.len(step.removed)
+    for old in r.undo {
+        retained += list.len(old.removed)
+    }
+    while list.len(r.undo) >= 64 || retained > UNDO_SCALARS {
+        retained -= list.len(r.undo[0].removed)
         let _ = list.remove(mut r.undo, 0)
     }
     list.push(mut r.undo, take step)
-}
-
-fn left_id(a: Option[Anchor]) -> Option[Id] {
-    match a {
-        Some(After(x)) => Some(x),
-        Some(Start) | Some(End) | Some(Before(_)) | None => None,
-    }
-}
-
-fn right_id(a: Option[Anchor]) -> Option[Id] {
-    match a {
-        Some(Before(x)) => Some(x),
-        Some(Start) | Some(End) | Some(After(_)) | None => None,
-    }
 }
 
 fn batch_index(batches: List[Batch], id: u64) -> Option[u64] {
@@ -640,13 +756,6 @@ fn insert_batch_ordered(mut batches: List[Batch], take batch: Batch) {
         at += 1
     }
     list.insert(mut batches, at, take batch)
-}
-
-fn apply_ops(mut t: Text, ops: List[Op]) {
-    let mut edits: List[Edit] = list.new()
-    for op in ops {
-        let _ = apply(mut t, mut edits, op)
-    }
 }
 
 fn same_ops(a: List[Op], b: List[Op]) -> bool {

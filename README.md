@@ -427,7 +427,13 @@ delivery and `replica_compact` for each logged compaction. The coordinator handl
 only. Split and join remain kernel operations. `rebase_pending` and compaction require no
 outstanding flights. Batches with no rebase result remain available in `rejected` and `gaps`.
 
-`undo` is local to the replica and covers text edits. The caller manages mark undo.
+`undo` covers the last 64 local text edits and at most 65,536 deleted scalars across
+those steps. A larger deletion clears history. The caller manages mark undo.
+Undo removes only surviving insertion IDs. It restores deleted text with fresh local IDs
+at the original gaps, following those gaps through logged compactions. A delete delivered
+through `receive` also claims its targets, so undo leaves those scalars deleted. Deletes
+carry no author ID. Use `settle` for a proven local acknowledgement. When a snapshot alone
+would obscure a deleted target, `ReplayGap` asks the caller for the ordered edits.
 
 `project` returns a bounded window of ordinary style ranges with their values. `rich_apply` emits
 text edits and value-bearing style changes, including `StyleChanged(..., None)` for a clear, then

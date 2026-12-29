@@ -236,3 +236,161 @@ fn loss_waits_for_each_flight_before_rebasing_the_original_draft() -> Result[(),
     }
     Ok(())
 }
+
+@test
+fn undo_delete_allocates_the_full_unicode_counter_range() -> Result[(), String] {
+    let mut server = crdt.new(0)
+    let mut peer_author = crdt.Author(site: 18, counter: 0)
+    let mut seed: List[crdt.Op] = list.new()
+    crdt.insert(mut server, mut peer_author, mut seed, 0, "aé🪶b") ?=> |_| "seed"
+    let mut r = crdt.new_replica(19, 0)
+    crdt.receive(mut r, seed) ?=> |_| "receive seed"
+    let _ = crdt.local_delete(mut r, 1, 2) ?=> |_| "delete unicode"
+    let _ = crdt.undo(mut r) ?=> |_| "undo unicode"
+    assert(plain(crdt.optimistic(r)) == "aé🪶b")
+    assert(r.author.counter == 2)
+    let _ = crdt.local_insert(mut r, 4, "!") ?=> |_| "author after restoration"
+    assert(plain(r.optimistic) == "aé🪶b!" && r.author.counter == 3 && crdt.verify(r.optimistic))
+    Ok(())
+}
+
+@test
+fn undo_after_definitive_refusal_does_not_resurrect_the_refused_insert() -> Result[(), String] {
+    let mut r = crdt.new_replica(20, 0)
+    let id = crdt.local_insert(mut r, 0, "refused") ?=> |_| "insert"
+    let mut sent: List[crdt.Op] = list.new()
+    crdt.submit(mut r, mut sent, id) ?=> |_| "submit"
+    crdt.reject(mut r, id, crdt.Malformed) ?=> |_| "refuse"
+    assert(!crdt.can_undo(r))
+    let Error(crdt.UndoEmpty) = crdt.undo(mut r) else {
+        return Error("undo retained refused work")
+    }
+    assert(plain(crdt.optimistic(r)) == "")
+    assert(list.len(crdt.pending(r)) == 0)
+    Ok(())
+}
+
+fn accept(mut r: crdt.Replica, id: u64) -> Result[List[crdt.Op], String] {
+    let mut ops: List[crdt.Op] = list.new()
+    crdt.submit(mut r, mut ops, id) ?=> |_| "submit"
+    crdt.settle(mut r, id, ops) ?=> |_| "accept"
+    Ok(ops)
+}
+
+@test
+fn undo_intersects_the_live_local_ids_after_peer_deletes_and_compaction() -> Result[(), String] {
+    for gap in 0u64 .. 5 {
+        for gone in 0u64 .. 4 {
+            let mut r = crdt.new_replica(10, 4)
+            let id = crdt.local_insert(mut r, 0, "a🪶é中") ?=> |_| "original"
+            let sent = accept(mut r, id)?
+            let mut m = model.new(4)
+            let _ = model.apply(mut m, sent[0]) ?=> |_| "model seed"
+            let y = model.type_text(mut m, 30, 0, gap, "Y")
+            let at = if gap <= gone {
+                gone + 1
+            } else {
+                gone
+            }
+            let d = model.erase(mut m, at, 1)
+            crdt.receive(mut r, [y, d]) ?=> |_| "peer changes"
+            crdt.replica_compact(mut r, 7) ?=> |_| "compact"
+            let inverse = crdt.undo(mut r) ?=> |_| "remove surviving IDs"
+            let ops = accept(mut r, inverse)?
+            let Delete(del) = ops[0] else {
+                return Error("expected inverse delete")
+            }
+            let mut count: u64 = 0
+            for span in del.spans {
+                assert(span.id.site == 10)
+                count += int.widen(span.count)
+            }
+            assert(count == 3)
+            for _ in 0u64 .. 3 {
+                let live = model.live(m)
+                let target = if m.nodes[live[0]].site == 30 {
+                    1u64
+                } else {
+                    0u64
+                }
+                let _ = model.erase(mut m, target, 1)
+            }
+            assert(plain(r.optimistic) == model.content(m) && model.content(m) == "Y")
+            assert(plain(r.confirmed) == "Y" && crdt.verify(r.optimistic))
+        }
+    }
+    Ok(())
+}
+
+@test
+fn undo_restores_only_uncontested_scalars_around_peer_text() -> Result[(), String] {
+    for compact in 0u64 .. 2 {
+        let mut r = crdt.new_replica(9, 3)
+        let mut peer = model.new(3)
+        let seed = model.type_text(mut peer, 30, 0, 0, "aé🪶中z")
+        crdt.receive(mut r, [seed]) ?=> |_| "seed"
+        let id = crdt.local_delete(mut r, 1, 3) ?=> |_| "erase"
+        let y = model.type_text(mut peer, 30, 5, 2, "Y")
+        let d = model.erase(mut peer, 3, 1)
+        crdt.receive(mut r, [y, d]) ?=> |_| "interleaved edits"
+        let _ = accept(mut r, id)?
+        assert(plain(r.confirmed) == "aYz")
+        if compact == 1 {
+            crdt.replica_compact(mut r, 4) ?=> |_| "compact"
+        }
+        let inverse = crdt.undo(mut r) ?=> |_| "restore"
+        assert(plain(r.optimistic) == model.content(peer) && model.content(peer) == "aéY中z")
+        let mut ops: List[crdt.Op] = list.new()
+        crdt.submit(mut r, mut ops, inverse) ?=> |_| "inverse"
+        assert(list.len(ops) == 2)
+        let swapped: List[crdt.Op] = [clone(ops[1]), clone(ops[0])]
+        let Error(crdt.Mismatch(_)) = crdt.settle(mut r, inverse, swapped) else {
+            return Error("reordered ACK")
+        }
+        crdt.settle(mut r, inverse, ops) ?=> |_| "correct order"
+        assert(plain(r.confirmed) == model.content(peer))
+    }
+    Ok(())
+}
+
+@test
+fn refused_delete_and_refused_origins_leave_no_resurrection() -> Result[(), String] {
+    for index in 0u64 .. 2 {
+        let mut r = crdt.new_replica(5, 2)
+        let orig = crdt.local_insert(mut r, 0, "abc") ?=> |_| "insert"
+        let del = crdt.local_delete(mut r, 0, 2) ?=> |_| "delete"
+        let mut ops: List[crdt.Op] = list.new()
+        if index == 0 {
+            crdt.submit(mut r, mut ops, orig) ?=> |_| "flight"
+            crdt.refuse(mut r, orig) ?=> |_| "lose origin"
+            assert(!crdt.can_undo(r) && plain(r.optimistic) == "" && list.is_empty(r.pending))
+        } else {
+            let _ = accept(mut r, orig)?
+            crdt.submit(mut r, mut ops, del) ?=> |_| "flight"
+            crdt.refuse(mut r, del) ?=> |_| "lose delete"
+            assert(plain(r.optimistic) == "abc")
+            let _ = crdt.undo(mut r) ?=> |_| "undo original"
+            assert(plain(r.optimistic) == "" && !crdt.can_undo(r))
+        }
+    }
+    Ok(())
+}
+
+@test
+fn undo_failure_keeps_history_and_restoration_tracks_the_original_author() -> Result[(), String] {
+    let mut r = crdt.new_replica(9, 0)
+    let _ = crdt.local_insert(mut r, 0, "aé🪶b") ?=> |_| "insert"
+    let _ = crdt.local_delete(mut r, 1, 2) ?=> |_| "delete"
+    r.author.counter = 0xffff_fffe
+    let Error(crdt.Edit(crdt.Counter)) = crdt.undo(mut r) else {
+        return Error("counter overflow")
+    }
+    assert(crdt.can_undo(r) && plain(r.optimistic) == "ab" && list.len(r.pending) == 2)
+    assert(r.author.counter == 0xffff_fffe)
+    r.author.counter = 4
+    let _ = crdt.undo(mut r) ?=> |_| "restore"
+    assert(plain(r.optimistic) == "aé🪶b" && r.author.counter == 6)
+    let _ = crdt.undo(mut r) ?=> |_| "undo restored insertion"
+    assert(plain(r.optimistic) == "" && crdt.verify(r.optimistic))
+    Ok(())
+}
