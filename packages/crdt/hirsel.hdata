@@ -4,6 +4,6 @@ pkg_v1.Package(
     min_hirsel: "0.4.4",
     description: Some("A Fugue text CRDT kernel over flat little-endian columns."),
     charge: ChargeV1,
-    sources: [("crdt.hirsel", "crdt")],
+    sources: [("crdt.hirsel", "crdt"), ("collab.hirsel", "crdt")],
     dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
 )

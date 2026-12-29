@@ -1396,3 +1396,89 @@ fn text_typed_at_a_compacted_junction_is_outside_a_cut_piece_whose_partner_was_s
     list.push(mut s, Typing(replica: 0, at: 1, text: "Z"))
     fixed(take s, 1, 0, "aZbc[0,1)link[2,4)b")
 }
+
+fn epoch_plain(t: crdt.Text) -> String {
+    let mut out = string.new()
+    if !crdt.read(t, mut out, 0, crdt.len(t)) {
+        fail("read refused")
+    }
+    out
+}
+
+@test
+fn replica_lost_reply_keeps_pending_and_refuses_epoch_rewrite() -> Result[(), String] {
+    let mut r = crdt.new_replica(31, 4)
+    let id = crdt.local_insert(mut r, 0, "é🪶") ?=> |_| "insert"
+    let mut sent: List[crdt.Op] = list.new()
+    crdt.submit(mut r, mut sent, id) ?=> |_| "submit"
+    let Error(crdt.Lost(x)) = crdt.lost(r, id) else {
+        return Error("lost reply not reported")
+    }
+    assert(x == id && list.len(crdt.in_flight(r)) == 1)
+    let Error(crdt.InFlight) = crdt.replica_compact(mut r, 5) else {
+        return Error("epoch rewrote an unresolved retry")
+    }
+    assert(epoch_plain(crdt.optimistic(r)) == "é🪶")
+    Ok(())
+}
+
+@test
+fn replica_undo_preserves_peer_insert_against_the_independent_model() -> Result[(), String] {
+    let mut a = crdt.new_replica(41, 0)
+    let mut b = crdt.new_replica(42, 0)
+    let aid = crdt.local_insert(mut a, 0, "X") ?=> |_| "insert"
+    let mut x: List[crdt.Op] = list.new()
+    crdt.submit(mut a, mut x, aid) ?=> |_| "submit"
+    crdt.receive(mut a, x) ?=> |_| "echo"
+    crdt.receive(mut b, x) ?=> |_| "seed"
+    let bid = crdt.local_insert(mut b, 1, "Y") ?=> |_| "peer insert"
+    let mut y: List[crdt.Op] = list.new()
+    crdt.submit(mut b, mut y, bid) ?=> |_| "peer submit"
+    crdt.receive(mut a, y) ?=> |_| "peer receive"
+    let undo_id = crdt.undo(mut a) ?=> |_| "undo"
+    let pending = crdt.pending(a)
+    let mut oracle = model.new(0)
+    let _ = model.type_text(mut oracle, 41, 0, 0, "X")
+    let _ = model.type_text(mut oracle, 42, 0, 1, "Y")
+    for batch in pending {
+        if batch.id == undo_id {
+            for op in batch.ops {
+                let _ = model.apply(mut oracle, op) ?=> |_| "model apply"
+            }
+        }
+    }
+    assert(epoch_plain(crdt.optimistic(a)) == model.content(oracle))
+    assert(model.content(oracle) == "Y")
+    Ok(())
+}
+
+@test
+fn deleted_quote_reanchors_through_compact_against_the_model() -> Result[(), String] {
+    let mut server = crdt.new(4)
+    let mut peer_author = crdt.Author(site: 52, counter: 0)
+    let mut seed: List[crdt.Op] = list.new()
+    crdt.insert(mut server, mut peer_author, mut seed, 0, "abc") ?=> |_| "seed"
+    let mut r = crdt.new_replica(51, 4)
+    crdt.receive(mut r, seed) ?=> |_| "seed replica"
+    let _ = crdt.local_insert(mut r, 2, "X") ?=> |_| "offline insert"
+    let mut peer: List[crdt.Op] = list.new()
+    crdt.insert(mut server, mut peer_author, mut peer, 0, "Y") ?=> |_| "peer insert"
+    crdt.delete(mut server, mut peer, 3, 1) ?=> |_| "peer delete"
+    crdt.receive(mut r, peer) ?=> |_| "peer delivery"
+    crdt.replica_compact(mut r, 5) ?=> |_| "compact and rebase"
+    assert(epoch_plain(crdt.confirmed(r)) == "Yab")
+
+    let mut oracle = model.new(4)
+    let _ = model.type_text(mut oracle, 52, 0, 0, "abc")
+    let local = model.type_text(mut oracle, 51, 0, 2, "X")
+    let mut peers = model.new(4)
+    let _ = model.type_text(mut peers, 52, 0, 0, "abc")
+    let y = model.type_text(mut peers, 52, 3, 0, "Y")
+    let d = model.erase(mut peers, 3, 1)
+    let _ = model.apply(mut oracle, y) ?=> |_| "model peer insert"
+    let _ = model.apply(mut oracle, d) ?=> |_| "model peer delete"
+    let _ = model.apply(mut oracle, local) ?=> |_| "model local insert"
+    assert(epoch_plain(crdt.optimistic(r)) == model.content(oracle))
+    assert(model.content(oracle) == "YabX")
+    Ok(())
+}

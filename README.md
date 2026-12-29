@@ -407,6 +407,27 @@ left.
 - A pending mark that a later pending mark of its author encloses is not in the optimistic
   text and has no result. If the later mark is then lost, the earlier one does not come back.
 
+### Collaboration replica
+
+The package also provides a small replica coordinator in the `crdt` module. It keeps a confirmed
+`Text`, an optimistic `Text`, pending `Batch` values, in-flight batches and bounded rejected and
+undo records. Local calls are `new_replica`, `local_insert`, `local_delete` and `local_mark`.
+`submit` copies the exact batch bytes to a transport and marks them in flight. `settle` requires
+the accepted operation bytes before it retires a batch. `receive` applies ordered remote work but
+never retires a matching local batch. `lost` reports an unresolved reply without changing state,
+and `reject` records the refusal while preserving the refused batch for inspection.
+
+`replace_confirmed` accepts an authoritative snapshot, and `rebase_pending` derives pending
+operations again. `replica_compact` and `apply_epoch(Compact(...))` carry pending work through an
+ordered compaction. An epoch change refuses while any retry is in flight, so an unknown outcome is
+never rewritten. `undo` creates ID-scoped delete or insert operations. It does not restore an old
+document, and a peer insertion between local IDs remains present.
+
+`project` returns a bounded window of ordinary style ranges with their values. `rich_apply` emits
+text edits and value-bearing style changes, including `StyleChanged(..., None)` for a clear, then
+refreshes only that window. `projection_matches` and `projection_measure` provide a comparison
+against `spans`, scalar counts and UTF-16 counts for an independent full projection check.
+
 ## Marks
 
 **Anchor points.** Every scalar `x`, live or dead, has two points: `Before(x)` and `After(x)`.

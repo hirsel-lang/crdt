@@ -1,0 +1,101 @@
+fn plain(t: crdt.Text) -> String {
+    let mut out = string.new()
+    if !crdt.read(t, mut out, 0, crdt.len(t)) {
+        fail("read refused")
+    }
+    out
+}
+
+@test
+fn local_undo_deletes_only_own_ids_and_keeps_peer_insert() -> Result[(), String] {
+    let mut a = crdt.new_replica(1, 0)
+    let mut b = crdt.new_replica(2, 0)
+    let aid = crdt.local_insert(mut a, 0, "X") ?=> |_| "local insert"
+    let mut sent: List[crdt.Op] = list.new()
+    crdt.submit(mut a, mut sent, aid) ?=> |_| "submit"
+    crdt.receive(mut a, sent) ?=> |_| "echo does not settle"
+    crdt.receive(mut b, sent) ?=> |_| "seed peer"
+
+    let bid = crdt.local_insert(mut b, 1, "Y") ?=> |_| "peer insert"
+    let mut peer: List[crdt.Op] = list.new()
+    crdt.submit(mut b, mut peer, bid) ?=> |_| "peer submit"
+    crdt.receive(mut a, peer) ?=> |_| "receive peer"
+    assert(plain(crdt.optimistic(a)) == "XY")
+
+    let _ = crdt.undo(mut a) ?=> |_| "undo"
+    assert(plain(crdt.optimistic(a)) == "Y")
+    assert(crdt.len(crdt.optimistic(a)) == 1)
+    Ok(())
+}
+
+@test
+fn lost_reply_and_compaction_keep_the_retry_visible() -> Result[(), String] {
+    let mut a = crdt.new_replica(7, 4)
+    let id = crdt.local_insert(mut a, 0, "é🪶") ?=> |_| "local insert"
+    let mut sent: List[crdt.Op] = list.new()
+    crdt.submit(mut a, mut sent, id) ?=> |_| "submit"
+    let Error(crdt.Lost(x)) = crdt.lost(a, id) else {
+        return Error("lost reply was not reported")
+    }
+    assert(x == id && list.len(crdt.in_flight(a)) == 1)
+    let Error(crdt.InFlight) = crdt.replica_compact(mut a, 5) else {
+        return Error("compaction rewrote an unresolved retry")
+    }
+    assert(list.len(crdt.in_flight(a)) == 1)
+    assert(plain(crdt.optimistic(a)) == "é🪶")
+    Ok(())
+}
+
+@test
+fn bounded_projection_keeps_unicode_values_and_explicit_clear() -> Result[(), String] {
+    let mut t = crdt.new(0)
+    let mut author = crdt.Author(site: 9, counter: 0)
+    let mut ops: List[crdt.Op] = list.new()
+    crdt.insert(mut t, mut author, mut ops, 0, "a😀b") ?=> |_| "insert"
+    crdt.mark(mut t, mut author, mut ops, 1, 3, "bold", Some(b"yes"), None)
+        ?=> |_| "mark"
+    let mut p = crdt.project(t, 0, crdt.len(t), 4) ?=> |_| "project"
+    assert(crdt.projection_matches(t, p))
+    let m = crdt.projection_measure(t, 0, crdt.len(t), 4) ?=> |_| "measure"
+    assert(m.bounded_ranges == 1 && m.full_ranges == 1)
+    assert(m.full_scalars == 3 && m.full_units == 4)
+
+    let base = clone(t)
+    let mut clear_text = clone(base)
+    let mut clear_ops: List[crdt.Op] = list.new()
+    crdt.mark(mut clear_text, mut author, mut clear_ops, 1, 3, "bold", None, None)
+        ?=> |_| "clear mark"
+    let mut changes: List[crdt.RichEdit] = list.new()
+    crdt.rich_apply(mut t, mut p, mut changes, clear_ops[0]) ?=> |_| "rich apply"
+    assert(crdt.projection_matches(t, p))
+    let mut cleared = false
+    for c in changes {
+        match c {
+            crdt.StyleChanged(from: _, to: _, key: key, value: None) => {
+                if key == "bold" {
+                    cleared = true
+                }
+            },
+            crdt.TextInserted(..) | crdt.TextDeleted(..) | crdt.StyleChanged(..) => {},
+        }
+    }
+    assert(cleared)
+    Ok(())
+}
+
+@test
+fn explicit_refusal_keeps_authoritative_confirmed_state_separate() -> Result[(), String] {
+    let mut r = crdt.new_replica(13, 0)
+    let id = crdt.local_insert(mut r, 0, "draft") ?=> |_| "insert"
+    let mut sent: List[crdt.Op] = list.new()
+    crdt.submit(mut r, mut sent, id) ?=> |_| "submit"
+    crdt.receive(mut r, sent) ?=> |_| "echo"
+    assert(plain(crdt.confirmed(r)) == "draft")
+    let empty = crdt.new(0)
+    crdt.replace_confirmed(mut r, take empty) ?=> |_| "snapshot"
+    crdt.reject(mut r, id, crdt.Stale(0)) ?=> |_| "refuse"
+    assert(plain(crdt.confirmed(r)) == "")
+    assert(list.len(crdt.rejected(r)) == 1)
+    assert(plain(crdt.optimistic(r)) == "")
+    Ok(())
+}
