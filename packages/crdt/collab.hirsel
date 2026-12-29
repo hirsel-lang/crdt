@@ -905,12 +905,6 @@ pub fn undo(mut r: Replica) -> Result[u64, ReplicaError] {
     Ok(id)
 }
 
-fn contains_scalar(span: IdSpan, x: Id) -> bool {
-    span.id.site == x.site
-        && span.id.counter <= x.counter
-        && widen(x.counter) < widen(span.id.counter) + widen(span.count)
-}
-
 // Restored local text still belongs to the older insertion's undo step.
 fn follow_restored(mut spans: List[IdSpan], moved: List[(u64, u64, u64)], site: u32) {
     let mut added: List[IdSpan] = list.new()
@@ -956,6 +950,24 @@ fn forget_batch(mut history: List[UndoStep], batch: Batch) {
 }
 
 fn exclude_removed(mut history: List[UndoStep], spans: List[IdSpan]) {
+    if list.is_empty(history) || list.is_empty(spans) {
+        return
+    }
+    let mut ranges: List[(u64, u64)] = list.new()
+    for s in spans {
+        let id = key_of(s.id.site, widen(s.id.counter))
+        list.push(mut ranges, (id, id + widen(s.count)))
+    }
+    list.sort_ordered(mut ranges)
+    let mut starts: List[u64] = list.new()
+    // The furthest end of any range up to this one, for ranges may overlap.
+    let mut ends: List[u64] = list.new()
+    let mut far: u64 = 0
+    for (a, b) in ranges {
+        far = order.max(far, b)
+        list.push(mut starts, a)
+        list.push(mut ends, far)
+    }
     let mut k = list.len(history)
     while k > 0 {
         k -= 1
@@ -965,14 +977,8 @@ fn exclude_removed(mut history: List[UndoStep], spans: List[IdSpan]) {
         let mut kept: u64 = 0
         for j in 0u64 .. list.len(history[k].removed) {
             let entry = history[k].removed[j]
-            let mut excluded = false
-            for span in spans {
-                if contains_scalar(span, entry.id) {
-                    excluded = true
-                    break
-                }
-            }
-            if !excluded {
+            let id = key_of(entry.id.site, widen(entry.id.counter))
+            if id < starts[0] || id >= far || ends[lower(starts, id + 1) - 1] <= id {
                 if kept != j {
                     history[k].removed[kept] = entry
                 }
