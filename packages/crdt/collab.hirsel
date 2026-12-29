@@ -70,11 +70,15 @@ pub type Replica: send {
 
 const UNDO_SCALARS: u64 = 65536
 
+// `rank` orders the scalars of the history that share a `place`, the least first.
 type Removed: send {
     id: Id,
     ch: char,
-    place: Anchor
+    place: Anchor,
+    rank: u64
 }
+
+const LAST_RANK: u64 = 0xffff_ffff_ffff_ffff
 
 type UndoStep: send {
     batch: u64,
@@ -422,7 +426,7 @@ pub fn local_delete(mut r: Replica, at: u64, count: u64) -> Result[u64, ReplicaE
                 for i in 0u64 .. widen(span.count) {
                     let x = make_id(span.id.site, first + i)
                     let (ch, end) = option.unwrap(string.next_scalar(text, off))
-                    list.push(mut removed, Removed(id: x, ch, place: Before(x)))
+                    list.push(mut removed, Removed(id: x, ch, place: Before(x), rank: LAST_RANK))
                     off = end
                 }
             }
@@ -538,6 +542,7 @@ pub fn replica_compact(mut r: Replica, at_epoch: u64) -> Result[(), ReplicaError
         }
     }
     let mut history = clone(r.undo)
+    rank_all(mut history, carried)
     let mut near = Living(before: list.new(), after: list.new())
     for i in 0u64 .. list.len(history) {
         for j in 0u64 .. list.len(history[i].removed) {
@@ -586,6 +591,7 @@ fn move_batches(mut r: Replica, take base: Text, from: Text) {
 // A compaction can leave deleted text in front of a pending insert. If that insert is gone from
 // `to`, its place is before the next element of `from` that is not.
 fn keep_places(mut history: List[UndoStep], from: Text, to: Text) {
+    rank_all(mut history, from)
     let mut last: Option[(Id, Anchor)] = None
     for i in 0u64 .. list.len(history) {
         for j in 0u64 .. list.len(history[i].removed) {
@@ -696,6 +702,104 @@ pub fn replace_confirmed(mut r: Replica, take t: Text) -> Result[(), ReplicaErro
     Ok(())
 }
 
+// Where a deleted scalar stands in a text, and its entry in the history.
+type Seat {
+    at: u64,
+    rank: u64,
+    step: u64,
+    entry: u64
+}
+
+fn seat_of(t: Text, x: Removed, step: u64, entry: u64) -> Seat {
+    let at = match x.place {
+        Before(y) => slot_of(t, Some(y)),
+        Start | After(_) => 0,
+        End => 0xffff_ffff_ffff_ffff,
+    }
+    Seat(at, rank: x.rank, step, entry)
+}
+
+fn by_seat(a: Seat, b: Seat) -> Order {
+    match order.compare(a.at, b.at) {
+        Equal => order.compare(a.rank, b.rank),
+        Less => Less,
+        Greater => Greater,
+    }
+}
+
+// Orders the whole history before its places in `t` move and can meet.
+fn rank_all(mut history: List[UndoStep], t: Text) {
+    let mut all: List[Seat] = list.new()
+    for i in 0u64 .. list.len(history) {
+        for j in 0u64 .. list.len(history[i].removed) {
+            list.push(mut all, seat_of(t, history[i].removed[j], i, j))
+        }
+    }
+    list.sort(mut all, by_seat)
+    for n in 0u64 .. list.len(all) {
+        history[all[n].step].removed[all[n].entry].rank = n
+    }
+}
+
+// Restored text stands in front of the gap's deleted text. The scalars of the first `steps`
+// steps in the gap at `at` of `from` get places on the side of it they were deleted from. The
+// restored scalars are those of the next step from `start` to `end`, and `first` is the ID
+// counter of the first of them in `to`.
+fn part_gap(
+    mut history: List[UndoStep],
+    steps: u64,
+    from: Text,
+    to: Text,
+    at: u64,
+    start: u64,
+    end: u64,
+    site: u32,
+    first: u64,
+) {
+    let mut held: List[Seat] = list.new()
+    for i in 0u64 .. steps {
+        let n = list.len(history[i].removed)
+        // A step's scalars are in order, and those already given a place are not in `from`.
+        if n == 0
+            || option.unwrap_or(resolve(from, history[i].removed[0].place), at) > at
+            || option.unwrap_or(resolve(from, history[i].removed[n - 1].place), at) < at {
+            continue
+        }
+        for j in 0u64 .. n {
+            if resolve(from, history[i].removed[j].place) == Some(at) {
+                list.push(mut held, seat_of(from, history[i].removed[j], i, j))
+            }
+        }
+    }
+    if list.is_empty(held) {
+        return
+    }
+    list.sort(mut held, by_seat)
+    let mut fresh: List[Seat] = list.with_capacity(end - start)
+    for j in start .. end {
+        list.push(mut fresh, seat_of(from, history[steps].removed[j], steps, j))
+    }
+    let last = make_id(site, first + list.len(fresh) - 1)
+    let beyond = match successor(to, last) {
+        Some(x) => Before(x),
+        None => End,
+    }
+    let mut k: u64 = 0
+    for n in 0u64 .. list.len(held) {
+        let x = held[n]
+        while k < list.len(fresh) && by_seat(fresh[k], x) != Greater {
+            k += 1
+        }
+        let place = if k < list.len(fresh) {
+            Before(make_id(site, first + k))
+        } else {
+            beyond
+        }
+        history[x.step].removed[x.entry].rank = n
+        history[x.step].removed[x.entry].place = place
+    }
+}
+
 pub fn undo(mut r: Replica) -> Result[u64, ReplicaError] {
     if r.loss {
         return Error(InFlight)
@@ -735,6 +839,7 @@ pub fn undo(mut r: Replica) -> Result[u64, ReplicaError] {
         let mut author = r.author
         let first = widen(author.counter)
         let mut i: u64 = 0
+        let mut parts: List[(u64, u64, u64)] = list.new()
         let mut found: Option[u64] = None
         if !list.is_empty(step.removed) {
             found = resolve(r.optimistic, step.removed[0].place)
@@ -753,6 +858,7 @@ pub fn undo(mut r: Replica) -> Result[u64, ReplicaError] {
                 }
             }
             insert(mut next, mut author, mut ops, at + start, part) ?=> |e| Edit(e)
+            list.push(mut parts, (at, start, i))
         }
         // The author's own restored IDs, each stretch with the ID it now begins at.
         let mut moved: List[(u64, u64, u64)] = list.new()
@@ -773,6 +879,19 @@ pub fn undo(mut r: Replica) -> Result[u64, ReplicaError] {
         }
         for k in 0u64 .. n - 1 {
             follow_restored(mut r.undo[k].inserts, moved, author.site)
+        }
+        for (at, start, end) in parts {
+            part_gap(
+                mut r.undo,
+                n - 1,
+                r.optimistic,
+                next,
+                at,
+                start,
+                end,
+                author.site,
+                first + start,
+            )
         }
         r.author = author
         r.optimistic = next

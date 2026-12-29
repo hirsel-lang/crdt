@@ -415,6 +415,51 @@ fn undo_finds_its_gap_after_the_pending_text_beside_it_is_refused() -> Result[()
     Ok(())
 }
 
+// bug: two deletions in one gap come back in the wrong order, because restored text stands in
+// front of the gap's other deleted text or compaction gives both the same place.
+// oracle: the text before each edit. One author's undo goes back through exactly those.
+@test
+fn undo_goes_back_through_every_earlier_text() -> Result[(), String] {
+    for seed in 0u64 .. 300 {
+        let mut g = std.rand.new(seed, 1)
+        let mut r = crdt.new_replica(1, 0)
+        let mut was: List[String] = list.new()
+        let mut at_epoch: u64 = 0
+        for step in 0u64 .. 60 {
+            let len = crdt.len(crdt.optimistic(r))
+            let now = plain(crdt.optimistic(r))
+            let kind = std.rand.below(mut g, 16)
+            if kind < 5 || len == 0 {
+                let text = "\(step)é"
+                let _ = crdt.local_insert(mut r, std.rand.below(mut g, len + 1), text)
+                    ?=> |_| "insert"
+                list.push(mut was, take now)
+            } else if kind < 11 {
+                let at = std.rand.below(mut g, len)
+                let n = 1 + std.rand.below(mut g, order.min(3, len - at))
+                let _ = crdt.local_delete(mut r, at, n) ?=> |_| "delete"
+                list.push(mut was, take now)
+            } else if kind == 11 {
+                let from = std.rand.below(mut g, len)
+                let _ = crdt.local_mark(mut r, from, len, "b", Some(b"1"), Before) ?=> |_| "mark"
+            } else if kind == 12 {
+                at_epoch += 1
+                crdt.replica_compact(mut r, at_epoch) ?=> |_| "compact"
+                assert(plain(crdt.optimistic(r)) == now)
+            } else if let Some(want) = list.pop(mut was) {
+                let _ = crdt.undo(mut r) ?=> |_| "undo"
+                assert(plain(crdt.optimistic(r)) == want)
+            }
+        }
+        while let Some(want) = list.pop(mut was) {
+            let _ = crdt.undo(mut r) ?=> |_| "undo"
+            assert(plain(crdt.optimistic(r)) == want)
+        }
+        assert(!crdt.can_undo(r) && crdt.verify(crdt.optimistic(r)))
+    }
+    Ok(())
+}
+
 @test
 fn undo_failure_keeps_history_and_restoration_tracks_the_original_author() -> Result[(), String] {
     let mut r = crdt.new_replica(9, 0)
