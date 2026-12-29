@@ -3361,6 +3361,8 @@ fn rebase_insert(mut t: Text, mut out: List[Op], from: Text, x: Insert) {
         match find(from, x0) {
             Some((r, k)) => if find(t, x0) == None {
                 let left = held_left(t, from, r, k)
+                let mut last_r = r
+                let mut last_k = k
                 let mut last = slot(r, k)
                 while c + n < end {
                     let y = make_id(x.id.site, c + n)
@@ -3368,9 +3370,11 @@ fn rebase_insert(mut t: Text, mut out: List[Op], from: Text, x: Insert) {
                         Some((r1, k1)) => {
                             if find(t, y) != None
                                 || slot(r1, k1) < last
-                                || !same(held_left(t, from, r1, k1), left) {
+                                || !none_held_between(t, from, last_r, last_k, r1, k1) {
                                 break
                             }
+                            last_r = r1
+                            last_k = k1
                             last = slot(r1, k1)
                         },
                         None => break,
@@ -3561,6 +3565,26 @@ fn carried(t: Text, from: Text, a: Anchor) -> Anchor {
                 None => End,
             }
         },
+    }
+}
+
+// Whether `t` holds no element of `from` between two of its elements.
+fn none_held_between(t: Text, from: Text, r0: u64, k0: u64, r1: u64, k1: u64) -> bool {
+    let mut r = r0
+    let mut k = k0 + 1
+    loop {
+        let y = run(from, r)
+        while k < y.ids {
+            if r == r1 && k == k1 {
+                return true
+            }
+            if find(t, make_id(y.site, y.counter + k)) != None {
+                return false
+            }
+            k += 1
+        }
+        r = next(from, r)
+        k = 0
     }
 }
 
