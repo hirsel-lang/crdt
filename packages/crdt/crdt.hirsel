@@ -1674,15 +1674,10 @@ fn apply_mark_in(
                 Some(w) => (order.max(w.from, lo), order.min(w.to, hi)),
                 None => (lo, hi),
             }
-            let fresh = with_mark(t, change, op)
             if wlo < whi {
-                let kb = string.as_bytes(op.key)
-                let w = Some(window_of(t, wlo, whi))
-                let was = key_spans(t, t.marks, kb, w)
-                let now = key_spans(t, fresh, kb, w)
-                changes(t, mut out, t.marks, was, fresh, now, op.key)
+                changes(t, mut out, op, change.at, window_of(t, wlo, whi))
             }
-            t.marks = fresh
+            t.marks = with_mark(t, change, op)
         },
         None => {},
     }
@@ -2618,7 +2613,11 @@ fn same_content(marks: Bytes, p: Piece, op: Mark) -> bool {
             != Equal {
         return false
     }
-    match op.value {
+    same_as(marks, p, op.value)
+}
+
+fn same_as(marks: Bytes, p: Piece, value: Option[Bytes]) -> bool {
+    match value {
         Some(
             v,
         ) => p.valued && list.compare_bytes(v, list.slice(marks, p.value_at, p.end_at)) == Equal,
@@ -2712,34 +2711,47 @@ fn group_spans(
     g1: u64,
     window: Option[Window],
 ) -> List[(u64, u64, u64)] {
+    let (bounds, owner) = painted(t, marks, g0, g1, window)
+    coalesced(marks, bounds, owner)
+}
+
+// The edges of a key's pieces on the visible text, and for the range after each edge the
+// highest ranked piece on it, from 1, or 0. A window's own edges are among them.
+fn painted(
+    t: Text,
+    marks: Bytes,
+    g0: u64,
+    g1: u64,
+    window: Option[Window],
+) -> (List[u64], List[u64]) {
     let mut bounds: List[u64] = list.new()
     let mut owner: List[u64] = list.new()
     let mut next: List[u64] = list.new()
     if let Some(w) = window {
         if w.from == w.to {
-            return list.new()
+            return (bounds, owner)
         }
         if w.to - w.from <= g1 - g0 {
+            for x in 0u64 .. w.to - w.from + 1 {
+                list.push(mut bounds, w.from + x)
+                list.push(mut owner, 0)
+                list.push(mut next, x)
+            }
             let mut i = g1
             while i > g0 {
                 i -= 1
                 let (lo, hi) = clipped(t, piece_at(marks, i), w)
                 if lo < hi {
-                    if list.is_empty(bounds) {
-                        for x in 0u64 .. w.to - w.from + 1 {
-                            list.push(mut bounds, w.from + x)
-                            list.push(mut owner, 0)
-                            list.push(mut next, x)
-                        }
-                    }
                     paint(mut owner, mut next, lo - w.from, hi - w.from, i)
                     if unpainted(mut next, 0) == w.to - w.from {
                         break
                     }
                 }
             }
-            return coalesced(marks, bounds, owner)
+            return (bounds, owner)
         }
+        list.push(mut bounds, w.from)
+        list.push(mut bounds, w.to)
     }
     let mut edges: List[(u64, u64, u64)] = list.new()
     for i in g0 .. g1 {
@@ -2766,7 +2778,7 @@ fn group_spans(
         let (lo, hi, w) = edges[i]
         paint(mut owner, mut next, lower(bounds, lo), lower(bounds, hi), w)
     }
-    coalesced(marks, bounds, owner)
+    (bounds, owner)
 }
 
 fn coalesced(marks: Bytes, bounds: List[u64], owner: List[u64]) -> List[(u64, u64, u64)] {
@@ -2810,66 +2822,28 @@ fn unpainted(mut next: List[u64], x: u64) -> u64 {
     root
 }
 
-// One `Marked` per maximal visible range on which the key's winning value differs between
-// two `marks` columns.
-fn changes(
-    t: Text,
-    mut out: List[Edit],
-    old: Bytes,
-    was: List[(u64, u64, u64)],
-    fresh: Bytes,
-    now: List[(u64, u64, u64)],
-    key: String,
-) {
-    let mut bounds: List[u64] = list.new()
-    let mut i: u64 = 0
-    while i < list.len(was) {
-        let (a, b, _w) = was[i]
-        list.push(mut bounds, a)
-        list.push(mut bounds, b)
-        i += 1
-    }
-    i = 0
-    while i < list.len(now) {
-        let (a, b, _w) = now[i]
-        list.push(mut bounds, a)
-        list.push(mut bounds, b)
-        i += 1
-    }
-    list.sort_ordered(mut bounds)
-    list.dedup(mut bounds)
-    i = 0
-    let mut j: u64 = 0
+// One `Marked` per maximal visible range of the window on which an accepted mark, which goes
+// in before piece `at`, changes the winning value of its key.
+fn changes(t: Text, mut out: List[Edit], op: Mark, at: u64, w: Window) {
+    let (g0, g1) = key_range(t.marks, string.as_bytes(op.key))
+    let (bounds, owner) = painted(t, t.marks, g0, g1, Some(w))
     let mut from: u64 = 0
     let mut to: u64 = 0
-    let mut x: u64 = 0
-    while x + 1 < list.len(bounds) {
-        let lo = bounds[x]
-        while i < list.len(was) && ends(was[i]) <= lo {
-            i += 1
-        }
-        while j < list.len(now) && ends(now[j]) <= lo {
-            j += 1
-        }
-        let a = i < list.len(was) && begins(was[i]) <= lo
-        let b = j < list.len(now) && begins(now[j]) <= lo
-        let differs = if a && b {
-            !same_value(old, piece_at(old, winner(was[i])), fresh, piece_at(fresh, winner(now[j])))
+    for x in 0u64 .. list.len(bounds) - 1 {
+        let differs = if owner[x] == 0 {
+            op.value != None
         } else {
-            a != b
+            owner[x] <= at && !same_as(t.marks, piece_at(t.marks, owner[x] - 1), op.value)
         }
         if differs {
-            if to > from && to == lo {
-                to = bounds[x + 1]
-            } else {
-                push_marked(t, mut out, from, to, key)
-                from = lo
-                to = bounds[x + 1]
+            if to != bounds[x] {
+                push_marked(t, mut out, from, to, op.key)
+                from = bounds[x]
             }
+            to = bounds[x + 1]
         }
-        x += 1
     }
-    push_marked(t, mut out, from, to, key)
+    push_marked(t, mut out, from, to, op.key)
 }
 
 fn push_marked(t: Text, mut out: List[Edit], from: u64, to: u64, key: String) {
