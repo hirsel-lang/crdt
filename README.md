@@ -409,19 +409,25 @@ left.
 
 ### Collaboration replica
 
-The package also provides a small replica coordinator in the `crdt` module. It keeps a confirmed
-`Text`, an optimistic `Text`, pending `Batch` values, in-flight batches and bounded rejected and
-undo records. Local calls are `new_replica`, `local_insert`, `local_delete` and `local_mark`.
-`submit` copies the exact batch bytes to a transport and marks them in flight. `settle` requires
-the accepted operation bytes before it retires a batch. `receive` applies ordered remote work but
-never retires a matching local batch. `lost` reports an unresolved reply without changing state,
-and `reject` records the refusal while preserving the refused batch for inspection.
+Each `new_replica(site, epoch)` holds confirmed and optimistic texts and one local author.
+`local_insert`, `local_delete` and `local_mark` return a batch ID, or zero for an empty edit.
+`submit` copies the batch into the caller's output and records the flight. Preserve the call
+identity and those bytes on a lost reply. `receive` delivers ordered operations to both texts.
+Even an exact echo leaves the flight open. Only an explicit successful reply for that call
+goes to `settle`, which requires the complete operation list in order, including payloads.
+A `Mismatch(id)` leaves the flight and both texts intact.
 
-`replace_confirmed` accepts an authoritative snapshot, and `rebase_pending` derives pending
-operations again. `replica_compact` and `apply_epoch(Compact(...))` carry pending work through an
-ordered compaction. An epoch change refuses while any retry is in flight, so an unknown outcome is
-never rewritten. `undo` creates ID-scoped delete or insert operations. It does not restore an old
-document, and a peer insertion between local IDs remains present.
+`reject` returns a batch to pending on `Stale`, `Missing` or `Ahead`. Supply missing history
+before submitting again as a new call. A definitive `refuse` or `Malformed` moves the batch
+to `rejected`. The replica keeps the optimistic draft until the last flight settles, then
+rebases the remaining batches from that draft. New submissions wait during that interval.
+`replace_confirmed` replays active batches in author order. A missing dependency or epoch
+returns `ReplayGap(batch)` with both texts and every batch intact. Recover with ordered
+delivery and `replica_compact` for each logged compaction. The coordinator handles compaction
+only. Split and join remain kernel operations. `rebase_pending` and compaction require no
+outstanding flights. Batches with no rebase result remain available in `rejected` and `gaps`.
+
+`undo` is local to the replica and covers text edits. The caller manages mark undo.
 
 `project` returns a bounded window of ordinary style ranges with their values. `rich_apply` emits
 text edits and value-bearing style changes, including `StyleChanged(..., None)` for a clear, then

@@ -52,8 +52,7 @@ fn bounded_projection_keeps_unicode_values_and_explicit_clear() -> Result[(), St
     let mut author = crdt.Author(site: 9, counter: 0)
     let mut ops: List[crdt.Op] = list.new()
     crdt.insert(mut t, mut author, mut ops, 0, "a😀b") ?=> |_| "insert"
-    crdt.mark(mut t, mut author, mut ops, 1, 3, "bold", Some(b"yes"), None)
-        ?=> |_| "mark"
+    crdt.mark(mut t, mut author, mut ops, 1, 3, "bold", Some(b"yes"), None) ?=> |_| "mark"
     let mut p = crdt.project(t, 0, crdt.len(t), 4) ?=> |_| "project"
     assert(crdt.projection_matches(t, p))
     let m = crdt.projection_measure(t, 0, crdt.len(t), 4) ?=> |_| "measure"
@@ -93,9 +92,147 @@ fn explicit_refusal_keeps_authoritative_confirmed_state_separate() -> Result[(),
     assert(plain(crdt.confirmed(r)) == "draft")
     let empty = crdt.new(0)
     crdt.replace_confirmed(mut r, take empty) ?=> |_| "snapshot"
-    crdt.reject(mut r, id, crdt.Stale(0)) ?=> |_| "refuse"
+    crdt.refuse(mut r, id) ?=> |_| "refuse"
     assert(plain(crdt.confirmed(r)) == "")
     assert(list.len(crdt.rejected(r)) == 1)
     assert(plain(crdt.optimistic(r)) == "")
+    Ok(())
+}
+
+@test
+fn settle_requires_exact_batch_bytes_and_keeps_flight_on_mismatch() -> Result[(), String] {
+    let mut r = crdt.new_replica(14, 0)
+    let id = crdt.local_insert(mut r, 0, "draft") ?=> |_| "insert"
+    let mut sent: List[crdt.Op] = list.new()
+    crdt.submit(mut r, mut sent, id) ?=> |_| "submit"
+    let Error(crdt.Mismatch(x)) = crdt.settle(mut r, id, list.new()) else {
+        return Error("empty ACK was accepted")
+    }
+    assert(x == id && list.len(crdt.in_flight(r)) == 1)
+    let mut wrong: List[crdt.Op] = list.new()
+    list.push(
+        mut wrong,
+        Insert(crdt.Insert(
+            epoch: 0,
+            id: crdt.Id(site: 14, counter: 0),
+            left: None,
+            right: None,
+            text: "other",
+        )),
+    )
+    let Error(crdt.Mismatch(x2)) = crdt.settle(mut r, id, wrong) else {
+        return Error("wrong ACK was accepted")
+    }
+    assert(x2 == id && list.len(crdt.in_flight(r)) == 1)
+    crdt.settle(mut r, id, sent) ?=> |_| "exact ACK"
+    assert(list.len(crdt.in_flight(r)) == 0 && plain(crdt.confirmed(r)) == "draft")
+    Ok(())
+}
+
+@test
+fn replay_gap_preserves_state_until_history_recovers() -> Result[(), String] {
+    let mut r = crdt.new_replica(15, 4)
+    let first = crdt.local_insert(mut r, 0, "X") ?=> |_| "insert"
+    let second = crdt.local_insert(mut r, 1, "é") ?=> |_| "second"
+    let _ = crdt.local_insert(mut r, 2, "🪶") ?=> |_| "third"
+    let mut x: List[crdt.Op] = list.new()
+    let mut y: List[crdt.Op] = list.new()
+    crdt.submit(mut r, mut y, second) ?=> |_| "submit second first"
+    crdt.submit(mut r, mut x, first) ?=> |_| "submit first"
+    let held = trace.encoded(crdt.pending(r)[0].ops)
+    let before = plain(crdt.optimistic(r))
+    let bad = crdt.new(5)
+    let Error(crdt.ReplayGap(_)) = crdt.replace_confirmed(mut r, take bad) else {
+        return Error("missing epoch history was accepted")
+    }
+    assert(plain(crdt.optimistic(r)) == before && list.len(crdt.pending(r)) == 1)
+    assert(crdt.epoch(r.confirmed) == 4 && list.len(r.flight) == 2)
+    assert(trace.encoded(r.flight[0].ops) == trace.encoded(x))
+    assert(trace.encoded(r.flight[1].ops) == trace.encoded(y))
+    assert(trace.encoded(r.pending[0].ops) == held)
+    crdt.replace_confirmed(mut r, crdt.new(4)) ?=> |_| "recover history"
+    crdt.settle(mut r, first, x) ?=> |_| "first ACK"
+    crdt.reject(mut r, second, crdt.Stale(5)) ?=> |_| "stale"
+    crdt.replica_compact(mut r, 5) ?=> |_| "authoritative transition"
+    assert(plain(r.optimistic) == "Xé🪶" && plain(r.confirmed) == "X")
+    assert(list.len(r.pending) == 2 && list.is_empty(r.rejected))
+    let mut recovered = clone(r.confirmed)
+    for batch in r.pending {
+        for op in batch.ops {
+            let mut edits: List[crdt.Edit] = list.new()
+            crdt.apply(mut recovered, mut edits, op) ?=> |_| "rebased payload"
+        }
+    }
+    assert(trace.saved(recovered) == trace.saved(r.optimistic))
+    Ok(())
+}
+
+@test
+fn transient_refusal_keeps_the_batch_retryable() -> Result[(), String] {
+    let mut r = crdt.new_replica(16, 0)
+    let id = crdt.local_insert(mut r, 0, "retry") ?=> |_| "insert"
+    let mut sent: List[crdt.Op] = list.new()
+    crdt.submit(mut r, mut sent, id) ?=> |_| "submit"
+    let reasons: List[crdt.ApplyError] = [Stale(1), Missing(crdt.Id(site: 2, counter: 1)), Ahead(0)]
+    for reason in reasons {
+        crdt.reject(mut r, id, reason) ?=> |_| "transient refuse"
+        assert(list.is_empty(r.flight) && list.len(r.pending) == 1 && list.is_empty(r.rejected))
+        assert(plain(r.optimistic) == "retry")
+        let mut retried: List[crdt.Op] = list.new()
+        crdt.submit(mut r, mut retried, id) ?=> |_| "retry"
+        assert(trace.encoded(retried) == trace.encoded(sent))
+    }
+    Ok(())
+}
+
+@test
+fn definitive_refusal_rebases_a_dependent_later_edit() -> Result[(), String] {
+    let mut r = crdt.new_replica(17, 0)
+    let first = crdt.local_insert(mut r, 0, "X") ?=> |_| "first insert"
+    let second = crdt.local_insert(mut r, 1, "Y") ?=> |_| "dependent insert"
+    let mut sent: List[crdt.Op] = list.new()
+    crdt.submit(mut r, mut sent, first) ?=> |_| "submit first"
+    crdt.reject(mut r, first, crdt.Malformed) ?=> |_| "definitive refuse"
+    assert(list.len(crdt.in_flight(r)) == 0)
+    assert(list.len(crdt.rejected(r)) == 1)
+    assert(list.len(crdt.pending(r)) == 1)
+    assert(crdt.pending(r)[0].id == second)
+    assert(plain(crdt.optimistic(r)) == "Y")
+    Ok(())
+}
+
+@test
+fn loss_waits_for_each_flight_before_rebasing_the_original_draft() -> Result[(), String] {
+    for i in 0u64 .. 3 {
+        let mut r = crdt.new_replica(2, 0)
+        let a = crdt.local_insert(mut r, 0, "a") ?=> |_| "a"
+        let b = crdt.local_insert(mut r, 1, "b") ?=> |_| "b"
+        let c = crdt.local_insert(mut r, 2, "🪶") ?=> |_| "c"
+        let mut x: List[crdt.Op] = list.new()
+        let mut y: List[crdt.Op] = list.new()
+        crdt.submit(mut r, mut x, a) ?=> |_| "send a"
+        crdt.submit(mut r, mut y, b) ?=> |_| "send b"
+        crdt.refuse(mut r, b) ?=> |_| "lose b"
+        assert(plain(r.optimistic) == "ab🪶" && trace.encoded(r.flight[0].ops) == trace.encoded(x))
+        let Error(crdt.InFlight) = crdt.rebase_pending(mut r) else {
+            return Error("rewrote an unresolved flight")
+        }
+        if i == 0 {
+            crdt.settle(mut r, a, x) ?=> |_| "settle a"
+        } else if i == 1 {
+            crdt.reject(mut r, a, crdt.Ahead(0)) ?=> |_| "retry a"
+        } else {
+            crdt.refuse(mut r, a) ?=> |_| "lose both"
+        }
+        let mut oracle = model.new(0)
+        if i < 2 {
+            let _ = model.type_text(mut oracle, 2, 0, 0, "a")
+        }
+        let at = list.len(model.live(oracle))
+        let _ = model.type_text(mut oracle, 2, 2, at, "🪶")
+        assert(plain(r.optimistic) == model.content(oracle))
+        assert(r.pending[list.len(r.pending) - 1].id == c)
+        assert(trace.encoded(trace.elements(r.optimistic)) == trace.encoded(model.elements(oracle)))
+    }
     Ok(())
 }

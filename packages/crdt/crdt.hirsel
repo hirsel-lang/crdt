@@ -3216,10 +3216,11 @@ pub fn join(mut t: Text, take right: Text, at_epoch: u64) -> Result[(), Structur
 }
 
 pub fn rebase(mut t: Text, mut out: List[Op], from: Text, pending: List[Op]) {
-    if list.len(pending) == 0 {
-        return
-    }
     let c = t.clock
+    rebase_at(mut t, mut out, from, pending, c)
+}
+
+fn rebase_at(mut t: Text, mut out: List[Op], from: Text, pending: List[Op], c: u32) {
     for op in pending {
         match op {
             Insert(x) => rebase_insert(mut t, mut out, from, x),
