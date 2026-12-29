@@ -17,7 +17,8 @@ if (!sdk || !vectors) {
   process.exit(2);
 }
 const { load } = await import(pathToFileURL(resolve(sdk, 'index.js')).href);
-const binding = await load(readFileSync(join(sdk, 'compute.wasm')));
+const { digest } = await import(pathToFileURL(resolve(sdk, 'artifact.js')).href);
+const binding = await load(readFileSync(join(sdk, 'compute.wasm')), { digest });
 const limits = { bytes: 1n << 32n, steps: 1n << 40n };
 const unhex = s => Uint8Array.from(s.match(/../g) ?? [], b => parseInt(b, 16));
 const hex = b => Buffer.from(b).toString('hex');

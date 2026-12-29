@@ -1,7 +1,4 @@
-// The two calls §6.2 times, as compute exports: the browser arm calls them through the
-// generated binding's `rawInto`, and the native arm times the same bodies in-process.
-// `text` is a plain saved `Text`; it comes first so the caller's buffer holds the next call's
-// text in place.
+// The browser and native benchmarks call the same bodies for a keystroke and a remote edit.
 pub type Stroke: codec + send {
     text: Bytes,
     edit: crdt.Edit,

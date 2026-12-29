@@ -1,14 +1,7 @@
 // The browser arm of the §6.2 spike, run by bench/browser.mjs in Chrome for Testing.
 //
-// Calls go through the generated binding's `rawInto`. Each replica lives at the start of
-// its own buffer: a call's tuple is the encoded `Text` with the other arguments written
-// after it in place, and the call writes its result back over the same buffer. `Stroke`
-// and `Remote` start with the new `Text`, so the next call needs no JavaScript copy. The
-// copies left are the binding's: the tuple into guest memory, the result out of it.
-//
-// Two times per sample:
-//   whole call  writing the arguments after the `Text`, plus `rawInto`;
-//   in-guest    `hc_run`, which decodes the tuple, runs the call and encodes the result.
+// The whole call includes the generated binding's argument and result codecs.
+// The guest time covers hc_run, including the guest's decoding and encoding.
 // `hc_run` is timed by wrapping what makes an instance, so the generated binding is used
 // unchanged.
 const query = new URL(location.href).searchParams;
@@ -35,69 +28,40 @@ WebAssembly.instantiate = async (module, imports) => timed(await instantiate(mod
 const post = (path, body) => fetch(path, { method: 'POST', body: JSON.stringify(body) });
 const log = line => post('/line', line);
 
-// A plain saved text behind its u32 length.
-function textLen(b, at) {
-  return 4 + new DataView(b.buffer, b.byteOffset).getUint32(at, true);
+function returned(out, what) {
+  if (out.tag !== 'Returned') throw new Error(`${what}: ${JSON.stringify(out, (_, x) => typeof x === 'bigint' ? String(x) : x)}`);
+  return out.value;
 }
 
-// `Edit.Inserted(at: u64, at16: u64, text: String)`: tag, two u64, u32 length and UTF-8.
-function editLen(b, at) {
-  const v = new DataView(b.buffer, b.byteOffset);
-  if (v.getUint32(at, true) !== 0) throw new Error('keystroke edit is not Inserted');
-  return 4 + 16 + 4 + v.getUint32(at + 20, true);
-}
-
-// A replica: a buffer whose prefix is the encoded `Text`.
-function replica(textBytes) {
-  const buf = new Uint8Array(textBytes.length * 2 + 4096);
-  buf.set(textBytes);
-  return { buf, len: textBytes.length, view: new DataView(buf.buffer) };
-}
-function reset(r, textBytes) { r.buf.set(textBytes); r.len = textBytes.length; }
-
-function check(out, what) {
-  if (typeof out !== 'number') throw new Error(`${what}: ${JSON.stringify(out, (_, x) => typeof x === 'bigint' ? String(x) : x)}`);
-  return out;
-}
-
-const enc = new TextEncoder();
-// keystroke(saved: Bytes, site: u32, counter: u32, at: u64, ch: String) -> Stroke{text, edit, op}
-function keystroke(b, r, site, counter, at, ch) {
+function keystroke(calls, saved, site, counter, at, ch) {
   const t0 = performance.now();
-  let p = r.len;
-  r.view.setUint32(p, site, true); p += 4;
-  r.view.setUint32(p, counter, true); p += 4;
-  r.view.setBigUint64(p, BigInt(at), true); p += 8;
-  r.view.setUint32(p, ch.length, true); p += 4;
-  r.buf.set(ch, p); p += ch.length;
-  const n = check(b.rawInto.modules.calls.entries.keystroke(r.buf, r.buf.subarray(0, p), LIMITS), 'keystroke');
+  const stroke = returned(calls.keystroke(saved, site, counter, BigInt(at), ch, LIMITS), 'keystroke');
   const whole = performance.now() - t0;
-  const guest = guestMs;
-  r.len = textLen(r.buf, 0);
-  const opAt = r.len + editLen(r.buf, r.len);
-  return { whole, guest, op: r.buf.slice(opAt, n) };
+  if (stroke.edit.tag !== 'Inserted') throw new Error('keystroke edit is not Inserted');
+  return { whole, guest: guestMs, text: stroke.text, op: stroke.op };
 }
-// remote(saved: Bytes, op) -> Remote{text, edits}
-function remote(b, r, op) {
+
+function remote(calls, saved, op) {
   const t0 = performance.now();
-  r.buf.set(op, r.len);
-  check(b.rawInto.modules.calls.entries.remote(r.buf, r.buf.subarray(0, r.len + op.length), LIMITS), 'remote');
-  const whole = performance.now() - t0;
-  const guest = guestMs;
-  r.len = textLen(r.buf, 0);
-  return { whole, guest };
+  const result = returned(calls.remote(saved, op, LIMITS), 'remote');
+  return { whole: performance.now() - t0, guest: guestMs, text: result.text };
 }
 
-// Live scalars of a replica's bytes: the u32 length, then the saved `Text`.
-function scalars(b, bytes) {
-  const o = b.call.modules.calls.entries.length(bytes.subarray(4), LIMITS);
-  if (o.tag !== 'Returned') throw new Error(`length: ${o.tag}`);
-  return Number(o.value);
+function scalars(calls, saved) {
+  return Number(returned(calls.length(saved, LIMITS), 'length'));
 }
 
+// The native fixtures concatenate length-prefixed saves. Keep their prefix in the capacity charge.
+const encodedSize = saved => saved.length + 4;
 function split(all) {
   const out = [];
-  for (let at = 0; at < all.length;) { const n = textLen(all, at); out.push(all.subarray(at, at + n)); at += n; }
+  const view = new DataView(all.buffer, all.byteOffset, all.byteLength);
+  for (let at = 0; at < all.length;) {
+    const end = at + 4 + view.getUint32(at, true);
+    if (end > all.length) throw new Error('truncated block fixture');
+    out.push(all.subarray(at + 4, end));
+    at = end;
+  }
   return out;
 }
 
@@ -121,49 +85,48 @@ async function cell(doc, call, pos, run) {
 
 // One document, four cells. `pick(i)` gives the base `Text` of sample i (a random block for
 // D-blocks); typing cells keep one replica (one per block for D-blocks) and a cursor in it.
-async function measure(b, doc, bases, ch, next, typingBases = bases, cap) {
+async function measure(calls, doc, bases, ch, next, typingBases = bases, cap) {
   let peak = 0;
-  const withinCap = r => {
+  const withinCap = text => {
     if (cap === undefined) return;
-    if (r.len > cap) throw new Error(`${doc} exceeded ${cap} encoded bytes: ${r.len}`);
-    peak = Math.max(peak, r.len);
+    const size = encodedSize(text);
+    if (size > cap) throw new Error(`${doc} exceeded ${cap} encoded bytes: ${size}`);
+    peak = Math.max(peak, size);
   };
-  const big = Math.max(...bases.map(x => x.length));
-  const work = replica(new Uint8Array(big)), other = replica(new Uint8Array(big));
-  const len = bases.map(x => scalars(b, x));
+  const big = Math.max(...bases.map(encodedSize));
+  const len = bases.map(x => scalars(calls, x));
   let counter = 0;
   const pickRandom = () => { const k = next(bases.length); return [k, next(len[k] + 1)]; };
   await cell(doc, 'keystroke', 'random', () => {
     const [k, at] = pickRandom();
-    reset(work, bases[k]);
-    const t = keystroke(b, work, LOCAL, counter++, at, ch);
-    withinCap(work);
+    const t = keystroke(calls, bases[k], LOCAL, counter++, at, ch);
+    withinCap(t.text);
     return t;
   });
   await cell(doc, 'apply', 'random', () => {
     const [k, at] = pickRandom();
-    reset(other, bases[k]);
-    const { op } = keystroke(b, other, REMOTE, counter++, at, ch);
-    reset(work, bases[k]);
-    const t = remote(b, work, op);
-    withinCap(work);
+    const { op } = keystroke(calls, bases[k], REMOTE, counter++, at, ch);
+    const t = remote(calls, bases[k], op);
+    withinCap(t.text);
     return t;
   });
   for (const call of ['keystroke', 'apply']) {
-    const mine = typingBases.map(replica), theirs = typingBases.map(replica);
-    const cursor = typingBases.map(x => next(scalars(b, x) + 1));
+    const mine = typingBases.slice(), theirs = typingBases.slice();
+    const cursor = typingBases.map(x => next(scalars(calls, x) + 1));
     const counters = typingBases.map(() => 0);
     await cell(doc, call, 'typing', () => {
       const k = next(bases.length);
       const at = cursor[k]++;
       let t;
       if (call === 'keystroke') {
-        t = keystroke(b, mine[k], LOCAL, counters[k]++, at, ch);
+        t = keystroke(calls, mine[k], LOCAL, counters[k]++, at, ch);
       } else {
-        const { op } = keystroke(b, theirs[k], REMOTE, counters[k]++, at, ch);
-        t = remote(b, mine[k], op);
+        const stroke = keystroke(calls, theirs[k], REMOTE, counters[k]++, at, ch);
+        theirs[k] = stroke.text;
+        t = remote(calls, mine[k], stroke.op);
       }
-      withinCap(mine[k]);
+      mine[k] = t.text;
+      withinCap(t.text);
       return t;
     });
   }
@@ -172,15 +135,9 @@ async function measure(b, doc, bases, ch, next, typingBases = bases, cap) {
 
 // The smallest `bytes` budget under which one keystroke on `base` returns: the guest's peak
 // logical heap for that call, found by bisection.
-function heapPeak(b, base, at, ch) {
-  const r = replica(base);
-  const attempt = bytes => {
-    reset(r, base);
-    let p = r.len;
-    r.view.setUint32(p, LOCAL, true); r.view.setUint32(p + 4, 0, true); r.view.setBigUint64(p + 8, BigInt(at), true);
-    r.view.setUint32(p + 16, ch.length, true); r.buf.set(ch, p + 20); p += 20 + ch.length;
-    return typeof b.rawInto.modules.calls.entries.keystroke(r.buf, r.buf.subarray(0, p), { bytes: BigInt(bytes), steps: LIMITS.steps }) === 'number';
-  };
+function heapPeak(calls, base, at, ch) {
+  const attempt = bytes => calls.keystroke(base, LOCAL, 0, BigInt(at), ch,
+    { bytes: BigInt(bytes), steps: LIMITS.steps }).tag === 'Returned';
   let lo = 0, hi = 1 << 30;
   if (!attempt(hi)) throw new Error('keystroke fails at 1 GiB');
   while (hi - lo > 4096) { const mid = Math.floor((lo + hi) / 2); if (attempt(mid)) hi = mid; else lo = mid; }
@@ -189,24 +146,26 @@ function heapPeak(b, base, at, ch) {
 
 try {
   const { load } = await import('./sdk/index.js');
-  const b = await load(await fetch('./sdk/compute.wasm'));
+  const { digest } = await import('./sdk/artifact.js');
+  const { values } = await import('./sdk/codec.js');
+  const binding = await load(await fetch('./sdk/compute.wasm'), { digest });
+  const calls = binding.call.modules.calls.entries;
   const get = async name => new Uint8Array(await (await fetch(`./docs/${name}`)).arrayBuffer());
   await log({ kind: 'env', userAgent: navigator.userAgent, crossOriginIsolated, hardwareConcurrency: navigator.hardwareConcurrency });
   const next = rng(0x5A2);
-  const x = enc.encode('x');
   if (wanted('D-blocks')) {
-    await measure(b, 'D-blocks', split(await get('blocks.bin')), x, next);
+    await measure(calls, 'D-blocks', split(await get('blocks.bin')), 'x', next);
   }
-  for (const [doc, ch] of [['D-cap-ascii', x], ['D-cap-wide', enc.encode('é')]]) {
+  for (const [doc, ch] of [['D-cap-ascii', 'x'], ['D-cap-wide', 'é']]) {
     if (!wanted(doc)) continue;
-    const base = await get(`${doc}.bin`);
-    const typing = await get(`${doc}-typing.bin`);
-    if (base.length > D_CAP || typing.length >= base.length) {
+    const base = values.bytes.decode(await get(`${doc}.bin`));
+    const typing = values.bytes.decode(await get(`${doc}-typing.bin`));
+    if (encodedSize(base) > D_CAP || typing.length >= base.length) {
       throw new Error(`${doc} fixture sizes are wrong: ${base.length}, ${typing.length}`);
     }
-    await measure(b, doc, [base], ch, next, [typing], D_CAP);
-    const at = next(scalars(b, base) + 1);
-    await log({ kind: 'heap', doc, call: 'keystroke', at, peak_bytes: heapPeak(b, base, at, ch), encoded_bytes: base.length });
+    await measure(calls, doc, [base], ch, next, [typing], D_CAP);
+    const at = next(scalars(calls, base) + 1);
+    await log({ kind: 'heap', doc, call: 'keystroke', at, peak_bytes: heapPeak(calls, base, at, ch), encoded_bytes: encodedSize(base) });
   }
   await post('/done', {});
 } catch (err) {

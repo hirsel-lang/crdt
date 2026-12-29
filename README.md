@@ -607,7 +607,7 @@ first that a published `hirsel.ai/crdt` writes.
 
 `bench/` (`local/crdt_bench`, outside the library) measures one keystroke and one remote
 `apply` on D-blocks and D-cap in the native program and in Chrome for Testing through the
-generated binding's `rawInto`. D-one and D-wide are native-only scaling measurements.
+generated binding’s typed calls. D-one and D-wide are native-only scaling measurements.
 
 D-cap exercises one text with 5,000 short ASCII runs and one with four settled multibyte
 runs. Each random-index fixture reserves 128 bytes for one edit. The typing fixtures also
