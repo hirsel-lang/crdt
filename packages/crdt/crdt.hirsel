@@ -2578,14 +2578,11 @@ fn anchor_at(b: Bytes, at: u64) -> Anchor {
 }
 
 fn holds_mark(t: Text, site: u32, counter: u32) -> bool {
-    let n = piece_count(t.marks)
-    let mut i: u64 = 0
-    while i < n {
-        let p = piece_at(t.marks, i)
-        if p.site == site && p.counter == counter {
+    let id = pair(widen(site), widen(counter))
+    for i in 0u64 .. piece_count(t.marks) {
+        if long(t.marks, 4 + i * PIECE) == id {
             return true
         }
-        i += 1
     }
     false
 }
