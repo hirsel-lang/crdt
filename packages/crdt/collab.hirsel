@@ -519,10 +519,11 @@ pub fn replica_compact(mut r: Replica, at_epoch: u64) -> Result[(), ReplicaError
         }
     }
     let mut history = clone(r.undo)
+    let mut near = Living(before: list.new(), after: list.new())
     for i in 0u64 .. list.len(history) {
         for j in 0u64 .. list.len(history[i].removed) {
             let at = history[i].removed[j].place
-            history[i].removed[j].place = reanchor(carried, at)
+            history[i].removed[j].place = reanchor_by(carried, at, mut near)
         }
     }
     compact(mut carried, at_epoch) ?=> |e| Structure(e)

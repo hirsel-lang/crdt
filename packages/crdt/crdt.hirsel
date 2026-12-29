@@ -1985,6 +1985,69 @@ pub fn reanchor(t: Text, a: Anchor) -> Anchor {
     }
 }
 
+// For every run, the nearest live run before it and after it, as its position plus one.
+type Living {
+    before: List[u64],
+    after: List[u64]
+}
+
+fn living(t: Text) -> Living {
+    let end = stop(t)
+    let mut before: List[u64] = list.new()
+    let mut after: List[u64] = list.new()
+    list.fill(mut before, end, 0)
+    list.fill(mut after, end, 0)
+    let mut last: u64 = 0
+    let mut r: u64 = 0
+    while r < end {
+        before[r] = last
+        if run(t, r).flags & DEAD == 0 {
+            last = r + 1
+        }
+        r = next(t, r)
+    }
+    last = 0
+    while r > 0 {
+        r = prev(t, r)
+        after[r] = last
+        if run(t, r).flags & DEAD == 0 {
+            last = r + 1
+        }
+    }
+    Living(before, after)
+}
+
+// `reanchor` for many anchors of one text. `near` starts empty and is filled when the first of
+// them needs it.
+fn reanchor_by(t: Text, a: Anchor, mut near: Living) -> Anchor {
+    let Some(x) = anchor_id(a) else {
+        return a
+    }
+    let Some((r, _k)) = find(t, x) else {
+        return a
+    }
+    if run(t, r).flags & DEAD == 0 {
+        return a
+    }
+    if list.is_empty(near.before) {
+        near = living(t)
+    }
+    if let After(_) = a {
+        let q = near.before[r]
+        if q == 0 {
+            return Start
+        }
+        let y = run(t, q - 1)
+        return After(make_id(y.site, y.counter + y.ids - 1))
+    }
+    let q = near.after[r]
+    if q == 0 {
+        End
+    } else {
+        Before(first_id(t, q - 1))
+    }
+}
+
 pub fn head(t: Text) -> Anchor {
     if stop(t) == 0 {
         End
@@ -3073,13 +3136,14 @@ pub fn compact(mut t: Text, at_epoch: u64) -> Result[(), StructureError] {
             area: list.with_capacity(list.len(t.marks) - (4 + n * PIECE)),
         )
     }
+    let mut near = Living(before: list.new(), after: list.new())
     let mut i: u64 = 0
     while i < n {
         let mut p = piece_at(t.marks, i)
         let from_start = code(p.start) == code(Start)
         let to_end = code(p.end) == code(End)
-        p.start = reanchor(t, p.start)
-        p.end = reanchor(t, p.end)
+        p.start = reanchor_by(t, p.start, mut near)
+        p.end = reanchor_by(t, p.end, mut near)
         // A piece from `Start` whose end moves to `Start`, or to `End` whose start moves to
         // `End`, stays as a closed edge; no other piece may come out with that shape.
         if !closed(p)
