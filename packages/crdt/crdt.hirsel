@@ -2608,9 +2608,13 @@ fn same_piece(marks: Bytes, p: Piece, op: Mark) -> bool {
 
 // A held piece with the mark's stamp, key and value.
 fn same_content(marks: Bytes, p: Piece, op: Mark) -> bool {
-    if p.stamp != op.stamp
-        || list.compare_bytes(string.as_bytes(op.key), list.slice(marks, p.key_at, p.value_at))
-            != Equal {
+    p.stamp == op.stamp && same_setting(marks, p, op)
+}
+
+// A held piece with the mark's key and value.
+fn same_setting(marks: Bytes, p: Piece, op: Mark) -> bool {
+    if list.compare_bytes(string.as_bytes(op.key), list.slice(marks, p.key_at, p.value_at))
+        != Equal {
         return false
     }
     same_as(marks, p, op.value)
@@ -3510,15 +3514,16 @@ fn rebase_delete(mut t: Text, mut out: List[Op], x: Delete) {
 }
 
 // For each piece of `from` with the mark's ID, one result for each stretch of it that `t` does
-// not hold under that ID; `c` is `t`'s clock as the rebase started.
+// not hold under that ID; `c` is `t`'s clock as the rebase started. The stamp comes from the
+// pending mark, which an earlier rebase may have lowered since `from` took its piece.
 fn rebase_mark(mut t: Text, mut out: List[Op], from: Text, x: Mark, c: u32) {
     let n = piece_count(from.marks)
     let id = pair(widen(x.id.site), widen(x.id.counter))
+    let stamp: u32 = int.narrow(order.min(widen(x.stamp), widen(c) + 1))
     let mut i: u64 = 0
     while i < n {
         if long(from.marks, 4 + i * PIECE) == id {
             let p = piece_at(from.marks, i)
-            let stamp: u32 = int.narrow(order.min(widen(p.stamp), widen(c) + 1))
             let start = carried(t, from, p.start)
             let end = carried(t, from, p.end)
             rebase_piece(mut t, mut out, x, stamp, start, end)
@@ -3527,7 +3532,7 @@ fn rebase_mark(mut t: Text, mut out: List[Op], from: Text, x: Mark, c: u32) {
     }
 }
 
-fn rebase_piece(mut t: Text, mut out: List[Op], x: Mark, lowered: u32, from: Anchor, to: Anchor) {
+fn rebase_piece(mut t: Text, mut out: List[Op], x: Mark, stamp: u32, from: Anchor, to: Anchor) {
     let (s0, e) = match (point(t, from), point(t, to)) {
         (Some(a), Some(b)) => (a, b),
         (None | Some(..), None | Some(..)) => return,
@@ -3536,8 +3541,6 @@ fn rebase_piece(mut t: Text, mut out: List[Op], x: Mark, lowered: u32, from: Anc
     if s0 >= e && !edge {
         return
     }
-    // Every piece of a mark has one stamp, so a result takes that of a piece `t` holds.
-    let mut stamp = lowered
     let mut held: List[(u64, u64, Anchor, Anchor)] = list.new()
     let n = piece_count(t.marks)
     let id = pair(widen(x.id.site), widen(x.id.counter))
@@ -3545,11 +3548,15 @@ fn rebase_piece(mut t: Text, mut out: List[Op], x: Mark, lowered: u32, from: Anc
     while i < n {
         if long(t.marks, 4 + i * PIECE) == id {
             let p = piece_at(t.marks, i)
+            // `t` may come from an untrusted peer: under its other mark of this ID, this one has
+            // no place.
+            if p.stamp != stamp || !same_setting(t.marks, p, x) {
+                return
+            }
             // A closed edge `t` holds was committed.
             if edge && code(p.start) == code(from) && code(p.end) == code(to) {
                 return
             }
-            stamp = p.stamp
             let ps = option.unwrap(point(t, p.start))
             let pe = option.unwrap(point(t, p.end))
             if ps < e && pe > s0 {
@@ -3591,8 +3598,8 @@ fn rebase_piece(mut t: Text, mut out: List[Op], x: Mark, lowered: u32, from: Anc
 fn rebase_stretch(mut t: Text, mut out: List[Op], x: Mark, stamp: u32, start: Anchor, end: Anchor) {
     let moved = mark_copy(x, t.epoch, stamp, start, end)
     let mut edits: List[Edit] = list.new()
-    // The anchors are `t`'s, the stretch overlaps no held piece of the mark and the stamp is
-    // theirs, so only a held mark with this ID and another key or value is refused.
+    // The anchors are `t`'s, the stamp is at most one above its clock, and the stretch overlaps
+    // no held piece of the ID, all of which have this stamp, key and value.
     let accepted = match apply_mark(mut t, mut edits, moved) {
         Ok(()) => true,
         Error(_) => false,

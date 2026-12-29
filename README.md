@@ -373,13 +373,15 @@ It has no error: an operation with no place in `t` has no result.
   results are applied the piece is whole again.
   - An anchor on an element `t` lacks moves by the `reanchor` rule, read in `from` with "live"
     as "held by `t`".
-  - If `t` holds a piece of that ID, every result for the ID takes its stamp. Otherwise the
-    stamp is the smaller of the piece's stamp and one more than `t`'s clock when the call
-    started. So no result is `Ahead`.
+  - The stamp is the smaller of the pending operation's stamp and one more than `t`'s clock
+    when the call started, so no result is `Ahead`. All pieces of a mark keep one stamp: no
+    epoch operation lowers a text's clock, and both halves of a split keep it, so from its
+    first rebase on a pending mark's stamp is at most `clock + 1` in every later text, and no
+    later rebase changes it.
   - A result whose start is not before its end is dropped, unless it is a closed edge. So is a
     closed edge that `t` holds.
-  - The call stops the program if `t` holds the ID with another key or value: two authors have
-    used one site.
+  - If `t` holds the ID with another stamp, key or value, the mark has no place in `t` and no
+    result, like an insert whose IDs `t` already holds. Only a wrong or hostile `t` does.
 
 A client calls it in two situations (DESIGN §5.4).
 
@@ -389,9 +391,9 @@ applied in order and the pending deletes left out. It applies the epoch operatio
 carried texts with the arguments from the log. For each block that results it calls `rebase`
 with `t` a copy of the new confirmed text, `from` the carried text of that block and `pending`
 the pending list of the blocks the operation took. For a `join` the two lists are merged by
-counter, and a delete stays directly after the operation it followed in its own list. Build the
-carried text anew for each operation. One kept from the operation before still has the marks'
-first stamps, and a mark can then rank above a later one of the same key and author.
+counter, and a delete stays directly after the operation it followed in its own list. A
+client may take a carried text on through the next operation if it applies no peer's operation
+to it.
 
 **After a loss.** When a call is refused for a reason other than `Stale`, `Missing` or `Ahead`,
 its operations are lost. The client removes them from the pending list and calls `rebase` with
@@ -731,10 +733,11 @@ The clients submit in a random order.
   pending scalars in the same gap.
 - (b) `spans` equal the model's. The model reads a scalar in a gap that `compact` collapsed as
   right of every `After` anchor and left of every `Before` anchor that rested on a tombstone
-  there, and reads each pending mark with the one stamp that all its pieces were submitted
-  with. Two more exceptions for a pending scalar: a piece of a mark that committed before the
-  pending scalar the mark is anchored to has its edge at the junction, and a mark that reaches
-  both ends of a text covers the junction once `join` has swapped its halves.
+  there, and reads each pending mark with the smaller of its stamp and one more than the
+  confirmed clock, which every piece submitted of it must carry. Two more exceptions for a
+  pending scalar: a piece of a mark that committed before the pending scalar the mark is
+  anchored to has its edge at the junction, and a mark that reaches both ends of a text covers
+  the junction once `join` has swapped its halves.
 - (c) Every anchor passed through `reanchor` before `compact`, and through the `join` rewrite,
   resolves to the index it had.
 - (d) Each pending scalar comes out for exactly one block and is accepted there.
@@ -774,8 +777,8 @@ The fixed cases read the Place's text and spans, each derived by hand from DESIG
 `epochs` is red against a `rebase` that drops a pending closed edge, checked by hand: the
 pending cut-mark case fails, and no generated seed does, so that case alone catches it. Its
 generated law is red against a `rebase` that drops the rest of a piece whose middle `t` holds
-(seed 5), and against one that gives the rest of a mark another stamp than the piece `t` holds
-(seed 494).
+(seed 5), and against one that takes the stamp from the piece `t` holds, or else from the one
+in `from` (seed 125; without the check of the submitted stamps, a wrong value at seed 253).
 
 ### `hostile`
 
@@ -792,7 +795,9 @@ generated law is red against a `rebase` that drops the rest of a piece whose mid
   checksum made good, for the fixture, the fixture settled and edited again, and seeds 0–7 of
   `converge`. Each must be refused, or be a text that passes `verify` and survives `read`,
   `spans`, `ids`, `anchor`, `resolve`, `compare`, `reanchor` and both index conversions at every
-  index. It must also verify again after local edits and `compact`.
+  index. It must also verify again after local edits and `compact`. And a client whose pending
+  mark the genuine text holds all but the end of rebases onto it: that must not fault, and the
+  text must accept every result.
 
 Every other law also goes through the saved form: after every third step of a trace, or about 500
 times over a long one, one replica goes on from its save, `Plain` and `Deflate` in turn, and the models read each replica's elements

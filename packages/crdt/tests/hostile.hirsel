@@ -5,12 +5,15 @@
 //   condition, and `load` must give the documented refusal. The unbroken save must load.
 // - Every truncation and every single-byte flip of a genuine save, with its checksum made good,
 //   is refused or is a `Text` that `verify` accepts, that every operation accepts without a
-//   fault, and that still verifies after local edits, a delivered op and a compaction.
+//   fault, and that still verifies after a rebase onto it, local edits, a delivered op and a
+//   compaction.
 const ROOM: u64 = 1048576
 
-// A text with two sites, a tombstone in the middle of a run and one held mark: it has live and
-// dead runs, a run with both origins and a held mark.
-fn fixture() -> Result[crdt.Text, String] {
+// A text with two sites, a tombstone in the middle of a run and three held marks: it has live and
+// dead runs, a run with both origins, and a bold of stamp 2 under a clock of 3. Then a client's
+// text and its pending bold, of which the first text holds all but the last scalar: a changed
+// key, value or stamp of the held piece leaves a rest that must not go out.
+fn fixture() -> Result[(crdt.Text, crdt.Text, List[crdt.Op]), String] {
     let mut t = crdt.new(3)
     let mut a = crdt.Author(site: 1, counter: 0)
     let mut b = crdt.Author(site: 2, counter: 0)
@@ -24,14 +27,36 @@ fn fixture() -> Result[crdt.Text, String] {
     let Ok(()) = crdt.delete(mut t, mut ops, 5, 2) else {
         return Error("fixture: delete refused")
     }
-    let v: Bytes = [7u8]
-    let Ok(()) = crdt.mark(mut t, mut a, mut ops, 1, 4, "b", Some(v), trace.expansion(0)) else {
-        return Error("fixture: mark refused")
+    let Ok(()) = crdt.mark(mut t, mut b, mut ops, 0, 2, "k", Some([7u8]), trace.expansion(0)) else {
+        return Error("fixture: first mark refused")
+    }
+    let mut from = clone(t)
+    let mut client = crdt.Author(site: 1, counter: a.counter)
+    let mut pending: List[crdt.Op] = list.new()
+    let Ok(
+        (),
+    ) = crdt.mark(
+        mut from,
+        mut client,
+        mut pending,
+        1,
+        5,
+        "b",
+        Some([7u8]),
+        trace.expansion(0),
+    ) else {
+        return Error("fixture: pending mark refused")
+    }
+    let Ok(()) = crdt.mark(mut t, mut a, mut ops, 1, 4, "b", Some([7u8]), trace.expansion(0)) else {
+        return Error("fixture: second mark refused")
+    }
+    let Ok(()) = crdt.mark(mut t, mut b, mut ops, 0, 2, "l", Some([7u8]), trace.expansion(0)) else {
+        return Error("fixture: third mark refused")
     }
     if !crdt.verify(t) {
         return Error("fixture: verify refused a genuine text")
     }
-    Ok(t)
+    Ok((t, from, pending))
 }
 
 // Two runs of one element by site 1, counters 0 and 2, `a` then `b`, under a mark over both.
@@ -249,8 +274,23 @@ fn load_refuses_each_broken_condition() -> Result[(), String] {
     }
 }
 
-// Every operation on an accepted text, then `verify` again. A fault here is the bug.
-fn exercise(take t: crdt.Text) -> Result[(), String] {
+// A client that saw the genuine text as `from` rebases onto the accepted one, which may hold its
+// mark's ID with another stamp, key or value. Then every operation on the accepted text. `verify`
+// after each part. A fault here is the bug.
+fn exercise(take t: crdt.Text, from: crdt.Text, pending: List[crdt.Op]) -> Result[(), String] {
+    let mut rebased = clone(t)
+    let mut moved: List[crdt.Op] = list.new()
+    crdt.rebase(mut rebased, mut moved, from, pending)
+    if !crdt.verify(rebased) {
+        return Error("a rebase onto an accepted text left one verify refuses")
+    }
+    let mut fresh = clone(t)
+    for op in moved {
+        let mut edits: List[crdt.Edit] = list.new()
+        let Ok(()) = crdt.apply(mut fresh, mut edits, op) else {
+            return Error("an accepted text refused an operation rebased onto it")
+        }
+    }
     let mut t = t
     let n = crdt.len(t)
     let mut s = string.new()
@@ -307,19 +347,31 @@ fn exercise(take t: crdt.Text) -> Result[(), String] {
     Ok(())
 }
 
-fn accepted(b: Bytes, what: String, kind: String, at: u64) -> Result[(), String] {
+fn accepted(
+    b: Bytes,
+    from: crdt.Text,
+    pending: List[crdt.Op],
+    what: String,
+    kind: String,
+    at: u64,
+) -> Result[(), String] {
     match crdt.load(b, ROOM) {
         Ok(t) => {
             if !crdt.verify(t) {
                 return label(Error("load gave a text verify refuses"), what, kind, at)
             }
-            label(exercise(take t), what, kind, at)
+            label(exercise(take t, from, pending), what, kind, at)
         },
         Error(_) => Ok(()),
     }
 }
 
-fn sweep(t: crdt.Text, what: String) -> Result[(), String] {
+fn sweep(
+    t: crdt.Text,
+    from: crdt.Text,
+    pending: List[crdt.Op],
+    what: String,
+) -> Result[(), String] {
     let good = trace.saved(t)
     let end = list.len(good) - 4
     let masks: List[u8] = [0x01u8, 0x80u8, 0xFFu8]
@@ -328,13 +380,13 @@ fn sweep(t: crdt.Text, what: String) -> Result[(), String] {
         let mut cut: Bytes = list.new()
         list.append(mut cut, list.slice(good, 0, i))
         trace.seal(mut cut)
-        accepted(cut, what, "truncation", i)?
+        accepted(cut, from, pending, what, "truncation", i)?
         for m in masks {
             let mut b: Bytes = list.new()
             list.append(mut b, list.slice(good, 0, end))
             let _ = list.set(mut b, i, good[i] ^ m)
             trace.seal(mut b)
-            accepted(b, what, "flip", i)?
+            accepted(b, from, pending, what, "flip", i)?
         }
         i += 1
     }
@@ -359,8 +411,8 @@ const SEEDS: u64 = 8
 
 @test
 fn load_gates_every_flipped_or_cut_save() -> Result[(), String] {
-    let mut t = fixture()?
-    sweep(t, "fixture")?
+    let (mut t, from, pending) = fixture()?
+    sweep(t, from, pending, "fixture")?
     // The same text settled, then edited inside its settled runs.
     let mut a = crdt.Author(site: 3, counter: 0)
     let mut ops: List[crdt.Op] = list.new()
@@ -373,14 +425,14 @@ fn load_gates_every_flipped_or_cut_save() -> Result[(), String] {
     let Ok(()) = crdt.delete(mut t, mut ops, 3, 1) else {
         return Error("fixture: delete after compact refused")
     }
-    sweep(t, "settled fixture")?
+    sweep(t, from, pending, "settled fixture")?
     let mut seed: u64 = 0
     while seed < SEEDS {
         let rp = trace.run(gen.generate(seed).trace)
         if !crdt.verify(rp.texts[0]) {
             return Error("verify refused a genuine generated text")
         }
-        sweep(rp.texts[0], "seed \(seed)")?
+        sweep(rp.texts[0], rp.texts[0], rp.log, "seed \(seed)")?
         seed += 1
     }
     Ok(())

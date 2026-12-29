@@ -614,8 +614,6 @@ pub type Client {
     replica: u32,
     // The client submitted the last of its operations after this many epoch operations.
     slot: u64,
-    // It may take one carried text through a `split` and the `join` after it.
-    keeps: bool,
     // Its replica of the final block.
     last: u32
 }
@@ -928,12 +926,7 @@ pub fn epochs(seed: u64) -> Epochs {
     while ci < nc {
         list.push(
             mut clients,
-            Client(
-                replica: narrow(sites + 1 + ci),
-                slot: slots[ci],
-                keeps: s.keeps[ci],
-                last: narrow(s.cb[ci][0]),
-            ),
+            Client(replica: narrow(sites + 1 + ci), slot: slots[ci], last: narrow(s.cb[ci][0])),
         )
         ci += 1
     }

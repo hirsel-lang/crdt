@@ -1197,9 +1197,7 @@ fn confirmed_clock(c: gen.Epochs, m: model.Model) -> u32 {
 }
 
 // The stamp each of the model's marks reads with. A pending mark carries the smaller of its
-// stamp and the confirmed clock plus one. One that a client followed on a carried text it
-// kept may carry a greater one, up to its own stamp: that of the first piece it submitted.
-// Every piece submitted of a mark carries the same stamp.
+// stamp and the confirmed clock plus one, and so does every piece submitted of it.
 fn stamps(c: gen.Epochs, m: model.Model) -> Result[List[u32], String] {
     let cap = confirmed_clock(c, m) + 1
     let mut out: List[u32] = list.new()
@@ -1207,21 +1205,13 @@ fn stamps(c: gen.Epochs, m: model.Model) -> Result[List[u32], String] {
         let mut want = h.stamp
         if h.site > c.sites {
             want = std.order.min(want, cap)
-            let mut first: Option[u32] = None
             for s in c.sent {
-                if s.count == 0 && s.id.site == h.site && s.id.counter == h.counter {
-                    let known = option.unwrap_or(first, s.stamp)
-                    if s.stamp != known {
-                        return Error("(b) two pieces of a mark were submitted with two stamps")
-                    }
-                    first = Some(known)
-                }
-            }
-            if let Some(known) = first {
-                if known < want || known > h.stamp || (known > want && !keeps(c, h.site)) {
+                if s.count == 0
+                    && s.id.site == h.site
+                    && s.id.counter == h.counter
+                    && s.stamp != want {
                     return Error("(b) a mark was submitted with a stamp that is not its own")
                 }
-                want = known
             }
         }
         list.push(mut out, want)
@@ -1229,17 +1219,8 @@ fn stamps(c: gen.Epochs, m: model.Model) -> Result[List[u32], String] {
     Ok(out)
 }
 
-fn keeps(c: gen.Epochs, site: u32) -> bool {
-    for cl in c.clients {
-        if cl.replica + 1 == site {
-            return cl.keeps
-        }
-    }
-    false
-}
-
 // (b) Every live element reads each key as the model does when each pending mark carries
-// the stamp it was submitted with, a pending scalar within the stated exceptions apart.
+// its lowered stamp, a pending scalar within the stated exceptions apart.
 fn painted(c: gen.Epochs, t: crdt.Text, live: List[crdt.Id]) -> Result[(), String] {
     let m = c.models[c.all]
     let rank = model.ranks(m)
