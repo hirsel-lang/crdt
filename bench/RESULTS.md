@@ -590,6 +590,25 @@ time before, 12 pairs in Chrome:
 "Kernel" compares two builds that both use encoded calls. "Kernel and calls" compares with the older build and
 typed calls, which is what the tables measured before.
 
+## Leaves of `String`
+
+Leaves used to hold `Bytes`, and every read checked their UTF-8 again. They now hold `String`, so a read only
+copies. Scalars and UTF-16 units are counted a word at a time. User cycles on 2026-12-29 for the 259,000-edit
+trace of `hirsellang`'s `crdt-fugue-text-replay` (a mixed-width document of 97,913 bytes) and its 64,000 remote
+edits: medians of 11 paired ratios in rotated order, each run pinned to a performance core of an i9-13900 that
+other work shared.
+
+| Work | Now / before | Now / y-crdt 0.28.2 |
+|---|---:|---:|
+| 259,000 local edits | 1.02 | 0.015 |
+| 64,000 remote edits | 1.03 | 0.52 |
+| 256 reads of the whole text | 0.033 | 0.13 |
+| 128 saves (`Plain`) | 0.98 | 1.34 |
+| 32 loads | 0.72 | 0.30 |
+
+An edit inside a leaf's text now moves the text after it twice, through `held`, which is the cost in the first
+two rows.
+
 ## Speed against Loro
 
 Replay time in milliseconds on 2026-12-22, and the time over Loro's. "Before" is the kernel that kept

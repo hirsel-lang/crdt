@@ -539,7 +539,8 @@ Leaves are named by a **handle** that never changes, and their document order is
 | `scalars`, `units` | The live scalars and UTF-16 units of the whole text. |
 | `runs` | Space for 64 records of 40 bytes per leaf, by handle; the used ones come first, in document order. Ten `u32` fields: `site`, `counter`, `ids`, `units16`, `bytes`, `flags`, `left.site`, `left.counter`, `right.site`, `right.counter`. `flags` bit 0 means dead and bit 1 means settled. An absent origin has site `0xFFFF_FFFF` and counter 0. |
 | `counts` | The runs in use in each leaf, by handle. |
-| `texts` | The UTF-8 of each leaf's live scalars, by handle. |
+| `texts` | The live scalars of each leaf as a `String`, by handle, so a read copies them without checking their UTF-8 again. |
+| `held` | Empty between edits. An edit inside a leaf's text keeps the text after it here while it moves. |
 | `order`, `places` | The handles in document order, and each handle's position there. |
 | `weights` | Each leaf's live scalars in the high 32 bits and its UTF-16 units in the low, in document order. |
 | `sums` | A Fenwick tree over the totals of each 16 `weights`. |
