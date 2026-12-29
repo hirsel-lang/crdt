@@ -440,6 +440,25 @@ from matches: with zlib, Huffman codes alone make `lengths` 3 to 19% smaller tha
 `counters` the same size to 5% larger. `lengths` therefore goes through `std.flate.huffman_only()`: over the six
 texts 37,892 bytes became 35,301, for 70% fewer instructions on that column. The tables above are from before. Text at level 4 is 1.8% smaller in `rustcode`, for 29% more time on the text.
 
+A native save was still held up by branches it could not guess: which of several short ways leads to the next
+run, how many bytes a number takes, and which entry of a trail is the origin. Those choices are now made by
+arithmetic, and a resumed run's right origin is looked for first among the runs that were resumed around it. The
+runs of a leaf are read from a copy of that leaf's list. Every save is byte for byte what it was: 321,165 plain
+saves and as many deflated, of random edits, epochs, dropped operations and text by many authors with splits, joins
+and compactions, are equal. Plain saves on a P-core of a shared i9-13900, medians of 11 interleaved rounds:
+
+| Trace | Cycles, now / before | Instructions | Branch misses, thousands, before | Now |
+|---|---:|---:|---:|---:|
+| sequential/automerge-paper | 0.82 | 1.00 | 23.7 | 11.6 |
+| sequential/seph-blog1 | 0.79 | 1.01 | 40.3 | 18.3 |
+| sequential/rustcode | 0.84 | 1.02 | 22.0 | 10.7 |
+| sequential/json-crdt-patch | 0.83 | 1.00 | 6.1 | 2.2 |
+| sequential/sveltecomponent | 0.83 | 1.01 | 8.4 | 2.9 |
+
+In Wasm nothing is gained: over 300 interleaved pairs a trace in Node 25.2.1, settled saves are at 0.99 to 1.03
+and the first 9 at 0.97 to 1.05. About 30% of a plain save there is its CRC-32, which the compiler computes a byte
+at a time.
+
 ### Where a load spends its time
 
 A native load of `rustcode` took 16.0 million instructions, about 1,280 a run. Reading the columns into run
