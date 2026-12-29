@@ -1482,3 +1482,33 @@ fn deleted_quote_reanchors_through_compact_against_the_model() -> Result[(), Str
     assert(model.content(oracle) == "YabX")
     Ok(())
 }
+
+@test
+fn pending_delete_survives_compact_rebase_against_the_model() -> Result[(), String] {
+    let mut server = crdt.new(4)
+    let mut peer_author = crdt.Author(site: 62, counter: 0)
+    let mut seed: List[crdt.Op] = list.new()
+    crdt.insert(mut server, mut peer_author, mut seed, 0, "abc") ?=> |_| "seed"
+    let mut r = crdt.new_replica(61, 4)
+    crdt.receive(mut r, seed) ?=> |_| "seed replica"
+    let _ = crdt.local_delete(mut r, 1, 1) ?=> |_| "offline delete"
+    let mut peer: List[crdt.Op] = list.new()
+    crdt.insert(mut server, mut peer_author, mut peer, 0, "Y") ?=> |_| "peer insert"
+    crdt.receive(mut r, peer) ?=> |_| "peer delivery"
+    crdt.replica_compact(mut r, 5) ?=> |_| "compact and rebase"
+
+    let mut oracle = model.new(4)
+    let _ = model.type_text(mut oracle, 62, 0, 0, "abc")
+    let mut local_state = model.new(4)
+    let _ = model.type_text(mut local_state, 62, 0, 0, "abc")
+    let local = model.erase(mut local_state, 1, 1)
+    let mut peer_state = model.new(4)
+    let _ = model.type_text(mut peer_state, 62, 0, 0, "abc")
+    let y = model.type_text(mut peer_state, 62, 3, 0, "Y")
+    let _ = model.apply(mut oracle, local) ?=> |_| "model local delete"
+    let _ = model.apply(mut oracle, y) ?=> |_| "model peer insert"
+    assert(epoch_plain(crdt.confirmed(r)) == "Yabc")
+    assert(epoch_plain(crdt.optimistic(r)) == model.content(oracle))
+    assert(model.content(oracle) == "Yac")
+    Ok(())
+}
