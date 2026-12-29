@@ -709,11 +709,19 @@ pub fn undo(mut r: Replica) -> Result[u64, ReplicaError] {
     if !list.is_empty(step.inserts) {
         let mut spans: List[IdSpan] = list.new()
         for span in step.inserts {
-            let first = widen(span.id.counter)
-            for i in 0u64 .. widen(span.count) {
-                if let Live(_) = locate(r.optimistic, make_id(span.id.site, first + i)) {
-                    push_span(mut spans, span.id.site, first + i, 1)
+            let mut c = widen(span.id.counter)
+            let end = c + widen(span.count)
+            while c < end {
+                let Some((row, k)) = find(r.optimistic, make_id(span.id.site, c)) else {
+                    c += 1
+                    continue
                 }
+                let y = run(r.optimistic, row)
+                let n = order.min(y.ids - k, end - c)
+                if y.flags & DEAD == 0 {
+                    push_span(mut spans, span.id.site, c, n)
+                }
+                c += n
             }
         }
         if !list.is_empty(spans) {
@@ -727,22 +735,44 @@ pub fn undo(mut r: Replica) -> Result[u64, ReplicaError] {
         let mut author = r.author
         let first = widen(author.counter)
         let mut i: u64 = 0
+        let mut found: Option[u64] = None
+        if !list.is_empty(step.removed) {
+            found = resolve(r.optimistic, step.removed[0].place)
+        }
         while i < list.len(step.removed) {
-            let Some(at) = resolve(r.optimistic, step.removed[i].place) else {
+            let Some(at) = found else {
                 return Error(ReplayGap(step.batch))
             }
             let mut part = string.new()
             let start = i
-            while i < list.len(step.removed)
-                && resolve(r.optimistic, step.removed[i].place) == Some(at) {
+            while i < list.len(step.removed) && found == Some(at) {
                 string.push_char(mut part, step.removed[i].ch)
                 i += 1
+                if i < list.len(step.removed) {
+                    found = resolve(r.optimistic, step.removed[i].place)
+                }
             }
             insert(mut next, mut author, mut ops, at + start, part) ?=> |e| Edit(e)
         }
-        let removed = clone(step.removed)
+        // The author's own restored IDs, each stretch with the ID it now begins at.
+        let mut moved: List[(u64, u64, u64)] = list.new()
+        for j in 0u64 .. list.len(step.removed) {
+            let x = step.removed[j].id
+            if x.site == author.site {
+                let c = widen(x.counter)
+                let m = list.len(moved)
+                if m > 0 {
+                    let (lo, hi, to) = moved[m - 1]
+                    if hi == c && to + (hi - lo) == first + j {
+                        moved[m - 1] = (lo, c + 1, to)
+                        continue
+                    }
+                }
+                list.push(mut moved, (c, c + 1, first + j))
+            }
+        }
         for k in 0u64 .. n - 1 {
-            follow_restored(mut r.undo[k].inserts, removed, author.site, first)
+            follow_restored(mut r.undo[k].inserts, moved, author.site)
         }
         r.author = author
         r.optimistic = next
@@ -763,30 +793,27 @@ fn contains_scalar(span: IdSpan, x: Id) -> bool {
 }
 
 // Restored local text still belongs to the older insertion's undo step.
-fn follow_restored(mut spans: List[IdSpan], removed: List[Removed], site: u32, first: u64) {
-    if list.is_empty(spans) {
-        return
-    }
+fn follow_restored(mut spans: List[IdSpan], moved: List[(u64, u64, u64)], site: u32) {
     let mut added: List[IdSpan] = list.new()
-    for i in 0u64 .. list.len(removed) {
-        let x = removed[i].id
-        if x.site == site {
-            for j in 0u64 .. list.len(spans) {
-                if contains_scalar(spans[j], x) {
-                    let span = list.remove(mut spans, j)
-                    let lo = widen(span.id.counter)
-                    let hi = lo + widen(span.count)
-                    let c = widen(x.counter)
-                    if c > lo {
-                        push_span(mut spans, site, lo, c - lo)
-                    }
-                    if c + 1 < hi {
-                        push_span(mut spans, site, c + 1, hi - c - 1)
-                    }
-                    push_span(mut added, site, first + i, 1)
-                    break
-                }
+    for (from, end, to) in moved {
+        let mut j: u64 = 0
+        while j < list.len(spans) {
+            let lo = widen(spans[j].id.counter)
+            let hi = lo + widen(spans[j].count)
+            let a = order.max(lo, from)
+            let b = order.min(hi, end)
+            if spans[j].id.site != site || a >= b {
+                j += 1
+                continue
             }
+            let _ = list.remove(mut spans, j)
+            if a > lo {
+                push_span(mut spans, site, lo, a - lo)
+            }
+            if b < hi {
+                push_span(mut spans, site, b, hi - b)
+            }
+            push_span(mut added, site, to + (a - from), b - a)
         }
     }
     for a in added {
