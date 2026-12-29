@@ -429,13 +429,13 @@ pub fn replica_compact(mut r: Replica, at_epoch: u64) -> Result[(), ReplicaError
     if at_epoch <= epoch(r.confirmed) {
         return Error(Epoch)
     }
-    let from = clone(r.optimistic)
     let mut base = clone(r.confirmed)
     match compact(mut base, at_epoch) {
         Error(e) => return Error(Structure(e)),
         Ok(()) => {},
     }
-    let mut carried = clone(from)
+    let mut carried = clone(r.confirmed)
+    rep_apply_carry(mut carried, r.pending)
     match compact(mut carried, at_epoch) {
         Error(_) => return Error(Epoch),
         Ok(()) => {},
@@ -671,6 +671,20 @@ fn apply_ops(mut t: Text, ops: List[Op]) {
     let mut edits: List[Edit] = list.new()
     for op in ops {
         let _ = apply(mut t, mut edits, op)
+    }
+}
+
+fn rep_apply_carry(mut t: Text, batches: List[Batch]) {
+    let mut edits: List[Edit] = list.new()
+    for b in batches {
+        for op in b.ops {
+            match op {
+                Insert(_) | Mark(_) => {
+                    let _ = apply(mut t, mut edits, clone(op))
+                },
+                Delete(_) => {},
+            }
+        }
     }
 }
 
