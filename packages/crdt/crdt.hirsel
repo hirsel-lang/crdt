@@ -1668,11 +1668,20 @@ fn apply_mark_in(
     }
     match shadowing(t, op, from, to) {
         Some(change) => {
-            let kb = string.as_bytes(op.key)
+            let lo = option.unwrap(resolve(t, op.start))
+            let hi = option.unwrap(resolve(t, op.end))
+            let (wlo, whi) = match window {
+                Some(w) => (order.max(w.from, lo), order.min(w.to, hi)),
+                None => (lo, hi),
+            }
             let fresh = with_mark(t, change, op)
-            let was = key_spans(t, t.marks, kb, window)
-            let now = key_spans(t, fresh, kb, window)
-            changes(t, mut out, t.marks, was, fresh, now, op.key)
+            if wlo < whi {
+                let kb = string.as_bytes(op.key)
+                let w = Some(window_of(t, wlo, whi))
+                let was = key_spans(t, t.marks, kb, w)
+                let now = key_spans(t, fresh, kb, w)
+                changes(t, mut out, t.marks, was, fresh, now, op.key)
+            }
             t.marks = fresh
         },
         None => {},
@@ -2234,10 +2243,17 @@ fn key_range(marks: Bytes, kb: Bytes) -> (u64, u64) {
             hi = mid
         }
     }
-    while hi < n && compare_key(marks, area, hi, kb) == Equal {
-        hi += 1
+    let mut hi_lo = lo
+    let mut hi_hi = n
+    while hi_lo < hi_hi {
+        let mid = (hi_lo + hi_hi) / 2
+        if compare_key(marks, area, mid, kb) != Greater {
+            hi_lo = mid + 1
+        } else {
+            hi_hi = mid
+        }
     }
-    (lo, hi)
+    (lo, hi_lo)
 }
 
 // Which held pieces an accepted mark removes: those of its key with a lesser (stamp, site,
