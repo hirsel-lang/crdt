@@ -74,6 +74,28 @@ jobs:
         local/fetch_traces@1/main/parse_manifest_refuses_malformed_and_traversal_entries
         local/fetch_traces@1/main/verify_digest_rejects_every_single_bit_flip
         local/crdt_laws@1/converge/typing_in_marked_gaps_converges_and_rejoining_restores_every_piece
+        local/crdt_laws@1/collab/bounded_projection_keeps_unicode_values_and_explicit_clear
+        local/crdt_laws@1/collab/definitive_refusal_rebases_a_dependent_later_edit
+        local/crdt_laws@1/collab/explicit_refusal_keeps_authoritative_confirmed_state_separate
+        local/crdt_laws@1/collab/local_undo_deletes_only_own_ids_and_keeps_peer_insert
+        local/crdt_laws@1/collab/loss_waits_for_each_flight_before_rebasing_the_original_draft
+        local/crdt_laws@1/collab/lost_reply_and_compaction_keep_the_retry_visible
+        local/crdt_laws@1/collab/partial_projections_follow_the_fugue_model
+        local/crdt_laws@1/collab/refused_delete_and_refused_origins_leave_no_resurrection
+        local/crdt_laws@1/collab/replay_gap_preserves_state_until_history_recovers
+        local/crdt_laws@1/collab/rich_window_limit_is_atomic_and_shrinking_clamps_both_ends
+        local/crdt_laws@1/collab/settle_requires_exact_batch_bytes_and_keeps_flight_on_mismatch
+        local/crdt_laws@1/collab/transient_refusal_keeps_the_batch_retryable
+        local/crdt_laws@1/collab/two_writers_keep_the_mark_and_collapse_a_deleted_quote_across_compaction
+        local/crdt_laws@1/collab/undo_after_definitive_refusal_does_not_resurrect_the_refused_insert
+        local/crdt_laws@1/collab/undo_delete_allocates_the_full_unicode_counter_range
+        local/crdt_laws@1/collab/undo_failure_keeps_history_and_restoration_tracks_the_original_author
+        local/crdt_laws@1/collab/undo_intersects_the_live_local_ids_after_peer_deletes_and_compaction
+        local/crdt_laws@1/collab/undo_restores_only_uncontested_scalars_around_peer_text
+        local/crdt_laws@1/epochs/deleted_quote_reanchors_through_compact_against_the_model
+        local/crdt_laws@1/epochs/pending_delete_survives_compact_rebase_against_the_model
+        local/crdt_laws@1/epochs/replica_lost_reply_keeps_pending_and_refuses_epoch_rewrite
+        local/crdt_laws@1/epochs/replica_undo_preserves_peer_insert_against_the_independent_model
 
   wasm32:
     name: parity (native and wasm32-unknown-unknown)
