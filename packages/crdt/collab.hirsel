@@ -483,10 +483,8 @@ pub fn settle(mut r: Replica, id: u64, accepted: List[Op]) -> Result[(), Replica
     if !same_ops(r.flight[i].ops, accepted) {
         return Error(Mismatch(id))
     }
-    let mut next = clone(r.confirmed)
-    deliver(mut next, accepted) ?=> |e| Apply(e)
+    deliver_all(mut r.confirmed, accepted) ?=> |e| Apply(e)
     let _ = list.remove(mut r.flight, i)
-    r.confirmed = next
     finish_loss(mut r)
     Ok(())
 }
@@ -653,18 +651,34 @@ fn deliver(mut t: Text, ops: List[Op]) -> Result[(), ApplyError] {
     Ok(())
 }
 
+// All of the operations or none. One that is refused changes nothing, so a lone one needs no
+// copy to fall back on.
+fn deliver_all(mut t: Text, ops: List[Op]) -> Result[(), ApplyError] {
+    if list.len(ops) <= 1 {
+        return deliver(mut t, ops)
+    }
+    let mut next = clone(t)
+    deliver(mut next, ops)?
+    t = next
+    Ok(())
+}
+
 pub fn receive(mut r: Replica, ops: List[Op]) -> Result[(), ReplicaError] {
-    let mut next = clone(r.confirmed)
-    deliver(mut next, ops) ?=> |e| Apply(e)
-    let mut visible = clone(r.optimistic)
-    deliver(mut visible, ops) ?=> |e| Apply(e)
+    if list.is_empty(r.flight) && list.is_empty(r.pending) {
+        // Both hold the same text, so both accept or neither does.
+        deliver_all(mut r.confirmed, ops) ?=> |e| Apply(e)
+        deliver_all(mut r.optimistic, ops) ?=> |e| Apply(e)
+    } else {
+        let mut next = clone(r.confirmed)
+        deliver(mut next, ops) ?=> |e| Apply(e)
+        deliver_all(mut r.optimistic, ops) ?=> |e| Apply(e)
+        r.confirmed = next
+    }
     for op in ops {
         if let Delete(d) = op {
             exclude_removed(mut r.undo, d.spans)
         }
     }
-    r.confirmed = next
-    r.optimistic = visible
     Ok(())
 }
 
