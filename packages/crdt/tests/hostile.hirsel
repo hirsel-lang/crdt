@@ -464,3 +464,41 @@ fn round_trip_interleaved_origins_across_trail_sizes() -> Result[(), String] {
     }
     Ok(())
 }
+
+fn first_of(site: u32) -> Option[crdt.Id] {
+    Some(crdt.Id(site, counter: 0))
+}
+
+// "a" and "b" of one insert share the right origin "r". The "x" between them skips it for "z", as
+// only a peer's op can, so a save that walks back over "x" no longer has "r" on its trail when it
+// reaches "a". The hop of "c" after that must count from where the trail really ends.
+@test
+fn round_trip_a_run_split_by_one_that_skips_its_right_origin() -> Result[(), String] {
+    let mut t = crdt.new(0)
+    let mut out: List[crdt.Edit] = list.new()
+    let rows: List[
+        (u32, Option[crdt.Id], Option[crdt.Id], String),
+    ] = [
+        (9, None, None, "z"),
+        (8, None, first_of(9), "m"),
+        (7, None, first_of(8), "r"),
+        (6, None, first_of(7), "ab"),
+        (1, first_of(6), first_of(9), "x"),
+        (5, None, first_of(9), "c"),
+    ]
+    for (site, left, right, text) in rows {
+        let id = crdt.Id(site, counter: 0)
+        let op = crdt.Insert(epoch: 0, id, left, right, text: string.from(text))
+        crdt.apply(mut t, mut out, Insert(take op)) ?=> |_| "insert of site \(site)"
+    }
+    let mut order = string.new()
+    if !crdt.read(t, mut order, 0, crdt.len(t)) || order != "caxbrmz" {
+        return Error("the runs came out as \(order)")
+    }
+    let saved = trace.saved(t)
+    let restored = crdt.load(saved, ROOM) ?=> |_| "load"
+    if !crdt.verify(restored) || trace.saved(restored) != saved {
+        return Error("a loaded text saves differently")
+    }
+    Ok(())
+}
