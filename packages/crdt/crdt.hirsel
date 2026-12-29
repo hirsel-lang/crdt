@@ -3509,14 +3509,15 @@ fn rebase_delete(mut t: Text, mut out: List[Op], x: Delete) {
     }
 }
 
-// One result for each piece of `from` with the mark's ID; `c` is `t`'s clock as the rebase
-// started.
+// For each piece of `from` with the mark's ID, one result for each stretch of it that `t` does
+// not hold under that ID; `c` is `t`'s clock as the rebase started.
 fn rebase_mark(mut t: Text, mut out: List[Op], from: Text, x: Mark, c: u32) {
     let n = piece_count(from.marks)
+    let id = pair(widen(x.id.site), widen(x.id.counter))
     let mut i: u64 = 0
     while i < n {
-        let p = piece_at(from.marks, i)
-        if p.site == x.id.site && p.counter == x.id.counter {
+        if long(from.marks, 4 + i * PIECE) == id {
+            let p = piece_at(from.marks, i)
             let stamp: u32 = int.narrow(order.min(widen(p.stamp), widen(c) + 1))
             let start = carried(t, from, p.start)
             let end = carried(t, from, p.end)
@@ -3526,66 +3527,78 @@ fn rebase_mark(mut t: Text, mut out: List[Op], from: Text, x: Mark, c: u32) {
     }
 }
 
-fn rebase_piece(mut t: Text, mut out: List[Op], x: Mark, stamp: u32, from: Anchor, to: Anchor) {
-    let mut start = from
-    let mut end = to
-    let (s0, e0) = match (point(t, start), point(t, end)) {
+fn rebase_piece(mut t: Text, mut out: List[Op], x: Mark, lowered: u32, from: Anchor, to: Anchor) {
+    let (s0, e) = match (point(t, from), point(t, to)) {
         (Some(a), Some(b)) => (a, b),
         (None | Some(..), None | Some(..)) => return,
     }
-    let mut s = s0
-    let mut e = e0
-    let n = piece_count(t.marks)
-    if closed_edge(start, end) {
-        // A closed edge `t` holds was committed.
-        let mut i: u64 = 0
-        while i < n {
-            let p = piece_at(t.marks, i)
-            if p.site == x.id.site
-                && p.counter == x.id.counter
-                && code(p.start) == code(start)
-                && code(p.end) == code(end) {
-                return
-            }
-            i += 1
-        }
-    } else if s >= e {
+    let edge = closed_edge(from, to)
+    if s0 >= e && !edge {
         return
     }
-    // Held pieces of the mark that reach over the result's start cut it back to their end,
-    // and those that reach over its end cut it back to their start; pieces that meet carry
-    // the cut on. Nothing left: the held pieces cover the whole result, which was committed.
-    let mut cut = s < e
-    while cut {
-        cut = false
-        let mut i: u64 = 0
-        while i < n {
+    // Every piece of a mark has one stamp, so a result takes that of a piece `t` holds.
+    let mut stamp = lowered
+    let mut held: List[(u64, u64, Anchor, Anchor)] = list.new()
+    let n = piece_count(t.marks)
+    let id = pair(widen(x.id.site), widen(x.id.counter))
+    let mut i: u64 = 0
+    while i < n {
+        if long(t.marks, 4 + i * PIECE) == id {
             let p = piece_at(t.marks, i)
-            if p.site == x.id.site && p.counter == x.id.counter {
-                let ps = option.unwrap(point(t, p.start))
-                let pe = option.unwrap(point(t, p.end))
-                if ps < pe && ps <= s && pe > s {
-                    s = pe
-                    start = p.end
-                    cut = true
-                } else if ps < pe && pe >= e && ps < e {
-                    e = ps
-                    end = p.start
-                    cut = true
-                }
-                if s >= e {
-                    return
-                }
+            // A closed edge `t` holds was committed.
+            if edge && code(p.start) == code(from) && code(p.end) == code(to) {
+                return
             }
-            i += 1
+            stamp = p.stamp
+            let ps = option.unwrap(point(t, p.start))
+            let pe = option.unwrap(point(t, p.end))
+            if ps < e && pe > s0 {
+                list.push(mut held, (ps, pe, p.start, p.end))
+            }
+        }
+        i += 1
+    }
+    // The held pieces overlap none of each other. Each ends one stretch at its start, and the
+    // next begins at its end.
+    let mut s = s0
+    let mut start = from
+    loop {
+        let mut next: Option[(u64, u64, Anchor, Anchor)] = None
+        for h in held {
+            let first = match next {
+                Some(k) => h.0 < k.0,
+                None => true,
+            }
+            if h.1 > s && first {
+                next = Some(h)
+            }
+        }
+        let Some((ps, pe, first, last)) = next else {
+            break
+        }
+        if ps > s {
+            rebase_stretch(mut t, mut out, x, stamp, start, first)
+        }
+        s = pe
+        start = last
+        if s >= e {
+            return
         }
     }
+    rebase_stretch(mut t, mut out, x, stamp, start, to)
+}
+
+fn rebase_stretch(mut t: Text, mut out: List[Op], x: Mark, stamp: u32, start: Anchor, end: Anchor) {
     let moved = mark_copy(x, t.epoch, stamp, start, end)
     let mut edits: List[Edit] = list.new()
-    match apply_mark(mut t, mut edits, moved) {
-        Ok(()) => list.push(mut out, Mark(moved)),
-        Error(_) => {},
+    // The anchors are `t`'s, the stretch overlaps no held piece of the mark and the stamp is
+    // theirs, so only a held mark with this ID and another key or value is refused.
+    let accepted = match apply_mark(mut t, mut edits, moved) {
+        Ok(()) => true,
+        Error(_) => false,
     }
+    assert(accepted)
+    list.push(mut out, Mark(moved))
 }
 
 // An anchor of a piece of `from`, on `t`: one whose element `t` lacks moves by the `reanchor`

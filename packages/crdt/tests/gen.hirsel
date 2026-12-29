@@ -258,7 +258,7 @@ pub fn generate(seed: u64) -> Case {
         } else if roll < 42 {
             erasing(mut w, mut g, r)
         } else if roll < 58 {
-            marking(mut w, mut g, r)
+            marking(mut w, mut g, r, 6)
         } else if roll < 85 {
             let _ = deliver_random(mut w, mut g, r)
         } else if roll < 90 {
@@ -360,22 +360,14 @@ fn erasing(mut w: World, mut g: std.rand.Pcg, r: u64) {
 // A mark over a random range, or over the range of a mark the replica holds, so that marks
 // of one key with different `Expand` share an edge. Two keys, three values and the clearing
 // `None`.
-fn marking(mut w: World, mut g: std.rand.Pcg, r: u64) {
+// A mark over at most `widest` scalars, or over the range of a mark already there.
+fn marking(mut w: World, mut g: std.rand.Pcg, r: u64, widest: u64) {
     let total = list.len(model.live(w.models[r]))
     if total == 0 {
         return
     }
     let mut from = std.rand.below(mut g, total)
-    let mut to = from
-        + 1
-        + std.rand.below(
-            mut g,
-            if total - from < 6 {
-                total - from
-            } else {
-                6
-            },
-        )
+    let mut to = from + 1 + std.rand.below(mut g, std.order.min(total - from, widest))
     let mut key = if std.rand.below(mut g, 2) == 0 {
         "b"
     } else {
@@ -608,16 +600,22 @@ fn next_permutation(mut xs: List[u64]) -> bool {
 //
 // The Place's block then goes through one or two of: `compact`; `split` and `join`; `split`,
 // `compact` of one half and `join`; either of the last two with the halves joined in the
-// opposite order. A client with pending operations follows each of those operations as §5.4
-// says: it forks the Place's block and delivers its pending inserts and marks, which is the
-// carried text; it runs the Place's operation on that; and it rebases its pending list onto
-// a fork of each block that results. It submits after one of the operations, usually the
-// last; clients that submit together do so in a random interleaving. Every client applies
-// every other client's commits, and after it has submitted, every epoch operation.
+// opposite order; and two splits into three blocks, perhaps `compact` of one, and two joins,
+// the last perhaps in the opposite order. A client with pending operations follows each of
+// those operations as §5.4 says: it forks the Place's block and delivers its pending inserts
+// and marks, which is the carried text; it runs the Place's operation on that; and it
+// rebases its pending list onto a fork of each block that results. Some clients instead take
+// the carried text of a `split` through the `join` right after it. After each operation
+// before its last a client may submit, for each block, the first few of its pending
+// operations, or none or all. It submits the rest after one of the operations, usually the last; clients that
+// submit together do so in a random interleaving. Every client applies every other client's
+// commits, and after it has submitted everything, every epoch operation.
 pub type Client {
     replica: u32,
-    // The client submitted after this many epoch operations.
+    // The client submitted the last of its operations after this many epoch operations.
     slot: u64,
+    // It may take one carried text through a `split` and the `join` after it.
+    keeps: bool,
     // Its replica of the final block.
     last: u32
 }
@@ -634,15 +632,27 @@ pub type Typed {
     count: u32
 }
 
+// A committed operation of a client, in the form it was submitted: an insert's first ID and
+// number of scalars, or a mark's ID and stamp with no scalars; and the number of epoch
+// operations before it.
+pub type Sent {
+    id: crdt.Id,
+    count: u32,
+    stamp: u32,
+    at: u64
+}
+
 // A group of clients has committed: the trace's length then, the Place's blocks in document
 // order, the committed IDs in the model's order as the epoch operations so far left them,
-// without that group's scalars, the group's sites, and whether an opposite-order join came
-// before.
+// without that group's scalars, the group's sites, what it sent as `Epochs.sent[from..to]`,
+// and whether an opposite-order join came before.
 pub type Commit {
     done: u64,
     blocks: List[u32],
     layout: List[crdt.Id],
     sites: List[u32],
+    from: u64,
+    to: u64,
     swapped: bool
 }
 
@@ -657,6 +667,7 @@ pub type Epochs {
     all: u64,
     clients: List[Client],
     typed: List[Typed],
+    sent: List[Sent],
     removed: List[Removal],
     commits: List[Commit],
     // Every ID in the model's order, with the blocks of each opposite-order join swapped as
@@ -681,10 +692,14 @@ type Stage {
     // Each client's pending list for each block, as log indexes, until it submits.
     pl: List[List[List[u64]]],
     sent: List[bool],
+    // Each client's carried texts of the two halves of the `split` just run, if it keeps them.
+    keeps: List[bool],
+    kept: List[List[u64]],
     layout: List[List[crdt.Id]],
     removed: List[Removal],
     swapped: bool,
     commits: List[Commit],
+    log: List[Sent],
 }
 
 // Runs on the kernel the steps the model has performed.
@@ -725,10 +740,13 @@ pub fn epochs(seed: u64) -> Epochs {
         cb: list.new(),
         pl: list.new(),
         sent: list.new(),
+        keeps: list.new(),
+        kept: list.new(),
         layout: list.new(),
         removed: list.new(),
         swapped: false,
         commits: list.new(),
+        log: list.new(),
     )
     let rounds = 6 + std.rand.below(mut g, 36)
     let mut i: u64 = 0
@@ -740,7 +758,7 @@ pub fn epochs(seed: u64) -> Epochs {
         } else if roll < 48 {
             erasing(mut s.w, mut g, r)
         } else if roll < 66 {
-            marking(mut s.w, mut g, r)
+            marking(mut s.w, mut g, r, 6)
         } else {
             let _ = deliver_random(mut s.w, mut g, r)
         }
@@ -795,7 +813,7 @@ pub fn epochs(seed: u64) -> Epochs {
             } else if roll < 68 {
                 erasing(mut s.w, mut g, c)
             } else {
-                marking(mut s.w, mut g, c)
+                marking(mut s.w, mut g, c, 64)
             }
             e += 1
         }
@@ -827,6 +845,9 @@ pub fn epochs(seed: u64) -> Epochs {
         list.push(mut lists, take list0)
         list.push(mut s.pl, take lists)
         list.push(mut s.sent, false)
+        let keeps = std.rand.below(mut g, 2) == 0
+        list.push(mut s.keeps, keeps)
+        list.push(mut s.kept, list.new())
         list.push(mut pend, take mine)
         ci += 1
     }
@@ -849,13 +870,16 @@ pub fn epochs(seed: u64) -> Epochs {
     }
     list.push(mut s.layout, take history)
     list.push(mut s.blocks, place)
-    let mut script: List[u64] = list.new()
+    let mut script: List[(u64, u64)] = list.new()
     unit(mut script, mut g)
     if std.rand.below(mut g, 7) > 4 {
         unit(mut script, mut g)
     }
     let ops = list.len(script)
     let mut slots: List[u64] = list.new()
+    // When a client submits one whole block, once, before its last operation; a client without
+    // such a time submits a part at any.
+    let mut once: List[Option[u64]] = list.new()
     ci = 0
     while ci < nc {
         if std.rand.below(mut g, 3) == 0 {
@@ -863,41 +887,59 @@ pub fn epochs(seed: u64) -> Epochs {
         } else {
             list.push(mut slots, ops)
         }
+        if slots[ci] > 1 && std.rand.below(mut g, 2) == 0 {
+            list.push(mut once, Some(1 + std.rand.below(mut g, slots[ci] - 1)))
+        } else {
+            list.push(mut once, None)
+        }
         ci += 1
     }
     let mut j: u64 = 0
     while j < ops {
-        let code = script[j]
+        let (code, i) = script[j]
         j += 1
-        if code < 2 {
-            compacting(mut s, code, j)
-        } else if code == 2 {
-            splitting(mut s, mut g)
+        if code == 0 {
+            compacting(mut s, i, j)
+        } else if code == 1 {
+            splitting(mut s, mut g, i)
         } else {
-            joining(mut s, code == 4)
+            joining(mut s, i, code == 3)
         }
-        let mut group: List[u64] = list.new()
+        let mut group: List[(u64, bool, bool)] = list.new()
         ci = 0
         while ci < nc {
             if slots[ci] == j {
-                list.push(mut group, ci)
+                list.push(mut group, (ci, true, false))
+            } else if slots[ci] > j {
+                let now = match once[ci] {
+                    Some(at) => at == j,
+                    None => std.rand.below(mut g, 2) == 0,
+                }
+                if now {
+                    list.push(mut group, (ci, false, once[ci] != None))
+                }
             }
             ci += 1
         }
-        submit(mut s, mut g, group)
+        submit(mut s, mut g, group, j)
     }
     let mut clients: List[Client] = list.new()
     ci = 0
     while ci < nc {
         list.push(
             mut clients,
-            Client(replica: narrow(sites + 1 + ci), slot: slots[ci], last: narrow(s.cb[ci][0])),
+            Client(
+                replica: narrow(sites + 1 + ci),
+                slot: slots[ci],
+                keeps: s.keeps[ci],
+                last: narrow(s.cb[ci][0]),
+            ),
         )
         ci += 1
     }
     let last = narrow(s.blocks[0])
     let replicas = narrow(total)
-    let Stage(w, layout, removed, swapped, commits, ..) = s
+    let Stage(w, layout, removed, swapped, commits, log, ..) = s
     let World(models, steps, ..) = w
     let mut flat: List[crdt.Id] = list.new()
     for block in layout {
@@ -911,6 +953,7 @@ pub fn epochs(seed: u64) -> Epochs {
         all,
         clients,
         typed,
+        sent: log,
         removed,
         commits,
         layout: flat,
@@ -919,31 +962,48 @@ pub fn epochs(seed: u64) -> Epochs {
     )
 }
 
-// One epoch change, as script codes: 0 and 1 compact that block, 2 splits, 3 joins and 4
-// joins in the opposite order.
-fn unit(mut script: List[u64], mut g: std.rand.Pcg) {
-    let kind = std.rand.below(mut g, 5)
+// One epoch change, as steps `(what, i)`: 0 compacts block `i`, 1 splits it, 2 joins it with
+// the next and 3 joins the two in the opposite order, which only the last two blocks are.
+fn unit(mut script: List[(u64, u64)], mut g: std.rand.Pcg) {
+    let kind = std.rand.below(mut g, 10)
     if kind == 0 {
-        list.push(mut script, 0)
+        list.push(mut script, (0, 0))
         return
     }
-    list.push(mut script, 2)
-    if kind == 2 || kind == 4 {
-        list.push(mut script, std.rand.below(mut g, 2))
+    list.push(mut script, (1, 0))
+    let three = kind > 4
+    if three {
+        list.push(mut script, (1, std.rand.below(mut g, 2)))
     }
-    list.push(
-        mut script,
-        if kind > 2 {
-            4
-        } else {
-            3
-        },
-    )
+    if kind % 2 == 0 {
+        list.push(
+            mut script,
+            (
+                0,
+                std.rand.below(
+                    mut g,
+                    if three {
+                        3
+                    } else {
+                        2
+                    },
+                ),
+            ),
+        )
+    }
+    if three {
+        list.push(mut script, (2, std.rand.below(mut g, 2)))
+    }
+    list.push(mut script, (2 + std.rand.below(mut g, 2), 0))
 }
 
 // The carried text of client `c`'s block `i` (§5.4): a fork of the Place's block with the
-// client's pending inserts and marks delivered in order and its pending deletes left out.
+// client's pending inserts and marks delivered in order and its pending deletes left out; or
+// the one it kept.
 fn carried(mut s: Stage, c: u64, i: u64) -> u64 {
+    if !list.is_empty(s.kept[c]) {
+        return s.kept[c][i]
+    }
     let b = s.blocks[i]
     raw(mut s, Forking(replica: narrow(b)))
     let made = list.len(s.st.texts) - 1
@@ -1053,7 +1113,16 @@ fn merged(log: List[crdt.Op], a: List[u64], b: List[u64]) -> List[(u64, u64)] {
     out
 }
 
+fn forget(mut s: Stage) {
+    let mut c: u64 = 0
+    while c < list.len(s.kept) {
+        let _ = list.set(mut s.kept, c, list.new())
+        c += 1
+    }
+}
+
 fn compacting(mut s: Stage, i: u64, at: u64) {
+    forget(mut s)
     let b = s.blocks[i]
     for x in trace.elements(s.st.texts[b]) {
         if x.dead {
@@ -1109,10 +1178,38 @@ fn cut_of(t: crdt.Text, at: crdt.Anchor) -> (u64, u32) {
     (n + 1, 0)
 }
 
-fn splitting(mut s: Stage, mut g: std.rand.Pcg) {
-    let b = s.blocks[0]
-    let n = crdt.len(s.st.texts[b])
-    let index = std.rand.below(mut g, n + 1)
+// Where to cut block `i`: often inside a pending mark of a client.
+fn cut_index(s: Stage, mut g: std.rand.Pcg, i: u64) -> u64 {
+    let t = s.blocks[i]
+    let mut inside: List[u64] = list.new()
+    let mut c: u64 = 0
+    while c < list.len(s.pl) {
+        if !s.sent[c] {
+            for k in s.pl[c][i] {
+                if let Mark(x) = s.st.log[k] {
+                    if let (
+                        Some(a),
+                        Some(b),
+                    ) = (crdt.resolve(s.st.texts[t], x.start), crdt.resolve(s.st.texts[t], x.end)) {
+                        for at in a + 1 .. std.order.max(a + 1, b) {
+                            list.push(mut inside, at)
+                        }
+                    }
+                }
+            }
+        }
+        c += 1
+    }
+    if !list.is_empty(inside) && std.rand.below(mut g, 4) > 0 {
+        return inside[std.rand.below(mut g, list.len(inside))]
+    }
+    std.rand.below(mut g, crdt.len(s.st.texts[t]) + 1)
+}
+
+fn splitting(mut s: Stage, mut g: std.rand.Pcg, i: u64) {
+    forget(mut s)
+    let b = s.blocks[i]
+    let index = cut_index(s, mut g, i)
     let x: u32 = narrow(std.rand.below(mut g, 4))
     let at = option.unwrap(crdt.anchor(s.st.texts[b], index, trace.expansion(x)))
     // The cut of the history: after the nearest committed-history element at or left of `at`.
@@ -1128,9 +1225,9 @@ fn splitting(mut s: Stage, mut g: std.rand.Pcg) {
         stop -= 1
         {
             let mut q: u64 = 0
-            while q < list.len(s.layout[0]) {
-                if s.layout[0][q].site == held[stop].site
-                    && s.layout[0][q].counter == held[stop].counter {
+            while q < list.len(s.layout[i]) {
+                if s.layout[i][q].site == held[stop].site
+                    && s.layout[i][q].counter == held[stop].counter {
                     cut = q + 1
                 }
                 q += 1
@@ -1140,33 +1237,31 @@ fn splitting(mut s: Stage, mut g: std.rand.Pcg) {
     let mut left: List[crdt.Id] = list.new()
     let mut right: List[crdt.Id] = list.new()
     let mut q: u64 = 0
-    while q < list.len(s.layout[0]) {
+    while q < list.len(s.layout[i]) {
         if q < cut {
-            list.push(mut left, s.layout[0][q])
+            list.push(mut left, s.layout[i][q])
         } else {
-            list.push(mut right, s.layout[0][q])
+            list.push(mut right, s.layout[i][q])
         }
         q += 1
     }
-    let mut lay: List[List[crdt.Id]] = list.new()
-    list.push(mut lay, take left)
-    list.push(mut lay, take right)
-    s.layout = lay
-    let cars = carry(mut s, 0)
+    let _ = list.set(mut s.layout, i, take left)
+    list.insert(mut s.layout, i + 1, take right)
+    let cars = carry(mut s, i)
     let e = s.epoch
     raw(mut s, Splitting(replica: narrow(b), at: index, expand: x, epoch: e, right_epoch: e + 1))
     let made = list.len(s.st.texts) - 1
-    list.push(mut s.blocks, made)
+    list.insert(mut s.blocks, i + 1, made)
     let mut c: u64 = 0
     while c < list.len(s.cb) {
         if s.sent[c] {
-            let r = s.cb[c][0]
+            let r = s.cb[c][i]
             raw(
                 mut s,
                 Splitting(replica: narrow(r), at: index, expand: x, epoch: e, right_epoch: e + 1),
             )
             let half = list.len(s.st.texts) - 1
-            list.push(mut s.cb[c], half)
+            list.insert(mut s.cb[c], i + 1, half)
         } else {
             // The Place's anchor, named on the carried text.
             let car = cars[c]
@@ -1176,17 +1271,17 @@ fn splitting(mut s: Stage, mut g: std.rand.Pcg) {
                 Splitting(replica: narrow(car), at: ci, expand: cx, epoch: e, right_epoch: e + 1),
             )
             let half = list.len(s.st.texts) - 1
-            let ops = copy_of(s.pl[c][0])
+            let ops = copy_of(s.pl[c][i])
             let (t0, left_ops) = replay(mut s, b, car, ops)
             let (t1, right_ops) = replay(mut s, made, half, ops)
-            let mut texts: List[u64] = list.new()
-            list.push(mut texts, t0)
-            list.push(mut texts, t1)
-            let _ = list.set(mut s.cb, c, take texts)
-            let mut lists: List[List[u64]] = list.new()
-            list.push(mut lists, take left_ops)
-            list.push(mut lists, take right_ops)
-            let _ = list.set(mut s.pl, c, take lists)
+            let _ = list.set(mut s.cb[c], i, t0)
+            list.insert(mut s.cb[c], i + 1, t1)
+            let _ = list.set(mut s.pl[c], i, take left_ops)
+            list.insert(mut s.pl[c], i + 1, take right_ops)
+            if s.keeps[c] && list.len(s.blocks) == 2 {
+                list.push(mut s.kept[c], car)
+                list.push(mut s.kept[c], half)
+            }
         }
         c += 1
     }
@@ -1203,31 +1298,30 @@ fn alike(a: crdt.Anchor, b: crdt.Anchor) -> bool {
     }
 }
 
-fn joining(mut s: Stage, swap: bool) {
+// Joins block `i` and the next one, or in the opposite order.
+fn joining(mut s: Stage, i: u64, swap: bool) {
     let li: u64 = if swap {
-        1
+        i + 1
     } else {
-        0
+        i
     }
-    let ri = 1 - li
+    let ri = 2 * i + 1 - li
     let bl = s.blocks[li]
     let br = s.blocks[ri]
     let lefts = carry(mut s, li)
     let rights = carry(mut s, ri)
+    forget(mut s)
     let e = s.epoch
     raw(mut s, Joining(replica: narrow(bl), right: narrow(br), epoch: e))
-    let mut joined: List[u64] = list.new()
-    list.push(mut joined, bl)
-    s.blocks = joined
+    let _ = list.set(mut s.blocks, i, bl)
+    let _ = list.remove(mut s.blocks, i + 1)
     let mut c: u64 = 0
     while c < list.len(s.cb) {
         if s.sent[c] {
             let cl = s.cb[c][li]
             let cr = s.cb[c][ri]
             raw(mut s, Joining(replica: narrow(cl), right: narrow(cr), epoch: e))
-            let mut kept: List[u64] = list.new()
-            list.push(mut kept, cl)
-            let _ = list.set(mut s.cb, c, take kept)
+            let _ = list.set(mut s.cb[c], i, cl)
         } else {
             raw(mut s, Joining(replica: narrow(lefts[c]), right: narrow(rights[c]), epoch: e))
             let mut ops: List[u64] = list.new()
@@ -1236,53 +1330,69 @@ fn joining(mut s: Stage, swap: bool) {
                 list.push(mut ops, k)
             }
             let (t, made) = replay(mut s, bl, lefts[c], ops)
-            let mut texts: List[u64] = list.new()
-            list.push(mut texts, t)
-            let _ = list.set(mut s.cb, c, take texts)
-            let mut lists: List[List[u64]] = list.new()
-            list.push(mut lists, take made)
-            let _ = list.set(mut s.pl, c, take lists)
+            let _ = list.set(mut s.cb[c], i, t)
+            let _ = list.set(mut s.pl[c], i, take made)
+            let _ = list.remove(mut s.pl[c], i + 1)
         }
+        let _ = list.remove(mut s.cb[c], i + 1)
         c += 1
     }
     let mut flat: List[crdt.Id] = list.new()
     list.extend(mut flat, s.layout[li])
     list.extend(mut flat, s.layout[ri])
-    let mut lay: List[List[crdt.Id]] = list.new()
-    list.push(mut lay, take flat)
-    s.layout = lay
+    let _ = list.set(mut s.layout, i, take flat)
+    let _ = list.remove(mut s.layout, i + 1)
     s.swapped = s.swapped || swap
     s.epoch = e + 1
 }
 
-// The clients of `group` submit their pending lists, each in its own order with the blocks'
-// lists merged by counter, and the group in a random interleaving; then every other client
-// applies each commit.
-fn submit(mut s: Stage, mut g: std.rand.Pcg, group: List[u64]) {
-    let mut subs: List[List[(u64, u64)]] = list.new()
-    for c in group {
-        let mut mine: List[(u64, u64)] = list.new()
-        if list.len(s.pl[c]) == 1 {
-            for k in s.pl[c][0] {
-                list.push(mut mine, (k, 0))
+// The clients of `group` submit their pending lists, those with `false` only the first few
+// operations of each block's: each block's in order, and all of these in a random
+// interleaving; then every other client applies each commit. `at` epoch operations have run.
+fn submit(mut s: Stage, mut g: std.rand.Pcg, group: List[(u64, bool, bool)], at: u64) {
+    let logged = list.len(s.log)
+    // Each list to submit, with its client and block.
+    let mut subs: List[(u64, u64, List[u64])] = list.new()
+    for member in group {
+        let (c, whole, block) = member
+        // A client that submits a part submits mostly from one block.
+        let most = std.rand.below(mut g, list.len(s.blocks))
+        let mut i: u64 = 0
+        while i < list.len(s.blocks) {
+            let ops = copy_of(s.pl[c][i])
+            let mut n = list.len(ops)
+            if !whole {
+                let roll = if block {
+                    3
+                } else {
+                    std.rand.below(mut g, 4)
+                }
+                if i != most && roll > 0 {
+                    n = 0
+                } else if roll < 2 {
+                    n = std.rand.below(mut g, n + 1)
+                }
             }
-        } else {
-            mine = merged(s.st.log, s.pl[c][0], s.pl[c][1])
+            list.push(mut subs, (c, i, copy_of(list.slice(ops, 0, n))))
+            let _ = list.set(mut s.pl[c], i, copy_of(list.slice(ops, n, list.len(ops))))
+            i += 1
         }
-        list.push(mut subs, take mine)
-        let _ = list.set(mut s.sent, c, true)
-        let _ = list.set(mut s.pl, c, list.new())
+        if whole {
+            let _ = list.set(mut s.sent, c, true)
+            let _ = list.set(mut s.pl, c, list.new())
+            let _ = list.set(mut s.kept, c, list.new())
+        }
     }
     let mut cursor: List[u64] = list.new()
-    for _c in group {
+    for _x in subs {
         list.push(mut cursor, 0)
     }
     let mut commits: List[(u64, u64, u64)] = list.new()
     loop {
         let mut open: List[u64] = list.new()
         let mut x: u64 = 0
-        while x < list.len(group) {
-            if cursor[x] < list.len(subs[x]) {
+        while x < list.len(subs) {
+            if cursor[x] < list.len(subs[x].2) {
                 list.push(mut open, x)
             }
             x += 1
@@ -1291,10 +1401,20 @@ fn submit(mut s: Stage, mut g: std.rand.Pcg, group: List[u64]) {
             break
         }
         let pick = open[std.rand.below(mut g, list.len(open))]
-        let (m, i) = subs[pick][cursor[pick]]
+        let c = subs[pick].0
+        let i = subs[pick].1
+        let m = subs[pick].2[cursor[pick]]
         let b = s.blocks[i]
         raw(mut s, Delivery(replica: narrow(b), op: narrow(m)))
-        list.push(mut commits, (m, i, group[pick]))
+        list.push(mut commits, (m, i, c))
+        match s.st.log[m] {
+            Insert(x) => {
+                let count = narrow(list.len(model.scalars(x.text)))
+                list.push(mut s.log, Sent(id: x.id, count, stamp: 0, at))
+            },
+            Mark(x) => list.push(mut s.log, Sent(id: x.id, count: 0, stamp: x.stamp, at)),
+            Delete(_) => {},
+        }
         let _ = list.set(mut cursor, pick, cursor[pick] + 1)
     }
     let mut x: u64 = 0
@@ -1322,12 +1442,21 @@ fn submit(mut s: Stage, mut g: std.rand.Pcg, group: List[u64]) {
         i += 1
     }
     let mut sites: List[u32] = list.new()
-    for c in group {
+    for member in group {
+        let (c, _whole, _block) = member
         list.push(mut sites, narrow(s.sites + 1 + c + 1))
     }
     list.push(
         mut s.commits,
-        Commit(done: list.len(s.w.steps), blocks, layout: flat, sites, swapped: s.swapped),
+        Commit(
+            done: list.len(s.w.steps),
+            blocks,
+            layout: flat,
+            sites,
+            from: logged,
+            to: list.len(s.log),
+            swapped: s.swapped,
+        ),
     )
     // The group's scalars are committed text from here on: each joins the layout after the
     // committed element its block holds before it.
@@ -1384,7 +1513,7 @@ pub fn junction(seed: u64) -> Junction {
         } else if roll < 46 {
             erasing(mut w, mut g, r)
         } else if roll < 70 {
-            marking(mut w, mut g, r)
+            marking(mut w, mut g, r, 6)
         } else {
             let _ = deliver_random(mut w, mut g, r)
         }
@@ -1456,7 +1585,7 @@ pub fn dropped(seed: u64) -> Dropped {
         } else if roll < 48 {
             erasing(mut w, mut g, r)
         } else if roll < 66 {
-            marking(mut w, mut g, r)
+            marking(mut w, mut g, r, 6)
         } else {
             let _ = deliver_random(mut w, mut g, r)
         }
@@ -1516,7 +1645,7 @@ pub fn dropped(seed: u64) -> Dropped {
             erasing(mut w, mut g, client)
             run = 0
         } else {
-            marking(mut w, mut g, client)
+            marking(mut w, mut g, client, 6)
         }
         e += 1
     }

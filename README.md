@@ -367,13 +367,19 @@ It has no error: an operation with no place in `t` has no result.
   stand in `from`. Scalars that an element of `t` separates in `from` come out as one insert
   for each stretch.
 - **Delete.** Restricted to the IDs `t` holds. Nothing is appended when none is left.
-- **Mark.** One result for each piece `from` holds with the mark's ID.
+- **Mark.** For each piece `from` holds with the mark's ID, one result for each stretch of it
+  that `t` does not hold under that ID. A held middle leaves two results, and several held
+  pieces leave the gaps between them. A result meets the held pieces beside it, so once all
+  results are applied the piece is whole again.
   - An anchor on an element `t` lacks moves by the `reanchor` rule, read in `from` with "live"
     as "held by `t`".
-  - A piece of that ID that `t` already holds cuts the result back to its edge.
-  - The stamp is the smaller of the piece's stamp and one more than `t`'s clock when the call
-    started, so no result is `Ahead`.
-  - A result whose start is not before its end is dropped, unless it is a closed edge.
+  - If `t` holds a piece of that ID, every result for the ID takes its stamp. Otherwise the
+    stamp is the smaller of the piece's stamp and one more than `t`'s clock when the call
+    started. So no result is `Ahead`.
+  - A result whose start is not before its end is dropped, unless it is a closed edge. So is a
+    closed edge that `t` holds.
+  - The call stops the program if `t` holds the ID with another key or value: two authors have
+    used one site.
 
 A client calls it in two situations (DESIGN §5.4).
 
@@ -383,7 +389,9 @@ applied in order and the pending deletes left out. It applies the epoch operatio
 carried texts with the arguments from the log. For each block that results it calls `rebase`
 with `t` a copy of the new confirmed text, `from` the carried text of that block and `pending`
 the pending list of the blocks the operation took. For a `join` the two lists are merged by
-counter, and a delete stays directly after the operation it followed in its own list.
+counter, and a delete stays directly after the operation it followed in its own list. Build the
+carried text anew for each operation. One kept from the operation before still has the marks'
+first stamps, and a mark can then rank above a later one of the same key and author.
 
 **After a loss.** When a call is refused for a reason other than `Stale`, `Missing` or `Ahead`,
 its operations are lost. The client removes them from the pending list and calls `rebase` with
@@ -705,12 +713,15 @@ It is also red against each of these, checked by hand:
 An epoch change is invisible, with the stated exceptions (DESIGN §7.4). The oracle is the model
 of `converge`, which has no epochs.
 
-**Setup.** Seeds 0–511 each generate a history as in `converge`. One to three of the sites
+**Setup.** Seeds 0–2047 each generate a history as in `converge`. One to three of the sites
 also hold pending operations, authored on a prefix of the history, so they are concurrent with
 the rest of it. The Place then runs one of: `compact`; `split` then `join`; `split`, `compact`
-of one half, `join`; `split` then `join` in the opposite order; or two of these in a row. Each
-client follows by carried text and `rebase` as [above](#rebase), and the clients submit in a
-random order.
+of one half, `join`; `split` then `join` in the opposite order; two splits, often inside a
+pending mark, and two joins, with or without a `compact` between; or two of these in a row.
+Each client follows by carried text and `rebase` as [above](#rebase). After each step it may
+submit part of its pending operations, often those of one block only, so pieces of one mark
+commit apart. Some clients take one carried text from a `split` through the `join` after it.
+The clients submit in a random order.
 
 **Checks.** Against the model applying every operation with no epoch change:
 
@@ -720,7 +731,10 @@ random order.
   pending scalars in the same gap.
 - (b) `spans` equal the model's. The model reads a scalar in a gap that `compact` collapsed as
   right of every `After` anchor and left of every `Before` anchor that rested on a tombstone
-  there, and reads each pending mark's stamp as lowered by `rebase`.
+  there, and reads each pending mark with the one stamp that all its pieces were submitted
+  with. Two more exceptions for a pending scalar: a piece of a mark that committed before the
+  pending scalar the mark is anchored to has its edge at the junction, and a mark that reaches
+  both ends of a text covers the junction once `join` has swapped its halves.
 - (c) Every anchor passed through `reanchor` before `compact`, and through the `join` rewrite,
   resolves to the index it had.
 - (d) Each pending scalar comes out for exactly one block and is accepted there.
@@ -758,7 +772,10 @@ The fixed cases read the Place's text and spans, each derived by hand from DESIG
 | Text typed at a compacted junction is outside such a piece | `aZbc[0,1)link[2,4)b` |
 
 `epochs` is red against a `rebase` that drops a pending closed edge, checked by hand: the
-pending cut-mark case fails, and no generated seed does, so that case alone catches it.
+pending cut-mark case fails, and no generated seed does, so that case alone catches it. Its
+generated law is red against a `rebase` that drops the rest of a piece whose middle `t` holds
+(seed 5), and against one that gives the rest of a mark another stamp than the piece `t` holds
+(seed 494).
 
 ### `hostile`
 

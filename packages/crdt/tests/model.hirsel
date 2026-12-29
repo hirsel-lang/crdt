@@ -584,27 +584,21 @@ pub fn value_at(m: Model, rank: List[u64], key: String, k: u64) -> Option[Bytes]
     value_of(m, winner(m, rank, key, k))
 }
 
-// The value of the key on node k when every mark of a site above `sites` carries the
-// smaller of its stamp and `cap`: how DESIGN §7.4(b) reads the stamp of a mark that was
-// pending when its epoch ended.
-pub fn value_capped(
+// The value of the key on node k when each mark carries its stamp in `stamps`: how DESIGN
+// §7.4(b) reads the stamp of a mark that was pending when its epoch ended.
+pub fn value_stamped(
     m: Model,
     rank: List[u64],
     key: String,
     k: u64,
-    sites: u32,
-    cap: u32,
+    stamps: List[u32],
 ) -> Option[Bytes] {
     let mut best: Option[u64] = None
     let mut top: (u32, u32, u32) = (0, 0, 0)
     let mut i: u64 = 0
     while i < list.len(m.marks) {
         if m.marks[i].key == key && covers(m, rank, m.marks[i], k) {
-            let mut stamp = m.marks[i].stamp
-            if m.marks[i].site > sites && stamp > cap {
-                stamp = cap
-            }
-            let at = (stamp, m.marks[i].site, m.marks[i].counter)
+            let at = (stamps[i], m.marks[i].site, m.marks[i].counter)
             if best == None || at > top {
                 best = Some(i)
                 top = at

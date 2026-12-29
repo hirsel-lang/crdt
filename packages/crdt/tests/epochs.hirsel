@@ -501,10 +501,13 @@ fn a_pending_end_at_the_split_point_leaves_a_growing_piece_on_the_right() -> Res
 
 const CASES: u64 = 512
 
+// Two splits with only the middle piece of a mark committed are rare.
+const EPOCHS: u64 = 2048
+
 @test
 fn generated_epoch_changes_are_invisible_but_for_the_stated_exceptions() -> Result[(), String] {
     let mut seed: u64 = 0
-    while seed < CASES {
+    while seed < EPOCHS {
         let c = gen.epochs(seed)
         let told = script(c)
         match invisible(c) {
@@ -814,6 +817,21 @@ fn sequence(c: gen.Epochs, t: crdt.Text) -> Result[List[crdt.Id], String] {
     if list.len(lh) != list.len(model.live(m)) {
         return Error("(d) a pending insert reached no block")
     }
+    // Each typed scalar was submitted once.
+    for t in c.typed {
+        let mut sent: u32 = 0
+        for s in c.sent {
+            if s.count > 0
+                && s.id.site == t.id.site
+                && s.id.counter >= t.id.counter
+                && s.id.counter < t.id.counter + t.count {
+                sent += s.count
+            }
+        }
+        if sent != t.count {
+            return Error("(d) a pending insert's scalars were not each submitted once")
+        }
+    }
     if !same_ids(live, lh) {
         return Error("(a) the live elements are not the model's sequence")
     }
@@ -868,8 +886,8 @@ fn out_of_place(what: String, x: crdt.Id) -> String {
 // optimistic text as the history's epoch ended.
 // - The committed elements keep the order of the model with no epochs, its blocks swapped as
 //   each opposite-order join swapped them.
-// - (d) Every scalar the group's clients typed is in the Place's blocks once, and the blocks
-//   hold no other new element.
+// - (d) Every scalar the group's clients submitted is in the Place's blocks once, and the
+//   blocks hold no other new element.
 // - (a) The elements of the blocks that a client's optimistic text held stand in that text's
 //   order: each pending scalar lies between the same committed elements, and one site's
 //   pending scalars keep their order. After an opposite-order join the order is the
@@ -894,8 +912,8 @@ fn placed(c: gen.Epochs, at: gen.Commit, texts: List[crdt.Text]) -> Result[(), S
             return Error(out_of_place("(d) a scalar no client of the group typed", x))
         }
     }
-    for t in c.typed {
-        if list.contains(at.sites, t.id.site) {
+    for t in list.slice(c.sent, at.from, at.to) {
+        if t.count > 0 {
             let mut k: u32 = 0
             while k < t.count {
                 let x = id(t.id.site, t.id.counter + k)
@@ -955,13 +973,36 @@ fn placed(c: gen.Epochs, at: gen.Commit, texts: List[crdt.Text]) -> Result[(), S
     Ok(())
 }
 
-fn slot_of(c: gen.Epochs, site: u32) -> u64 {
+// How many epoch operations came before the last of what a client submitted of its insert or
+// mark `x`; for one with no result, before the last of all it submitted.
+fn slot_of(c: gen.Epochs, x: crdt.Id) -> u64 {
+    let mut slot: Option[u64] = None
+    for s in c.sent {
+        if s.id.site == x.site
+            && s.id.counter <= x.counter
+            && x.counter - s.id.counter < std.order.max(s.count, 1) {
+            slot = Some(s.at)
+        }
+    }
+    if let Some(at) = slot {
+        return at
+    }
     for cl in c.clients {
-        if cl.replica + 1 == site {
+        if cl.replica + 1 == x.site {
             return cl.slot
         }
     }
     0
+}
+
+// How many epoch operations came before the first piece submitted of the mark `x`.
+fn first_slot(c: gen.Epochs, x: crdt.Id) -> u64 {
+    for s in c.sent {
+        if s.count == 0 && s.id.site == x.site && s.id.counter == x.counter {
+            return s.at
+        }
+    }
+    slot_of(c, x)
 }
 
 // The epoch operation that removed the element, or 0.
@@ -1010,6 +1051,20 @@ fn one_gap(
     true
 }
 
+// Whether no barrier lies on one side of the element `x`.
+fn outermost(c: gen.Epochs, m: model.Model, rank: List[u64], x: crdt.Id, slot: u64) -> bool {
+    let at = rank[option.unwrap(model.find(m, x))]
+    let mut before = false
+    let mut after = false
+    for n in 0u64 .. list.len(m.nodes) {
+        if barrier(c, m, n, slot, 0, 0) {
+            before = before || rank[n] < at
+            after = after || rank[n] > at
+        }
+    }
+    !before || !after
+}
+
 // Each node's place in the model's order with the blocks of each opposite-order join swapped
 // as they stood at that join (§7.4(a)): its index in the case's layout. With no such join it
 // is the model's own order.
@@ -1034,14 +1089,18 @@ fn laid_out(c: gen.Epochs, m: model.Model, rank: List[u64]) -> List[u64] {
 //   collapsed gap, the anchor that rests at `After(l)`, and the closed edge. A scalar the
 //   mark's own client typed before the mark keeps its side;
 // - after an opposite-order join, the scalar lies at an outer end of its author's text and a
-//   mark of the key reaches `Start` or `End`, or rested on a removed tombstone;
+//   mark of the key reaches `Start` or `End` or holds on to the element at an outer end, or
+//   rested on a removed tombstone;
 // - a mark of the key is anchored to another client's pending scalar in the same gap, whose
 //   order against this one (a) leaves open. The gap is read in the model's order with its
-//   blocks swapped as each opposite-order join swapped them, as (a) reads it.
+//   blocks swapped as each opposite-order join swapped them, as (a) reads it;
+// - a piece of a mark was committed before the scalar, the mark is anchored to a pending scalar
+//   of its own author, and the two scalars are in the same gap. The piece's edge is at the
+//   junction, and not at the anchor, which the Place did not hold yet.
 fn excepted(c: gen.Epochs, m: model.Model, rank: List[u64], p: u64, key: String) -> bool {
     let site = m.nodes[p].site
     let counter = m.nodes[p].counter
-    let slot = slot_of(c, site)
+    let slot = slot_of(c, id(site, counter))
     let laid = laid_out(c, m, rank)
     let mut edge = false
     for h in m.marks {
@@ -1065,15 +1124,19 @@ fn excepted(c: gen.Epochs, m: model.Model, rank: List[u64], p: u64, key: String)
                                 && one_gap(c, m, rank, x, p, slot, 0, 0) {
                                 return true
                             }
-                            let theirs = slot_of(c, h.site)
+                            let theirs = slot_of(c, id(h.site, h.counter))
                             if !own_earlier
                                 && h.site > c.sites
                                 && theirs >= at
                                 && one_gap(c, m, rank, x, p, theirs, h.site, h.counter) {
                                 return true
                             }
+                        } else if x.site == site
+                            && first_slot(c, id(h.site, h.counter)) < slot
+                            && one_gap(c, m, laid, x, p, slot, 0, 0) {
+                            return true
                         } else if x.site > c.sites && x.site != site {
-                            let theirs = slot_of(c, x.site)
+                            let theirs = slot_of(c, x)
                             let later = if theirs > slot {
                                 theirs
                             } else {
@@ -1082,6 +1145,8 @@ fn excepted(c: gen.Epochs, m: model.Model, rank: List[u64], p: u64, key: String)
                             if one_gap(c, m, laid, x, p, later, 0, 0) {
                                 return true
                             }
+                        } else if outermost(c, m, rank, x, slot) {
+                            edge = true
                         }
                     },
                     None => {
@@ -1131,13 +1196,54 @@ fn confirmed_clock(c: gen.Epochs, m: model.Model) -> u32 {
     top
 }
 
+// The stamp each of the model's marks reads with. A pending mark carries the smaller of its
+// stamp and the confirmed clock plus one. One that a client followed on a carried text it
+// kept may carry a greater one, up to its own stamp: that of the first piece it submitted.
+// Every piece submitted of a mark carries the same stamp.
+fn stamps(c: gen.Epochs, m: model.Model) -> Result[List[u32], String] {
+    let cap = confirmed_clock(c, m) + 1
+    let mut out: List[u32] = list.new()
+    for h in m.marks {
+        let mut want = h.stamp
+        if h.site > c.sites {
+            want = std.order.min(want, cap)
+            let mut first: Option[u32] = None
+            for s in c.sent {
+                if s.count == 0 && s.id.site == h.site && s.id.counter == h.counter {
+                    let known = option.unwrap_or(first, s.stamp)
+                    if s.stamp != known {
+                        return Error("(b) two pieces of a mark were submitted with two stamps")
+                    }
+                    first = Some(known)
+                }
+            }
+            if let Some(known) = first {
+                if known < want || known > h.stamp || (known > want && !keeps(c, h.site)) {
+                    return Error("(b) a mark was submitted with a stamp that is not its own")
+                }
+                want = known
+            }
+        }
+        list.push(mut out, want)
+    }
+    Ok(out)
+}
+
+fn keeps(c: gen.Epochs, site: u32) -> bool {
+    for cl in c.clients {
+        if cl.replica + 1 == site {
+            return cl.keeps
+        }
+    }
+    false
+}
+
 // (b) Every live element reads each key as the model does when each pending mark carries
-// the smaller of its stamp and the confirmed clock plus one, a pending scalar within the
-// stated exceptions apart.
+// the stamp it was submitted with, a pending scalar within the stated exceptions apart.
 fn painted(c: gen.Epochs, t: crdt.Text, live: List[crdt.Id]) -> Result[(), String] {
     let m = c.models[c.all]
     let rank = model.ranks(m)
-    let cap = confirmed_clock(c, m) + 1
+    let marked = stamps(c, m)?
     let mut found: List[crdt.Span] = list.new()
     crdt.spans(t, mut found)
     let mut i: u64 = 0
@@ -1159,7 +1265,7 @@ fn painted(c: gen.Epochs, t: crdt.Text, live: List[crdt.Id]) -> Result[(), Strin
                     got = Some(v)
                 }
             }
-            if !model.same_value(got, model.value_capped(m, rank, key, k, c.sites, cap)) {
+            if !model.same_value(got, model.value_stamped(m, rank, key, k, marked)) {
                 if history(c, live[i]) {
                     return Error(misread("(b) a committed element reads ", key, live[i]))
                 }
