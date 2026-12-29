@@ -164,6 +164,29 @@ fn replay_gap_preserves_state_until_history_recovers() -> Result[(), String] {
         }
     }
     assert(trace.saved(recovered) == trace.saved(r.optimistic))
+    // A peer deletes a scalar whose insert is in flight and whose local delete is pending. The
+    // confirmed text never held it, so only the ordered edits show that the peer deleted it.
+    let mut r = crdt.new_replica(1, 0)
+    let sent = crdt.local_insert(mut r, 0, "ab") ?=> |_| "insert"
+    let _ = crdt.local_delete(mut r, 0, 1) ?=> |_| "pending delete"
+    let mut insert: List[crdt.Op] = list.new()
+    crdt.submit(mut r, mut insert, sent) ?=> |_| "submit the insert"
+    let mut server = crdt.new(0)
+    let mut edits: List[crdt.Edit] = list.new()
+    crdt.apply(mut server, mut edits, insert[0]) ?=> |_| "server insert"
+    let mut erased: List[crdt.Op] = list.new()
+    crdt.delete(mut server, mut erased, 0, 1) ?=> |_| "peer delete"
+    let Error(crdt.ReplayGap(_)) = crdt.replace_confirmed(mut r, clone(server)) else {
+        return Error("a snapshot hid a peer's delete")
+    }
+    assert(plain(r.confirmed) == "" && list.len(r.flight) == 1 && list.len(r.pending) == 1)
+    crdt.settle(mut r, sent, insert) ?=> |_| "the insert's ACK"
+    crdt.receive(mut r, erased) ?=> |_| "ordered delete"
+    crdt.replace_confirmed(mut r, take server) ?=> |_| "snapshot after the ordered edits"
+    while crdt.can_undo(r) {
+        let _ = crdt.undo(mut r) ?=> |_| "undo"
+        assert(!string.contains(plain(r.optimistic), "a"))
+    }
     Ok(())
 }
 

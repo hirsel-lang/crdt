@@ -704,10 +704,10 @@ pub fn replace_confirmed(mut r: Replica, take t: Text) -> Result[(), ReplicaErro
             if resolve(visible, entry.place) == None {
                 return Error(ReplayGap(step.batch))
             }
-            if let Live(_) = locate(r.confirmed, entry.id) {
-                if let Dead(_) = locate(t, entry.id) {
-                    return Error(ReplayGap(step.batch))
-                }
+            // The confirmed text lacks a scalar whose insert is still in flight.
+            match (locate(r.confirmed, entry.id), locate(t, entry.id)) {
+                (Live(_) | Absent, Dead(_)) => return Error(ReplayGap(step.batch)),
+                (Dead(_), _) | (_, Live(_) | Absent) => {},
             }
         }
     }
