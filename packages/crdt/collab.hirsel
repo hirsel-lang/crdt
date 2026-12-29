@@ -558,8 +558,57 @@ fn move_batches(mut r: Replica, take base: Text, from: Text) {
             list.push(mut pending, Batch(id: b.id, ops))
         }
     }
+    keep_places(mut r.undo, from, next)
     r.pending = pending
     r.optimistic = next
+}
+
+// A compaction can leave deleted text in front of a pending insert. If that insert is gone from
+// `to`, its place is before the next element of `from` that is not.
+fn keep_places(mut history: List[UndoStep], from: Text, to: Text) {
+    let mut last: Option[(Id, Anchor)] = None
+    for i in 0u64 .. list.len(history) {
+        for j in 0u64 .. list.len(history[i].removed) {
+            let Before(x) = history[i].removed[j].place else {
+                continue
+            }
+            if find(to, x) != None {
+                continue
+            }
+            let place = match last {
+                Some((y, known)) => if y.site == x.site && y.counter == x.counter {
+                    known
+                } else {
+                    kept_after(from, to, x)
+                },
+                None => kept_after(from, to, x),
+            }
+            last = Some((x, place))
+            history[i].removed[j].place = place
+        }
+    }
+}
+
+fn kept_after(from: Text, to: Text, x: Id) -> Anchor {
+    let Some((r, k)) = find(from, x) else {
+        return Before(x)
+    }
+    let end = stop(from)
+    let mut q = r
+    let mut at = k + 1
+    while q < end {
+        let y = run(from, q)
+        while at < y.ids {
+            let z = make_id(y.site, y.counter + at)
+            if find(to, z) != None {
+                return Before(z)
+            }
+            at += 1
+        }
+        q = next(from, q)
+        at = 0
+    }
+    End
 }
 
 pub fn lost(r: Replica, id: u64) -> Result[(), ReplicaError] {

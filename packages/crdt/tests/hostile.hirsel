@@ -143,6 +143,16 @@ fn load_refuses_each_broken_condition() -> Result[(), String] {
         "a value runs past its block",
         with_block(7, [25u8, 0u8, 0u8, 0u8, 2u8, 1u8, 0x62u8, 0u8, 9u8, 1u8, 2u8, 7u8]),
     )
+    // Two pieces under mark (site 1, counter 9): each token, its anchors, key, ID, stamp and value.
+    let a: Bytes = [25u8, 0u8, 0u8, 0u8, 2u8, 1u8, 0x61u8, 0u8, 9u8, 1u8, 1u8, 7u8]
+    let mut two_keys = clone(a)
+    list.append(mut two_keys, [25u8, 0u8, 0u8, 0u8, 2u8, 1u8, 0x62u8, 0u8, 9u8, 1u8, 1u8, 7u8])
+    broken(mut rows, "one mark has two keys", with_block(7, take two_keys))
+    let mut two_stamps = clone(a)
+    list.append(mut two_stamps, [57u8, 0u8, 2u8, 0u8, 2u8, 0u8, 9u8, 2u8, 1u8, 7u8])
+    let mut p = with_block(7, take two_stamps)
+    p.clock = 2
+    broken(mut rows, "one mark has two stamps", p)
 
     let mut b = trace.sealed(pair())
     let last = list.len(b) - 6

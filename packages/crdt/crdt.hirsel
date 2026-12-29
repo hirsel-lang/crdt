@@ -2890,17 +2890,33 @@ fn marks_ok(t: Text) -> bool {
     if filled != room {
         return false
     }
+    // The pieces of one mark are neighbours, so an ID seen at a second place has another key or stamp.
+    let mut marks: List[u64] = list.new()
     let mut g0: u64 = 0
     while g0 < n {
         let p = piece_at(t.marks, g0)
+        list.push(mut marks, key_of(p.site, widen(p.counter)))
         let mut g1 = g0 + 1
-        while g1 < n && same_key(t.marks, p, piece_at(t.marks, g1)) {
+        while g1 < n {
+            let q = piece_at(t.marks, g1)
+            if !same_key(t.marks, p, q) {
+                break
+            }
+            if !same_mark(piece_at(t.marks, g1 - 1), q) {
+                list.push(mut marks, key_of(q.site, widen(q.counter)))
+            }
             g1 += 1
         }
         if !group_ok(t.marks, from, to, g0, g1) {
             return false
         }
         g0 = g1
+    }
+    list.sort_ordered(mut marks)
+    for k in 1u64 .. list.len(marks) {
+        if marks[k - 1] == marks[k] {
+            return false
+        }
     }
     true
 }

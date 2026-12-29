@@ -376,6 +376,45 @@ fn refused_delete_and_refused_origins_leave_no_resurrection() -> Result[(), Stri
     Ok(())
 }
 
+// A mark's end holds the pending inserts right of the deleted "a", so the compaction leaves the
+// deletion's place in front of them. Undoing every local edit gives back the peer's text.
+@test
+fn undo_finds_its_gap_after_the_pending_text_beside_it_is_refused() -> Result[(), String] {
+    for text in ["a", "ab"] {
+        for refused in 0u64 .. 4 {
+            let mut t = crdt.new(1)
+            let mut peer = crdt.Author(site: 2, counter: 0)
+            let mut seed: List[crdt.Op] = list.new()
+            crdt.insert(mut t, mut peer, mut seed, 0, text) ?=> |_| "peer text"
+            crdt.mark(mut t, mut peer, mut seed, 0, 1, "b", Some(b"1"), Before) ?=> |_| "peer mark"
+            let mut r = crdt.new_replica(1, 1)
+            crdt.receive(mut r, seed) ?=> |_| "seed"
+            let del = crdt.local_delete(mut r, 0, 1) ?=> |_| "delete"
+            let _ = accept(mut r, del)?
+            let p = crdt.local_insert(mut r, 0, "pé") ?=> |_| "first insert"
+            let q = crdt.local_insert(mut r, 2, "q") ?=> |_| "second insert"
+            crdt.replica_compact(mut r, 2) ?=> |_| "compact"
+            let mut sent: List[crdt.Op] = list.new()
+            crdt.submit(mut r, mut sent, p) ?=> |_| "submit"
+            crdt.submit(mut r, mut sent, q) ?=> |_| "submit"
+            for (bit, id) in [(1u64, p), (2u64, q)] {
+                if refused & bit != 0 {
+                    crdt.refuse(mut r, id) ?=> |_| "refuse"
+                } else {
+                    crdt.reject(mut r, id, Ahead(0)) ?=> |_| "return to pending"
+                }
+            }
+            let same = crdt.confirmed(r)
+            crdt.replace_confirmed(mut r, take same) ?=> |_| "confirmed text refused"
+            while crdt.can_undo(r) {
+                let _ = crdt.undo(mut r) ?=> |_| "undo"
+            }
+            assert(plain(r.optimistic) == text && crdt.verify(r.optimistic))
+        }
+    }
+    Ok(())
+}
+
 @test
 fn undo_failure_keeps_history_and_restoration_tracks_the_original_author() -> Result[(), String] {
     let mut r = crdt.new_replica(9, 0)
