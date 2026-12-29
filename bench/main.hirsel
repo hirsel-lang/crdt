@@ -16,6 +16,9 @@
 const SAMPLES: u64 = 10000
 
 pub fn main(files: Dir, c: Clock, out: Stdout, argv: Args) -> Result[(), WriteError] waits {
+    if args.len(argv) == 1 && option.unwrap(args.get(argv, 0)) == "projection" {
+        return projection_cells(c, out)
+    }
     if args.len(argv) > 0 && option.unwrap(args.get(argv, 0)) == "plan" {
         prepare(files)
         return Ok(())

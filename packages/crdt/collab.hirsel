@@ -126,102 +126,149 @@ pub fn can_undo(r: Replica) -> bool noalloc {
     list.len(r.undo) > 0
 }
 
-// Projects only the requested scalar window.  The ranges are ordinary visible
-// ranges with their winning values, clipped to the window.  limit bounds the
-// retained style runs rather than changing kernel semantics.
 pub fn project(t: Text, from: u64, to: u64, limit: u64) -> Result[Projection, ProjectionError] {
     if from > to || to > len(t) {
         return Error(Range)
     }
-    let mut all: List[Span] = list.new()
-    spans(t, mut all)
     let mut ranges: List[RichRange] = list.new()
-    for s in all {
-        if s.to <= from || s.from >= to {
-            continue
-        }
-        if list.len(ranges) == limit {
+    if from != to {
+        let w = window_of(t, from, to)
+        let Some(found) = visible_ranges(t, Some(w), limit) else {
             return Error(TooLarge)
         }
-        let lo = if s.from < from {
-            from
-        } else {
-            s.from
-        }
-        let hi = if s.to > to {
-            to
-        } else {
-            s.to
-        }
-        if hi > lo {
-            list.push(
-                mut ranges,
-                RichRange(from: lo, to: hi, key: clone(s.key), value: clone(s.value)),
-            )
+        for item in found {
+            list.push(mut ranges, rich_range(t, item))
         }
     }
     Ok(Projection(
-        from: from,
-        to: to,
-        limit: limit,
+        from,
+        to,
+        limit,
         scalars: to - from,
         units: option.unwrap(to16(t, to)) - option.unwrap(to16(t, from)),
-        ranges: take ranges,
+        ranges,
     ))
 }
 
-// Applies a real kernel operation and emits value-bearing deltas.  A clear is
-// represented as StyleChanged(..., None), even though it removes a range from
-// the resulting projection.  The projection itself is rebuilt only for its
-// bounded window and can be compared to spans for an independent full check.
+fn rich_range(t: Text, item: (u64, u64, u64)) -> RichRange {
+    let (from, to, w) = item
+    let p = piece_at(t.marks, w)
+    let mut key = string.new()
+    if let Some(s) = string.view_utf8(list.slice(t.marks, p.key_at, p.value_at)) {
+        string.push(mut key, s)
+    }
+    RichRange(from, to, key, value: clone(list.slice(t.marks, p.value_at, p.end_at)))
+}
+
+fn by_start(a: RichRange, b: RichRange) -> Order {
+    if a.from < b.from {
+        Less
+    } else if a.from > b.from {
+        Greater
+    } else {
+        list.compare_bytes(string.as_bytes(a.key), string.as_bytes(b.key))
+    }
+}
+
+fn refresh_key(t: Text, p: Projection, key: String, w: Window) -> Result[Projection, RichError] {
+    let found = key_spans(t, t.marks, string.as_bytes(key), Some(w))
+    let mut ranges: List[RichRange] = list.new()
+    for r in p.ranges {
+        if r.key != key {
+            list.push(mut ranges, clone(r))
+        }
+    }
+    if list.len(ranges) + list.len(found) > p.limit {
+        return Error(Project(TooLarge))
+    }
+    for item in found {
+        list.push(mut ranges, rich_range(t, item))
+    }
+    list.sort(mut ranges, by_start)
+    Ok(Projection(
+        from: p.from,
+        to: p.to,
+        limit: p.limit,
+        scalars: p.scalars,
+        units: p.units,
+        ranges,
+    ))
+}
+
 pub fn rich_apply(
     mut t: Text,
     mut p: Projection,
     mut out: List[RichEdit],
     op: Op,
 ) -> Result[(), RichError] {
+    if p.from > p.to || p.to > len(t) {
+        return Error(Project(Range))
+    }
+    let mut next = clone(t)
     let mut edits: List[Edit] = list.new()
-    match apply(mut t, mut edits, op) {
-        Error(e) => Error(Apply(e)),
-        Ok(()) => {
-            let value = match op {
-                Mark(x) => clone(x.value),
-                Insert(_) | Delete(_) => None,
+    let fresh = match op {
+        Mark(x) => {
+            let w = window_of(t, p.from, p.to)
+            apply_mark_in(mut next, mut edits, x, Some(w)) ?=> |e| Apply(e)
+            if list.is_empty(edits) {
+                t = next
+                return Ok(())
             }
-            for e in edits {
-                match e {
-                    Inserted(
-                        at,
-                        at16,
-                        text,
-                    ) => list.push(mut out, TextInserted(at, at16, text: clone(text))),
-                    Deleted(
-                        at,
-                        at16,
-                        count,
-                        count16,
-                    ) => list.push(mut out, TextDeleted(at, at16, count, count16)),
-                    Marked(
-                        from: from,
-                        to: to,
-                        from16: _,
-                        to16: _,
-                        key: key,
-                    ) => list.push(
-                        mut out,
-                        StyleChanged(from, to, key: clone(key), value: clone(value)),
-                    ),
-                }
-            }
-            match project(t, p.from, p.to, p.limit) {
-                Error(e) => Error(Project(e)),
-                Ok(next) => {
-                    p = next
-                    Ok(())
-                },
-            }
+            refresh_key(next, p, x.key, w)?
+        },
+        Insert(_) | Delete(_) => {
+            apply(mut next, mut edits, op) ?=> |e| Apply(e)
+            let n = len(next)
+            project(next, order.min(p.from, n), order.min(p.to, n), p.limit) ?=> |e| Project(e)
         },
     }
+    for e in edits {
+        match e {
+            Inserted(at, at16, text) => {
+                list.push(mut out, TextInserted(at, at16, text: clone(text)))
+                let end = at + measure(string.as_bytes(text)).scalars
+                for r in fresh.ranges {
+                    let lo = order.max(at, r.from)
+                    let hi = order.min(end, r.to)
+                    if lo < hi {
+                        style(mut out, lo, hi, r.key, Some(clone(r.value)))
+                    }
+                }
+            },
+            Deleted(
+                at,
+                at16,
+                count,
+                count16,
+            ) => list.push(mut out, TextDeleted(at, at16, count, count16)),
+            Marked(from, to, from16: _, to16: _, key) => {
+                let mut at = from
+                for r in fresh.ranges {
+                    if r.from >= to {
+                        break
+                    }
+                    if r.key == key && r.to > at {
+                        if at < r.from {
+                            style(mut out, at, r.from, key, None)
+                        }
+                        let end = order.min(to, r.to)
+                        style(mut out, order.max(at, r.from), end, key, Some(clone(r.value)))
+                        at = end
+                    }
+                }
+                if at < to {
+                    style(mut out, at, to, key, None)
+                }
+            },
+        }
+    }
+    t = next
+    p = fresh
+    Ok(())
+}
+
+fn style(mut out: List[RichEdit], from: u64, to: u64, key: String, take value: Option[Bytes]) {
+    list.push(mut out, StyleChanged(from, to, key: clone(key), value))
 }
 
 pub type RichError: send = Apply(ApplyError) | Project(ProjectionError)
@@ -229,29 +276,35 @@ pub type RichError: send = Apply(ApplyError) | Project(ProjectionError)
 pub type EpochChange: send = Compact(u64)
 
 pub fn projection_matches(t: Text, p: Projection) -> bool {
-    match project(t, p.from, p.to, p.limit) {
-        Error(_) => false,
-        Ok(q) => {
-            if q.scalars != p.scalars
-                || q.units != p.units
-                || list.len(q.ranges) != list.len(p.ranges) {
-                return false
-            }
-            let mut i: u64 = 0
-            while i < list.len(p.ranges) {
-                let a = p.ranges[i]
-                let b = q.ranges[i]
-                if a.from != b.from
-                    || a.to != b.to
-                    || a.key != b.key
-                    || list.compare_bytes(a.value, b.value) != Equal {
-                    return false
-                }
-                i += 1
-            }
-            true
-        },
+    if p.from > p.to
+        || p.to > len(t)
+        || p.scalars != p.to - p.from
+        || p.units != option.unwrap(to16(t, p.to)) - option.unwrap(to16(t, p.from))
+        || list.len(p.ranges) > p.limit {
+        return false
     }
+    let mut all: List[Span] = list.new()
+    spans(t, mut all)
+    let mut expected: List[RichRange] = list.new()
+    for s in all {
+        let from = order.max(p.from, s.from)
+        let to = order.min(p.to, s.to)
+        if from < to {
+            list.push(mut expected, RichRange(from, to, key: clone(s.key), value: clone(s.value)))
+        }
+    }
+    list.sort(mut expected, by_start)
+    if list.len(expected) != list.len(p.ranges) {
+        return false
+    }
+    for i in 0u64 .. list.len(expected) {
+        let a = expected[i]
+        let b = p.ranges[i]
+        if a.from != b.from || a.to != b.to || a.key != b.key || a.value != b.value {
+            return false
+        }
+    }
+    true
 }
 
 pub fn projection_measure(

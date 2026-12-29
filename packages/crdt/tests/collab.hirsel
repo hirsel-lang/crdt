@@ -394,3 +394,170 @@ fn undo_failure_keeps_history_and_restoration_tracks_the_original_author() -> Re
     assert(plain(r.optimistic) == "" && crdt.verify(r.optimistic))
     Ok(())
 }
+
+// Compare the bounded and full projections to the independent scalar model.
+// Vary the window before each operation, then keep it fixed through that edit.
+@test
+fn partial_projections_follow_the_fugue_model() -> Result[(), String] {
+    for seed in 0u64 .. 16 {
+        let c = gen.generate(seed)
+        let mut m = model.new(c.trace.epoch)
+        let mut t = crdt.new(c.trace.epoch)
+        let mut i = seed
+        for op in c.expect.log {
+            let from = (i * 13) % (1 + crdt.len(t))
+            let to = order.min(crdt.len(t), from + i % 9)
+            let mut p = crdt.project(t, from, to, 64) ?=> |_| "initial projection"
+            assert(crdt.projection_matches(t, p))
+            let mut changes: List[crdt.RichEdit] = list.new()
+            crdt.rich_apply(mut t, mut p, mut changes, op) ?=> |_| "apply"
+            let _ = model.apply(mut m, op) ?=> |_| "model"
+            let live = model.live(m)
+            assert(plain(t) == model.content(m))
+            assert(
+                p.from == order.min(from, list.len(live)) && p.to == order.min(to, list.len(live)),
+            )
+            let mut units: u64 = 0
+            for j in p.from .. p.to {
+                units += model.units(m.nodes[live[j]].ch)
+            }
+            assert(p.units == units && crdt.projection_matches(t, p))
+            let mut full: List[crdt.Span] = list.new()
+            crdt.spans(t, mut full)
+            assert(trace.encoded(full) == trace.encoded(model.painted(m)))
+            let rank = model.ranks(m)
+            for change in changes {
+                if let crdt.StyleChanged(from: a, to: b, key: k, value: v) = change {
+                    assert(p.from <= a && a < b && b <= p.to)
+                    for j in a .. b {
+                        assert(model.same_value(model.value_at(m, rank, k, live[j]), v))
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    Ok(())
+}
+
+@test
+fn rich_window_limit_is_atomic_and_shrinking_clamps_both_ends() -> Result[(), String] {
+    let mut t = crdt.new(0)
+    let mut author = crdt.Author(site: 1, counter: 0)
+    let mut ops: List[crdt.Op] = list.new()
+    crdt.insert(mut t, mut author, mut ops, 0, "x😀é🪶z") ?=> |_| "insert"
+    crdt.mark(mut t, mut author, mut ops, 1, 6, "color", Some(b"red"), None) ?=> |_| "mark"
+    let before = trace.saved(t)
+    let mut p = crdt.project(t, 2, 5, 1) ?=> |_| "partial"
+    assert(p.units == 4 && p.ranges[0].from == 2 && p.ranges[0].to == 5)
+    let mut sender = clone(t)
+    crdt.mark(mut sender, mut author, mut ops, 3, 4, "color", Some(b"blue"), None) ?=> |_| "split"
+    let mut changes: List[crdt.RichEdit] = list.new()
+    list.push(mut changes, crdt.TextInserted(at: 0, at16: 0, text: "sentinel"))
+    let Error(
+        crdt.Project(crdt.TooLarge),
+    ) = crdt.rich_apply(mut t, mut p, mut changes, ops[2]) else {
+        return Error("over-limit mark changed the window")
+    }
+    assert(before == trace.saved(t) && crdt.projection_matches(t, p) && list.len(changes) == 1)
+    assert(p.from == 2 && p.to == 5 && p.limit == 1)
+    p = crdt.project(t, 2, 5, 3) ?=> |_| "wider limit"
+    crdt.rich_apply(mut t, mut p, mut changes, ops[2]) ?=> |_| "retry"
+    assert(crdt.projection_matches(t, p) && list.len(p.ranges) == 3 && list.len(changes) == 2)
+    let crdt.StyleChanged(from: a, to: b, key: k, value: Some(v)) = changes[1] else {
+        return Error("missing winning value")
+    }
+    assert(a == 3 && b == 4 && k == "color" && v == b"blue")
+    crdt.rich_apply(mut t, mut p, mut changes, ops[2]) ?=> |_| "redelivery"
+    assert(list.len(changes) == 2)
+    crdt.insert(mut sender, mut author, mut ops, 2, "🪶") ?=> |_| "styled insertion"
+    crdt.rich_apply(mut t, mut p, mut changes, ops[3]) ?=> |_| "inherit"
+    assert(crdt.projection_matches(t, p) && list.len(changes) == 4)
+    let crdt.StyleChanged(from: x, to: y, key: _, value: Some(red)) = changes[3] else {
+        return Error("inserted text has no style")
+    }
+    assert(x == 2 && y == 3 && red == b"red")
+    crdt.delete(mut sender, mut ops, 1, 6) ?=> |_| "shrink"
+    crdt.rich_apply(mut t, mut p, mut changes, ops[4]) ?=> |_| "clamp"
+    assert(p.from == 1 && p.to == 1 && p.units == 0 && crdt.projection_matches(t, p))
+    Ok(())
+}
+
+@test
+fn two_writers_keep_the_mark_and_collapse_a_deleted_quote_across_compaction() -> Result[
+    (),
+    String,
+] {
+    for x in ["X", "🪶"] {
+        let mut a = crdt.new_replica(1, 4)
+        let mut b = crdt.new_replica(2, 4)
+        let seed = crdt.local_insert(mut b, 0, "abc") ?=> |_| "seed"
+        let initial = accept(mut b, seed)?
+        crdt.receive(mut a, initial) ?=> |_| "sync"
+        let start = option.unwrap(crdt.anchor(crdt.confirmed(a), 2, After))
+        let end = option.unwrap(crdt.anchor(crdt.confirmed(a), 3, Before))
+        let draft = crdt.local_insert(mut a, 2, x) ?=> |_| "offline insert"
+        let bold = crdt.local_mark(mut a, 1, 3, "bold", Some(b"true"), None) ?=> |_| "offline mark"
+        let peer = crdt.local_insert(mut b, 0, "Y") ?=> |_| "peer insert"
+        let prefix = accept(mut b, peer)?
+        let cut = crdt.local_delete(mut b, 3, 1) ?=> |_| "delete quote"
+        let deleted = accept(mut b, cut)?
+        crdt.receive(mut a, prefix) ?=> |_| "prefix"
+        crdt.receive(mut a, deleted) ?=> |_| "cut"
+        let left = crdt.reanchor(crdt.confirmed(a), start)
+        let right = crdt.reanchor(crdt.confirmed(a), end)
+        let mut m = model.new(4)
+        for ops in [initial, prefix, deleted] {
+            for op in ops {
+                let _ = model.apply(mut m, op) ?=> |_| "model peer"
+            }
+        }
+        let pending = crdt.pending(a)
+        for batch in pending {
+            for op in batch.ops {
+                let _ = model.apply(mut m, op) ?=> |_| "model offline"
+            }
+        }
+        crdt.replica_compact(mut a, 5) ?=> |_| "rebase pending"
+        crdt.replica_compact(mut b, 5) ?=> |_| "compact peer"
+        let base = crdt.confirmed(a)
+        assert(crdt.resolve(base, start) == None && crdt.resolve(base, end) == None)
+        assert(crdt.resolve(base, left) == Some(3) && crdt.resolve(base, right) == Some(3))
+        let Error(crdt.Apply(crdt.Stale(_))) = crdt.receive(mut b, pending[0].ops) else {
+            return Error("pre-compaction op accepted")
+        }
+        let text = crdt.optimistic(a)
+        assert(crdt.verify(text) && plain(text) == "Yab\(x)" && plain(text) == model.content(m))
+        let mut full: List[crdt.Span] = list.new()
+        crdt.spans(text, mut full)
+        assert(trace.encoded(full) == trace.encoded(model.painted(m)))
+        let p = crdt.optimistic_projection(a, 2, 4, 1) ?=> |_| "rebased window"
+        assert(crdt.projection_matches(text, p) && list.len(p.ranges) == 1)
+        let r = p.ranges[0]
+        assert(r.from == 2 && r.to == 4 && r.key == "bold" && r.value == b"true")
+        let mut mirror = clone(base)
+        let mut view_window = crdt.project(mirror, 1, 3, 1) ?=> |_| "mirror window"
+        let mut changes: List[crdt.RichEdit] = list.new()
+        for id in [draft, bold] {
+            let sent = accept(mut a, id)?
+            crdt.receive(mut b, sent) ?=> |_| "rebased delivery"
+            crdt.receive(mut b, sent) ?=> |_| "duplicate"
+            for op in sent {
+                crdt.rich_apply(mut mirror, mut view_window, mut changes, op)
+                    ?=> |_| "mirror rebase"
+                assert(crdt.projection_matches(mirror, view_window))
+            }
+        }
+        assert(trace.saved(crdt.confirmed(b)) == trace.saved(text))
+        let undo = crdt.undo(mut a) ?=> |_| "undo local insertion"
+        let inverse = accept(mut a, undo)?
+        crdt.receive(mut b, inverse) ?=> |_| "deliver undo"
+        for op in inverse {
+            crdt.rich_apply(mut mirror, mut view_window, mut changes, op) ?=> |_| "mirror undo"
+        }
+        assert(crdt.projection_matches(mirror, view_window))
+        assert(trace.saved(mirror) == trace.saved(crdt.confirmed(b)))
+        assert(plain(mirror) == "Yab" && view_window.ranges[0].to == 3)
+    }
+    Ok(())
+}

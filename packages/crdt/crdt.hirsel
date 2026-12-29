@@ -1601,6 +1601,15 @@ fn apply_delete(mut t: Text, mut out: List[Edit], op: Delete) -> Result[(), Appl
 }
 
 fn apply_mark(mut t: Text, mut out: List[Edit], op: Mark) -> Result[(), ApplyError] {
+    apply_mark_in(mut t, mut out, op, None)
+}
+
+fn apply_mark_in(
+    mut t: Text,
+    mut out: List[Edit],
+    op: Mark,
+    window: Option[Window],
+) -> Result[(), ApplyError] {
     if op.epoch != t.epoch {
         return Error(Stale(t.epoch))
     }
@@ -1661,8 +1670,8 @@ fn apply_mark(mut t: Text, mut out: List[Edit], op: Mark) -> Result[(), ApplyErr
         Some(change) => {
             let kb = string.as_bytes(op.key)
             let fresh = with_mark(t, change, op)
-            let was = key_spans(t, t.marks, kb)
-            let now = key_spans(t, fresh, kb)
+            let was = key_spans(t, t.marks, kb, window)
+            let now = key_spans(t, fresh, kb, window)
             changes(t, mut out, t.marks, was, fresh, now, op.key)
             t.marks = fresh
         },
@@ -1726,7 +1735,7 @@ pub fn read(t: Text, mut out: String, from: u64, to: u64) -> bool {
     true
 }
 
-pub fn spans(t: Text, mut out: List[Span]) {
+fn visible_ranges(t: Text, window: Option[Window], limit: u64) -> Option[List[(u64, u64, u64)]] {
     let n = piece_count(t.marks)
     let mut all: List[(u64, u64, u64)] = list.new()
     let mut g0: u64 = 0
@@ -1736,7 +1745,10 @@ pub fn spans(t: Text, mut out: List[Span]) {
         while g1 < n && same_key(t.marks, p, piece_at(t.marks, g1)) {
             g1 += 1
         }
-        let found = group_spans(t, t.marks, g0, g1)
+        let found = group_spans(t, t.marks, g0, g1, window)
+        if list.len(found) > limit - list.len(all) {
+            return None
+        }
         let mut i: u64 = 0
         while i < list.len(found) {
             list.push(mut all, found[i])
@@ -1759,6 +1771,11 @@ pub fn spans(t: Text, mut out: List[Span]) {
             }
         },
     )
+    Some(all)
+}
+
+pub fn spans(t: Text, mut out: List[Span]) {
+    let all = option.unwrap(visible_ranges(t, None, TOP))
     let mut i: u64 = 0
     while i < list.len(all) {
         let (from, to, w) = all[i]
@@ -2560,50 +2577,128 @@ fn closed_edge(start: Anchor, end: Anchor) -> bool {
 
 // The visible ranges on which a value of the key wins, in order, each with a piece that
 // wins there.
-fn key_spans(t: Text, marks: Bytes, kb: Bytes) -> List[(u64, u64, u64)] {
+fn key_spans(t: Text, marks: Bytes, kb: Bytes, window: Option[Window]) -> List[(u64, u64, u64)] {
     let (g0, g1) = key_range(marks, kb)
-    group_spans(t, marks, g0, g1)
+    group_spans(t, marks, g0, g1, window)
 }
 
-// The same for the pieces g0..g1, which are all the pieces of one key. They are in ascending
-// (stamp, site, counter), so the last piece that covers a range wins it. Ranges are painted
-// from the last piece down, and `next` skips what is already painted. Adjacent ranges with
-// equal values come out as one.
-fn group_spans(t: Text, marks: Bytes, g0: u64, g1: u64) -> List[(u64, u64, u64)] {
-    let mut edges: List[u64] = list.new()
-    let mut i = g0
-    while i < g1 {
-        let p = piece_at(marks, i)
-        list.push(mut edges, option.unwrap(resolve(t, p.start)))
-        list.push(mut edges, option.unwrap(resolve(t, p.end)))
-        i += 1
+type Window {
+    from: u64,
+    to: u64,
+    first: u64,
+    last: u64
+}
+
+fn window_of(t: Text, from: u64, to: u64) -> Window {
+    if from == to {
+        return Window(from, to, first: 0, last: 0)
     }
+    let (a, i, _left) = seek(t, from)
+    let (b, j, _right) = seek(t, to - 1)
+    Window(from, to, first: 2 * slot(a, i), last: 2 * slot(b, j) + 1)
+}
+
+fn clipped(t: Text, p: Piece, w: Window) -> (u64, u64) {
+    let start = option.unwrap(point(t, p.start))
+    if start >= w.last {
+        return (0, 0)
+    }
+    let end = option.unwrap(point(t, p.end))
+    if end <= w.first {
+        return (0, 0)
+    }
+    let lo = if start <= w.first {
+        w.from
+    } else {
+        option.unwrap(resolve(t, p.start))
+    }
+    let hi = if end >= w.last {
+        w.to
+    } else {
+        option.unwrap(resolve(t, p.end))
+    }
+    (lo, hi)
+}
+
+fn paint(mut owner: List[u64], mut next: List[u64], lo: u64, hi: u64, w: u64) {
+    let mut x = unpainted(mut next, lo)
+    while x < hi {
+        owner[x] = w + 1
+        next[x] = x + 1
+        x = unpainted(mut next, x + 1)
+    }
+}
+
+// Paint higher ranked pieces first. Narrow windows need at most one cell per
+// scalar even with many overlapping pieces. Wide windows use clipped edges.
+fn group_spans(
+    t: Text,
+    marks: Bytes,
+    g0: u64,
+    g1: u64,
+    window: Option[Window],
+) -> List[(u64, u64, u64)] {
     let mut bounds: List[u64] = list.new()
-    list.extend(mut bounds, edges)
-    list.sort_ordered(mut bounds)
-    list.dedup(mut bounds)
-    let m = list.len(bounds)
     let mut owner: List[u64] = list.new()
     let mut next: List[u64] = list.new()
-    let mut x: u64 = 0
-    while x < m {
-        list.push(mut owner, 0)
-        list.push(mut next, x)
-        x += 1
-    }
-    i = g1
-    while i > g0 {
-        i -= 1
-        let hi = lower(bounds, edges[(i - g0) * 2 + 1])
-        x = unpainted(mut next, lower(bounds, edges[(i - g0) * 2]))
-        while x < hi {
-            let _ = list.set(mut owner, x, i + 1)
-            let _ = list.set(mut next, x, x + 1)
-            x = unpainted(mut next, x + 1)
+    if let Some(w) = window {
+        if w.from == w.to {
+            return list.new()
+        }
+        if w.to - w.from <= g1 - g0 {
+            let mut i = g1
+            while i > g0 {
+                i -= 1
+                let (lo, hi) = clipped(t, piece_at(marks, i), w)
+                if lo < hi {
+                    if list.is_empty(bounds) {
+                        for x in 0u64 .. w.to - w.from + 1 {
+                            list.push(mut bounds, w.from + x)
+                            list.push(mut owner, 0)
+                            list.push(mut next, x)
+                        }
+                    }
+                    paint(mut owner, mut next, lo - w.from, hi - w.from, i)
+                    if unpainted(mut next, 0) == w.to - w.from {
+                        break
+                    }
+                }
+            }
+            return coalesced(marks, bounds, owner)
         }
     }
+    let mut edges: List[(u64, u64, u64)] = list.new()
+    for i in g0 .. g1 {
+        let p = piece_at(marks, i)
+        let (lo, hi) = match window {
+            Some(w) => clipped(t, p, w),
+            None => (option.unwrap(resolve(t, p.start)), option.unwrap(resolve(t, p.end))),
+        }
+        if lo < hi {
+            list.push(mut bounds, lo)
+            list.push(mut bounds, hi)
+            list.push(mut edges, (lo, hi, i))
+        }
+    }
+    list.sort_ordered(mut bounds)
+    list.dedup(mut bounds)
+    for x in 0u64 .. list.len(bounds) {
+        list.push(mut owner, 0)
+        list.push(mut next, x)
+    }
+    let mut i = list.len(edges)
+    while i > 0 {
+        i -= 1
+        let (lo, hi, w) = edges[i]
+        paint(mut owner, mut next, lower(bounds, lo), lower(bounds, hi), w)
+    }
+    coalesced(marks, bounds, owner)
+}
+
+fn coalesced(marks: Bytes, bounds: List[u64], owner: List[u64]) -> List[(u64, u64, u64)] {
+    let m = list.len(bounds)
     let mut out: List[(u64, u64, u64)] = list.new()
-    x = 0
+    let mut x: u64 = 0
     while x + 1 < m {
         if owner[x] > 0 && piece_at(marks, owner[x] - 1).valued {
             let w = owner[x] - 1

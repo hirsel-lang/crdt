@@ -162,3 +162,52 @@ fn measure(files: Dir, c: Clock, out: Stdout, argv: Args) -> Result[(), WriteErr
     }
     Ok(())
 }
+
+// Interleave the same document's narrow and full projection. Keep setup,
+// verification and destruction of both results outside the timed intervals.
+fn projection_cells(c: Clock, out: Stdout) -> Result[(), WriteError] waits {
+    let mut t = crdt.new(0)
+    let mut a = crdt.Author(site: 1, counter: 0)
+    let mut ops: List[crdt.Op] = list.new()
+    let mut text = string.new()
+    for _ in 0u64 .. 8192 {
+        string.push(mut text, "a😀é中xyz")
+    }
+    if let Error(_) = crdt.insert(mut t, mut a, mut ops, 0, text) {
+        fail("projection seed refused")
+    }
+    let keys = ["bold", "link", "color", "language"]
+    for i in 0u64 .. 1024 {
+        let start = i * 64
+        if let Error(
+            _,
+        ) = crdt.mark(mut t, mut a, mut ops, start, start + 48, keys[i % 4], Some(b"value"), None) {
+            fail("projection mark refused")
+        }
+    }
+    assert(crdt.len(t) == 65536 && crdt.len16(t) == 73728)
+    let mut window_ns: List[u64] = list.new()
+    let mut full_ns: List[u64] = list.new()
+    let mut count: u64 = 0
+    for i in 0u64 .. 256 {
+        let from = (i * 7919) % (65536 - 128)
+        let start = host.mono_ns(c)
+        let Ok(p) = crdt.project(t, from, from + 128, 64) else {
+            fail("window refused")
+        }
+        let stop = host.mono_ns(c)
+        list.push(mut window_ns, stop - start)
+        let mut full: List[crdt.Span] = list.new()
+        let before = host.mono_ns(c)
+        crdt.spans(t, mut full)
+        let after = host.mono_ns(c)
+        list.push(mut full_ns, after - before)
+        assert(list.len(full) == 1024 && p.units == 144 && crdt.projection_matches(t, p))
+        count += list.len(p.ranges)
+    }
+    stdout.write(
+        out, "{\"scalars\":65536,\"units\":73728,\"marks\":1024,\"window_ranges_total\":\(count)}\n",
+    )?
+    cell_line(out, "unicode", "project", "128 scalars", take window_ns)?
+    cell_line(out, "unicode", "spans", "full", take full_ns)
+}
