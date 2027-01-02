@@ -10,7 +10,7 @@ type Arm {
     label: String,
 }
 
-fn drain(take stream: ReadHalf) -> Result[String, NetError] waits {
+fn drain(take stream: ReadHalf) -> Result[String, NetError] {
     let mut pipe = take stream
     let mut data: Bytes = list.new()
     loop {
@@ -25,7 +25,7 @@ fn number(s: String) -> Result[u64, String] {
     Ok(int.parse_uint(s, 10) ?=> |_| "expected unsigned integer, got \(s)")
 }
 
-fn sample(ctx: Context, arm: Arm, trace: String) -> Result[List[u64], String] waits {
+fn sample(ctx: Context, arm: Arm, trace: String) -> Result[List[u64], String] {
     let mut words: List[Bytes] = [b"-f", b"%M"]
     if arm.name == "fugue" || arm.name == "baseline" {
         list.push(mut words, string.into_bytes("./\(arm.name)"))
@@ -145,7 +145,7 @@ pub fn main(
     run: HostExec,
     out: Stdout,
     err: Stderr,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     if args.len(argv) != 6 {
         return Error(
             "usage: crdt-benchmarks HOST HIRSEL_SHA DRIVER_DIGEST CRDT_SHA peers|BASE_SHA ODD_RUNS",

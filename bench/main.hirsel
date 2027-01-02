@@ -15,7 +15,7 @@
 // authored by site REMOTE on a second replica, untimed.
 const SAMPLES: u64 = 10000
 
-pub fn main(files: Dir, c: Clock, out: Stdout, argv: Args) -> Result[(), WriteError] waits {
+pub fn main(files: Dir, c: Clock, out: Stdout, argv: Args) -> Result[(), WriteError] {
     if args.len(argv) == 1 && option.unwrap(args.get(argv, 0)) == "projection" {
         return projection_cells(c, out)
     }
@@ -63,7 +63,7 @@ pub fn main(files: Dir, c: Clock, out: Stdout, argv: Args) -> Result[(), WriteEr
     traces(files, out)
 }
 
-fn cap_cells(files: Dir, c: Clock, out: Stdout) -> Result[(), WriteError] waits {
+fn cap_cells(files: Dir, c: Clock, out: Stdout) -> Result[(), WriteError] {
     let mut g = std.rand.new(0x5A, 2)
     for (name, wide, ch) in [("D-cap-ascii", false, "x"), ("D-cap-wide", true, "é")] {
         let start = host.mono_ns(c)
@@ -92,7 +92,7 @@ fn document_cells(
     mut g: std.rand.Pcg,
     c: Clock,
     cap: bool,
-) -> Result[(), WriteError] waits {
+) -> Result[(), WriteError] {
     for remote in [false, true] {
         let call = if remote {
             "apply"
@@ -366,7 +366,7 @@ type State {
     have: List[bool]
 }
 
-fn traces(files: Dir, out: Stdout) -> Result[(), WriteError] waits {
+fn traces(files: Dir, out: Stdout) -> Result[(), WriteError] {
     let mut src = string.new()
     match std.file.read_string(files, mut src, "traces.txt") {
         Ok(()) => {},
@@ -607,7 +607,7 @@ fn deliver(mut text: crdt.Text, log: List[List[crdt.Op]], order: List[u64]) {
     }
 }
 
-fn write(files: Dir, name: String, b: Bytes) waits {
+fn write(files: Dir, name: String, b: Bytes) {
     match std.file.write(files, name, b) {
         Ok(()) => {},
         Error(_) => fail("cannot write a document"),
@@ -627,12 +627,7 @@ fn layout_fields(mut line: String, l: Layout) {
     string.push(mut line, "\(l.packed)")
 }
 
-fn doc_line(
-    out: Stdout,
-    name: String,
-    t: crdt.Text,
-    build_ns: u64,
-) -> Result[(), WriteError] waits {
+fn doc_line(out: Stdout, name: String, t: crdt.Text, build_ns: u64) -> Result[(), WriteError] {
     let mut line = string.from("{\"kind\":\"doc\",\"doc\":\"")
     string.push(mut line, name)
     string.push(mut line, "\",\"build_ns\":")
@@ -648,7 +643,7 @@ fn cell_line(
     call: String,
     pos: String,
     take ns: List[u64],
-) -> Result[(), WriteError] waits {
+) -> Result[(), WriteError] {
     let mut xs = take ns
     list.sort(
         mut xs,

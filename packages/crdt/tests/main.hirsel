@@ -6,7 +6,7 @@ const FIRST: u64 = 0
 
 const SEEDS: u64 = 64
 
-fn vector(out: Stdout, law: String, seed: u64, tr: Bytes) -> Result[(), WriteError] waits {
+fn vector(out: Stdout, law: String, seed: u64, tr: Bytes) -> Result[(), WriteError] {
     let mut line = string.from("{\"law\":\"")
     string.push(mut line, law)
     string.push(mut line, "\",\"seed\":")
@@ -19,7 +19,7 @@ fn vector(out: Stdout, law: String, seed: u64, tr: Bytes) -> Result[(), WriteErr
     stdout.write(out, line)
 }
 
-pub fn main(out: Stdout) -> Result[(), WriteError] waits {
+pub fn main(out: Stdout) -> Result[(), WriteError] {
     let mut seed = FIRST
     while seed < FIRST + SEEDS {
         vector(out, "converge", seed, trace.encoded(gen.generate(seed).trace))?

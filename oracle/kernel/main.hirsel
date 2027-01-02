@@ -33,7 +33,7 @@ type Raw {
     value: Option[String]
 }
 
-pub fn main(out: Stdout, d: Dir, clock: Clock, argv: Args) -> Result[(), Exit] waits {
+pub fn main(out: Stdout, d: Dir, clock: Clock, argv: Args) -> Result[(), Exit] {
     let mut i: u64 = 0
     let speed = args.get(argv, 0) == Some("speed")
     if speed {
@@ -323,7 +323,7 @@ fn best(times: List[u64]) -> u64 {
     least
 }
 
-fn timed(clock: Clock, take src: String) -> String waits {
+fn timed(clock: Clock, take src: String) -> String {
     let job = match std.json.decode(src, read_job) {
         Ok(take j) => take j,
         Error(_) => return refusal("?", "the job is not valid JSON"),

@@ -78,7 +78,7 @@ fn schedule(tr: Trace) -> String {
     line
 }
 
-fn read_traces(files: Dir, path: String) -> List[Trace] waits {
+fn read_traces(files: Dir, path: String) -> List[Trace] {
     let mut src = string.new()
     if let Error(_) = std.file.read_string(files, mut src, path) {
         fail("cannot read trace file")
@@ -86,7 +86,7 @@ fn read_traces(files: Dir, path: String) -> List[Trace] waits {
     parse(src)
 }
 
-fn prepare(files: Dir) waits {
+fn prepare(files: Dir) {
     for tr in read_traces(files, "traces.txt") {
         let (_, start) = option.unwrap(string.next_split(tr.name, 0, "/"))
         let name = string.slice(tr.name, start, string.byte_len(tr.name))
@@ -132,7 +132,7 @@ fn run_plan(tr: Trace, c: Clock) -> (crdt.Text, u64) {
     (list.set(mut texts, last, crdt.new(0)), merge_ns)
 }
 
-fn measure(files: Dir, c: Clock, out: Stdout, argv: Args) -> Result[(), WriteError] waits {
+fn measure(files: Dir, c: Clock, out: Stdout, argv: Args) -> Result[(), WriteError] {
     let name = option.unwrap(args.get(argv, 1))
     let plans = read_traces(files, "\(name).plan")
     assert(list.len(plans) == 1)
@@ -165,7 +165,7 @@ fn measure(files: Dir, c: Clock, out: Stdout, argv: Args) -> Result[(), WriteErr
 
 // Interleave the same document's narrow and full projection. Keep setup,
 // verification and destruction of both results outside the timed intervals.
-fn projection_cells(c: Clock, out: Stdout) -> Result[(), WriteError] waits {
+fn projection_cells(c: Clock, out: Stdout) -> Result[(), WriteError] {
     let mut t = crdt.new(0)
     let mut a = crdt.Author(site: 1, counter: 0)
     let mut ops: List[crdt.Op] = list.new()

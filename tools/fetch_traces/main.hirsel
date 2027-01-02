@@ -94,7 +94,7 @@ fn download_once(
     clock: Clock,
     url: String,
     mut out: Bytes,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let deadline = host.mono_ns(clock) + ATTEMPT_NS
     match std.http_client.get(cl, mut out, url, deadline) {
         Ok(200) => Ok(()),
@@ -108,7 +108,7 @@ fn fetch_one(
     clock: Clock,
     traces: Dir,
     entry: TraceEntry,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let rel = trace_rel_path(entry)
     let mut existing: Bytes = list.new()
     if let Ok(()) = std.file.read(traces, mut existing, rel) {
@@ -151,7 +151,7 @@ pub fn main(
     err: Stderr,
     oracle: Dir,
     traces: Dir,
-) -> Result[(), Exit] waits {
+) -> Result[(), Exit] {
     let mut text = string.new()
     if let Error(_) = std.file.read_string(oracle, mut text, "traces.txt") {
         let _ = stderr.write(err, "fetch_traces: cannot read traces.txt\n")
