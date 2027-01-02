@@ -112,89 +112,47 @@ fn run(take src: String) -> String {
         Ok(()) => string.from("equal"),
         Error(why) => why,
     }
-    let mut line = string.from("{\"name\":\"")
-    string.push(mut line, name)
-    string.push(mut line, "\",\"faulty\":\"")
-    string.push(mut line, faulty)
-    string.push(mut line, "\",\"late\":")
-    string.push(mut line, "\(late)")
-    string.push(mut line, ",\"encoded\":")
-    string.push(mut line, "\(list.len(first))")
     let (packed, compacted) = sizes(first)
-    string.push(mut line, ",\"packed\":\(packed),\"compacted\":\(compacted)")
-    string.push(mut line, ",\"refused\":")
-    match refused {
-        Some(at) => string.push(mut line, "\(at)"),
-        None => string.push(mut line, "null"),
-    }
-    string.push(mut line, ",\"equal\":")
-    string.push(
-        mut line,
-        if equal {
-            "true"
-        } else {
-            "false"
-        },
-    )
-    string.push(mut line, ",\"verified\":")
-    string.push(
-        mut line,
-        if verified {
-            "true"
-        } else {
-            "false"
-        },
-    )
-    string.push(mut line, ",\"dead_left\":")
-    string.push(
-        mut line,
-        if dead {
-            "true"
-        } else {
-            "false"
-        },
-    )
-    string.push(mut line, ",\"clear_edge\":")
-    string.push(
-        mut line,
-        if got.clear_edge {
-            "true"
-        } else {
-            "false"
-        },
-    )
-    string.push(mut line, ",\"dead_mark_anchor\":")
-    string.push(
-        mut line,
-        if got.dead_mark_anchor {
-            "true"
-        } else {
-            "false"
-        },
-    )
-    string.push(mut line, ",\"spans\":[")
+    let mut j = std.json.builder()
+    std.json.begin_object(mut j)
+    std.json.builder_field_str(mut j, "name", name)
+    std.json.builder_field_str(mut j, "faulty", faulty)
+    std.json.builder_field_u64(mut j, "late", late)
+    std.json.builder_field_u64(mut j, "encoded", list.len(first))
+    std.json.builder_field_u64(mut j, "packed", packed)
+    std.json.builder_field_u64(mut j, "compacted", compacted)
+    std.json.builder_key(mut j, "refused")
+    std.json.builder_opt_u64(mut j, refused)
+    std.json.builder_field_bool(mut j, "equal", equal)
+    std.json.builder_field_bool(mut j, "verified", verified)
+    std.json.builder_field_bool(mut j, "dead_left", dead)
+    std.json.builder_field_bool(mut j, "clear_edge", got.clear_edge)
+    std.json.builder_field_bool(mut j, "dead_mark_anchor", got.dead_mark_anchor)
+    std.json.builder_key(mut j, "spans")
+    std.json.begin_array(mut j)
     match list.first(full) {
         Some(r) => {
-            let mut sep = ""
+            let mut val_hex = string.new()
             for x in got.spans[int.widen(r)] {
-                string.push(mut line, sep)
-                string.push(mut line, "{\"from\":")
-                string.push(mut line, "\(x.from)")
-                string.push(mut line, ",\"to\":")
-                string.push(mut line, "\(x.to)")
-                string.push(mut line, ",\"key\":\"")
-                string.push(mut line, x.key)
-                string.push(mut line, "\",\"value\":\"")
-                std.hex.encode_to(mut line, x.value)
-                string.push(mut line, "\"}")
-                sep = ","
+                string.clear(mut val_hex)
+                std.hex.encode_to(mut val_hex, x.value)
+                std.json.begin_object(mut j)
+                std.json.builder_field_u64(mut j, "from", x.from)
+                std.json.builder_field_u64(mut j, "to", x.to)
+                std.json.builder_field_str(mut j, "key", x.key)
+                std.json.builder_field_str(mut j, "value", val_hex)
+                std.json.end_object(mut j)
             }
         },
         None => {},
     }
-    string.push(mut line, "],\"text\":\"")
-    std.hex.encode_to(mut line, string.as_bytes(text))
-    string.push(mut line, "\"}\n")
+    std.json.end_array(mut j)
+    let mut text_hex = string.new()
+    std.hex.encode_to(mut text_hex, string.as_bytes(text))
+    std.json.builder_field_str(mut j, "text", text_hex)
+    std.json.end_object(mut j)
+    let mut line = std.json.finish_builder(take j)
+    string.push(mut line, "\n")
     line
 }
 
@@ -443,14 +401,25 @@ fn timed(clock: Clock, take src: String) -> String {
         list.push(mut plains, s3 - s2)
         round += 1
     }
-    let mut line = string.from("{\"name\":\"\(job.name)\",\"ops\":\(list.len(wire))")
-    string.push(mut line, ",\"local_ns\":\(t1 - t0),\"remote_ns\":\(t3 - t2)")
-    string.push(mut line, ",\"save_ns\":\(best(saves)),\"plain_ns\":\(best(plains))")
-    string.push(mut line, ",\"load_ns\":\(best(loads)),\"read_ns\":\(best(reads))")
-    string.push(mut line, ",\"edit_ns\":\(best(firsts))")
-    string.push(mut line, ",\"wire_bytes\":\(sent),\"saved_bytes\":\(list.len(saved)),\"hex\":\"")
-    std.hex.encode_to(mut line, string.as_bytes(text))
-    string.push(mut line, "\"}\n")
+    let mut text_hex = string.new()
+    std.hex.encode_to(mut text_hex, string.as_bytes(text))
+    let mut j = std.json.builder()
+    std.json.begin_object(mut j)
+    std.json.builder_field_str(mut j, "name", job.name)
+    std.json.builder_field_u64(mut j, "ops", list.len(wire))
+    std.json.builder_field_u64(mut j, "local_ns", t1 - t0)
+    std.json.builder_field_u64(mut j, "remote_ns", t3 - t2)
+    std.json.builder_field_u64(mut j, "save_ns", best(saves))
+    std.json.builder_field_u64(mut j, "plain_ns", best(plains))
+    std.json.builder_field_u64(mut j, "load_ns", best(loads))
+    std.json.builder_field_u64(mut j, "read_ns", best(reads))
+    std.json.builder_field_u64(mut j, "edit_ns", best(firsts))
+    std.json.builder_field_u64(mut j, "wire_bytes", sent)
+    std.json.builder_field_u64(mut j, "saved_bytes", list.len(saved))
+    std.json.builder_field_str(mut j, "hex", text_hex)
+    std.json.end_object(mut j)
+    let mut line = std.json.finish_builder(take j)
+    string.push(mut line, "\n")
     line
 }
 
@@ -610,11 +579,13 @@ fn killed(deleted: List[u64], held: Bytes, row: u64, id: u64) -> bool {
 }
 
 fn refusal(name: String, why: String) -> String {
-    let mut line = string.from("{\"name\":\"")
-    string.push(mut line, name)
-    string.push(mut line, "\",\"error\":\"")
-    string.push(mut line, why)
-    string.push(mut line, "\"}\n")
+    let mut j = std.json.builder()
+    std.json.begin_object(mut j)
+    std.json.builder_field_str(mut j, "name", name)
+    std.json.builder_field_str(mut j, "error", why)
+    std.json.end_object(mut j)
+    let mut line = std.json.finish_builder(take j)
+    string.push(mut line, "\n")
     line
 }
 

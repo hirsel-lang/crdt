@@ -267,12 +267,12 @@ pub fn save(t: Text, mut out: Bytes, pack: Pack) {
     let mut c = forwards(t, starts, runs, sites)
     let rights = backwards(t, starts, runs, mut c.tokens)
     list.append(mut out, bytebuf.as_bytes(SAVED))
-    put_var(mut out, t.epoch)
-    put_var(mut out, widen(t.clock))
-    put_var(mut out, list.len(sites))
+    bytebuf.append_uleb(mut out, t.epoch)
+    bytebuf.append_uleb(mut out, widen(t.clock))
+    bytebuf.append_uleb(mut out, list.len(sites))
     let mut next: u64 = 0
     for s in sites {
-        put_var(mut out, widen(s) - next)
+        bytebuf.append_uleb(mut out, widen(s) - next)
         next = widen(s) + 1
     }
     // A deeper search takes more time than its few bytes are worth (bench/RESULTS.md).
@@ -530,11 +530,11 @@ fn counters_of(
         }
         let counter = run.first >> 32
         if tokens[k] & 2 == 0 {
-            put_var(mut owners, i)
-            put_var(mut out, distance(counter, ends[i]))
+            bytebuf.append_uleb(mut owners, i)
+            bytebuf.append_uleb(mut out, distance(counter, ends[i]))
         }
         ends[i] = counter + widen(run.ids)
-        put_var(mut lengths, widen(run.ids))
+        bytebuf.append_uleb(mut lengths, widen(run.ids))
         k += 1
     }
     out
@@ -558,7 +558,7 @@ fn widen_byte(x: u8) -> u64 noalloc {
     int.widen(x)
 }
 
-// Writes `x` at `at` as `put_var` does and returns its size.
+// Writes `x` at `at` as `bytebuf.append_uleb` does and returns its size.
 fn put_var_at(mut out: Bytes, at: u64, x: u64) -> u64 noalloc {
     if x < SMALL {
         put_small_at(mut out, at, x)
@@ -611,9 +611,9 @@ fn far_left(
                 p = place_of(path, top, j, true)
             }
             if p == FAR {
-                put_var(mut lefts, 0)
-                put_var(mut lefts, k - j)
-                put_var(mut lefts, o)
+                bytebuf.append_uleb(mut lefts, 0)
+                bytebuf.append_uleb(mut lefts, k - j)
+                bytebuf.append_uleb(mut lefts, o)
             }
         }
     }
@@ -622,7 +622,7 @@ fn far_left(
         let hop = top - p
         aim = path[p].run
         if hop >= LEFT_FAR {
-            put_var(mut lefts, hop - LEFT_FAR + 1)
+            bytebuf.append_uleb(mut lefts, hop - LEFT_FAR + 1)
         } else {
             token = hop * 4
         }
@@ -674,7 +674,7 @@ fn backwards(t: Text, starts: List[u64], runs: List[Whole], mut tokens: Bytes) -
                 top - p
             }
             if hop >= RIGHT_FAR && hop < FAR {
-                put_var(mut rights, hop - RIGHT_FAR + 1)
+                bytebuf.append_uleb(mut rights, hop - RIGHT_FAR + 1)
             }
             hop = std.order.min(hop, RIGHT_FAR)
         }
@@ -759,9 +759,9 @@ fn right_place(
                 p = place_of(path, top, j, false)
             }
             if p == FAR && saved {
-                put_var(mut rights, 0)
-                put_var(mut rights, j - k)
-                put_var(mut rights, o)
+                bytebuf.append_uleb(mut rights, 0)
+                bytebuf.append_uleb(mut rights, j - k)
+                bytebuf.append_uleb(mut rights, o)
             }
         }
     }
@@ -1348,15 +1348,15 @@ fn saved_marks(t: Text, sites: List[u32]) -> Bytes {
         put_anchor_id(mut out, sites, p.start)
         put_anchor_id(mut out, sites, p.end)
         if !keyed {
-            put_var(mut out, p.value_at - p.key_at)
+            bytebuf.append_uleb(mut out, p.value_at - p.key_at)
             list.append(mut out, list.slice(t.marks, p.key_at, p.value_at))
         }
         if !again {
-            put_var(mut out, lower_site(sites, p.site))
-            put_var(mut out, widen(p.counter))
-            put_var(mut out, widen(p.stamp))
+            bytebuf.append_uleb(mut out, lower_site(sites, p.site))
+            bytebuf.append_uleb(mut out, widen(p.counter))
+            bytebuf.append_uleb(mut out, widen(p.stamp))
             if p.valued {
-                put_var(mut out, p.end_at - p.value_at)
+                bytebuf.append_uleb(mut out, p.end_at - p.value_at)
                 list.append(mut out, list.slice(t.marks, p.value_at, p.end_at))
             }
         }
@@ -1367,8 +1367,8 @@ fn saved_marks(t: Text, sites: List[u32]) -> Bytes {
 
 fn put_anchor_id(mut out: Bytes, sites: List[u32], a: Anchor) {
     if let Some(x) = anchor_id(a) {
-        put_var(mut out, lower_site(sites, x.site))
-        put_var(mut out, widen(x.counter))
+        bytebuf.append_uleb(mut out, lower_site(sites, x.site))
+        bytebuf.append_uleb(mut out, widen(x.counter))
     }
 }
 
@@ -1488,13 +1488,13 @@ fn put_block(
             list.reserve(mut small, 1)
         }
         if list.len(small) < n {
-            put_var(mut out, n * 2 + 1)
-            put_var(mut out, list.len(small))
+            bytebuf.append_uleb(mut out, n * 2 + 1)
+            bytebuf.append_uleb(mut out, list.len(small))
             list.append(mut out, small)
             return
         }
     }
-    put_var(mut out, n * 2)
+    bytebuf.append_uleb(mut out, n * 2)
     list.append(mut out, b)
 }
 
@@ -1531,23 +1531,6 @@ fn take_block(b: Bytes, mut at: u64, most: u64, over: LoadError) -> Result[Bytes
     Ok(out)
 }
 
-fn put_var(mut out: Bytes, x: u64) {
-    if x < 128 {
-        list.push(mut out, int.narrow(x))
-    } else {
-        put_long(mut out, x)
-    }
-}
-
-fn put_long(mut out: Bytes, x: u64) {
-    let mut v = x
-    while v >= 128 {
-        list.push(mut out, int.narrow(v % 128 + 128))
-        v = v / 128
-    }
-    list.push(mut out, int.narrow(v))
-}
-
 fn var(b: Bytes, mut at: u64) -> Result[u64, LoadError] {
     if at < list.len(b) && b[at] < 128 {
         at += 1
@@ -1563,6 +1546,9 @@ fn var(b: Bytes, mut at: u64) -> Result[u64, LoadError] {
         }
         x = x | (c & 127) << shift
         if c < 128 {
+            if shift > 0 && c == 0 {
+                return Error(Damaged)
+            }
             return Ok(x)
         }
         shift += 7

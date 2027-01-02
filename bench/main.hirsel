@@ -111,15 +111,17 @@ fn document_cells(
         cell_line(out, name, call, "random", take random_ns)?
         cell_line(out, name, call, "typing", take typing_ns)?
         if cap {
-            let mut line = string.from("{\"kind\":\"capacity\",\"arm\":\"native\",\"doc\":\"")
-            string.push(mut line, name)
-            string.push(mut line, "\",\"call\":\"")
-            string.push(mut line, call)
-            string.push(mut line, "\",\"peak_bytes\":")
-            string.push(mut line, "\(peak)")
-            string.push(mut line, ",\"cap_bytes\":")
-            string.push(mut line, "\(docs.CAP)")
-            string.push(mut line, "}\n")
+            let mut j = std.json.builder()
+            std.json.begin_object(mut j)
+            std.json.builder_field_str(mut j, "kind", "capacity")
+            std.json.builder_field_str(mut j, "arm", "native")
+            std.json.builder_field_str(mut j, "doc", name)
+            std.json.builder_field_str(mut j, "call", call)
+            std.json.builder_field_u64(mut j, "peak_bytes", peak)
+            std.json.builder_field_u64(mut j, "cap_bytes", docs.CAP)
+            std.json.end_object(mut j)
+            let mut line = std.json.finish_builder(take j)
+            string.push(mut line, "\n")
             stdout.write(out, line)?
         }
     }
@@ -377,21 +379,16 @@ fn traces(files: Dir, out: Stdout) -> Result[(), WriteError] {
         let mut got = string.new()
         let _ = crdt.read(t, mut got, 0, crdt.len(t))
         let l = layout(t)
-        let mut line = string.from("{\"kind\":\"trace\",\"name\":\"")
-        string.push(mut line, tr.name)
-        string.push(mut line, "\",\"txns\":")
-        string.push(mut line, "\(list.len(tr.txns))")
-        string.push(mut line, ",\"end_content_equal\":")
-        string.push(
-            mut line,
-            if got == tr.end {
-                "true"
-            } else {
-                "false"
-            },
-        )
-        layout_fields(mut line, l)
-        string.push(mut line, "}\n")
+        let mut j = std.json.builder()
+        std.json.begin_object(mut j)
+        std.json.builder_field_str(mut j, "kind", "trace")
+        std.json.builder_field_str(mut j, "name", tr.name)
+        std.json.builder_field_u64(mut j, "txns", list.len(tr.txns))
+        std.json.builder_field_bool(mut j, "end_content_equal", got == tr.end)
+        layout_fields(mut j, l)
+        std.json.end_object(mut j)
+        let mut line = std.json.finish_builder(take j)
+        string.push(mut line, "\n")
         stdout.write(out, line)?
     }
     Ok(())
@@ -614,26 +611,24 @@ fn write(files: Dir, name: String, b: Bytes) {
     }
 }
 
-fn layout_fields(mut line: String, l: Layout) {
-    string.push(mut line, ",\"scalars\":")
-    string.push(mut line, "\(l.scalars)")
-    string.push(mut line, ",\"runs\":")
-    string.push(mut line, "\(l.runs)")
-    string.push(mut line, ",\"text_bytes\":")
-    string.push(mut line, "\(l.text)")
-    string.push(mut line, ",\"plain_bytes\":")
-    string.push(mut line, "\(l.plain)")
-    string.push(mut line, ",\"packed_bytes\":")
-    string.push(mut line, "\(l.packed)")
+fn layout_fields(mut j: std.json.Builder, l: Layout) {
+    std.json.builder_field_u64(mut j, "scalars", l.scalars)
+    std.json.builder_field_u64(mut j, "runs", l.runs)
+    std.json.builder_field_u64(mut j, "text_bytes", l.text)
+    std.json.builder_field_u64(mut j, "plain_bytes", l.plain)
+    std.json.builder_field_u64(mut j, "packed_bytes", l.packed)
 }
 
 fn doc_line(out: Stdout, name: String, t: crdt.Text, build_ns: u64) -> Result[(), WriteError] {
-    let mut line = string.from("{\"kind\":\"doc\",\"doc\":\"")
-    string.push(mut line, name)
-    string.push(mut line, "\",\"build_ns\":")
-    string.push(mut line, "\(build_ns)")
-    layout_fields(mut line, layout(t))
-    string.push(mut line, "}\n")
+    let mut j = std.json.builder()
+    std.json.begin_object(mut j)
+    std.json.builder_field_str(mut j, "kind", "doc")
+    std.json.builder_field_str(mut j, "doc", name)
+    std.json.builder_field_u64(mut j, "build_ns", build_ns)
+    layout_fields(mut j, layout(t))
+    std.json.end_object(mut j)
+    let mut line = std.json.finish_builder(take j)
+    string.push(mut line, "\n")
     stdout.write(out, line)
 }
 
@@ -652,20 +647,19 @@ fn cell_line(
         },
     )
     let n = list.len(xs)
-    let mut line = string.from("{\"kind\":\"cell\",\"arm\":\"native\",\"doc\":\"")
-    string.push(mut line, d)
-    string.push(mut line, "\",\"call\":\"")
-    string.push(mut line, call)
-    string.push(mut line, "\",\"pos\":\"")
-    string.push(mut line, pos)
-    string.push(mut line, "\",\"n\":")
-    string.push(mut line, "\(n)")
-    string.push(mut line, ",\"median_ns\":")
-    string.push(mut line, "\(xs[n / 2])")
-    string.push(mut line, ",\"p99_ns\":")
-    string.push(mut line, "\(xs[(n * 99 + 99) / 100 - 1])")
-    string.push(mut line, ",\"max_ns\":")
-    string.push(mut line, "\(xs[n - 1])")
-    string.push(mut line, "}\n")
+    let mut j = std.json.builder()
+    std.json.begin_object(mut j)
+    std.json.builder_field_str(mut j, "kind", "cell")
+    std.json.builder_field_str(mut j, "arm", "native")
+    std.json.builder_field_str(mut j, "doc", d)
+    std.json.builder_field_str(mut j, "call", call)
+    std.json.builder_field_str(mut j, "pos", pos)
+    std.json.builder_field_u64(mut j, "n", n)
+    std.json.builder_field_u64(mut j, "median_ns", xs[n / 2])
+    std.json.builder_field_u64(mut j, "p99_ns", xs[(n * 99 + 99) / 100 - 1])
+    std.json.builder_field_u64(mut j, "max_ns", xs[n - 1])
+    std.json.end_object(mut j)
+    let mut line = std.json.finish_builder(take j)
+    string.push(mut line, "\n")
     stdout.write(out, line)
 }

@@ -568,7 +568,7 @@ A save holds one entry per run and nothing that the runs imply: no index, no tot
 UTF-16 counts, and an ID or an origin only as its distance from what came before. It keeps every
 tombstone run, because a later insert may name a deleted scalar as its origin.
 
-A `number` below is an unsigned little-endian base-128 varint of at most ten bytes.
+A `number` below is a canonical (shortest-form) unsigned little-endian base-128 varint of at most ten bytes.
 
 | Part | Contents |
 |---|---|

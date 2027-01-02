@@ -1,7 +1,7 @@
 pkg_v1.Package(
     name: "local/crdt_editor",
     version: "1.0.0",
-    min_hirsel: "0.4.4",
+    min_hirsel: "0.6.0",
     description: Some("One replica of hirsel.ai/crdt held in a page between calls, for bench/editor.mjs."),
     charge: ChargeV1,
     sources: [("doc.hirsel", "doc")],

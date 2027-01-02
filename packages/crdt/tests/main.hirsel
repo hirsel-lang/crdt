@@ -7,15 +7,19 @@ const FIRST: u64 = 0
 const SEEDS: u64 = 64
 
 fn vector(out: Stdout, law: String, seed: u64, tr: Bytes) -> Result[(), WriteError] {
-    let mut line = string.from("{\"law\":\"")
-    string.push(mut line, law)
-    string.push(mut line, "\",\"seed\":")
-    string.push(mut line, "\(seed)")
-    string.push(mut line, ",\"trace\":\"")
-    std.hex.encode_to(mut line, tr)
-    string.push(mut line, "\",\"replay\":\"")
-    std.hex.encode_to(mut line, replay.replay(tr))
-    string.push(mut line, "\"}\n")
+    let mut tr_hex = string.new()
+    std.hex.encode_to(mut tr_hex, tr)
+    let mut replay_hex = string.new()
+    std.hex.encode_to(mut replay_hex, replay.replay(tr))
+    let mut j = std.json.builder()
+    std.json.begin_object(mut j)
+    std.json.builder_field_str(mut j, "law", law)
+    std.json.builder_field_u64(mut j, "seed", seed)
+    std.json.builder_field_str(mut j, "trace", tr_hex)
+    std.json.builder_field_str(mut j, "replay", replay_hex)
+    std.json.end_object(mut j)
+    let mut line = std.json.finish_builder(take j)
+    string.push(mut line, "\n")
     stdout.write(out, line)
 }
 

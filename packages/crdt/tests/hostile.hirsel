@@ -125,6 +125,8 @@ fn load_refuses_each_broken_condition() -> Result[(), String] {
     }
     let mut rows: List[Row] = list.new()
     broken(mut rows, "two runs hold one ID", with_block(3, [0u8, 1u8]))
+    broken(mut rows, "a varint zero is overlong", with_block(3, [0x80u8, 0x00u8, 2u8]))
+    broken(mut rows, "a varint is overlong", with_block(1, [0x81u8, 0x00u8, 1u8]))
     broken(
         mut rows,
         "a run ends past the last counter",
